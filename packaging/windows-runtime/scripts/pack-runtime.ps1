@@ -360,16 +360,51 @@ if (Test-Path -LiteralPath (Join-Path $ReimsRepo 'LICENSES')) {
 Write-Host '==> Listing MSYS2 packages of bundled DLLs'
 $bash = Join-Path $Msys2 'usr\bin\bash.exe'
 $dlls = @(Get-ChildItem -LiteralPath "$bundleDir\qemu\bin" -Filter '*.dll' -File | Sort-Object Name)
+$metadataScript = (Join-Path $PSScriptRoot 'read-msys2-package-metadata.sh').Replace('\', '/')
+$dllPaths = @($dlls | ForEach-Object { "/clang64/bin/$($_.Name)" })
+$expectedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($path in $dllPaths) { [void]$expectedPaths.Add($path) }
+$rows = @(& $bash -lc 'script=$1; shift; source "$script"' -- $metadataScript @dllPaths)
+if ($LASTEXITCODE -ne 0) { throw "MSYS2 package metadata lookup failed ($LASTEXITCODE)" }
+$owners = @{}
+$licensesByPackage = @{}
+foreach ($row in $rows) {
+    $type, $key, $value, $version = $row -split "`t", 4
+    switch ($type) {
+        'owned' {
+            if (!$expectedPaths.Remove($key) -or !$value -or !$version) {
+                throw "Unexpected MSYS2 ownership row: $row"
+            }
+            $owners[$key] = [pscustomobject]@{ Package = $value; Version = $version }
+        }
+        'unowned' {
+            if (!$expectedPaths.Remove($key) -or $value) {
+                throw "Unexpected MSYS2 ownership row: $row"
+            }
+        }
+        'license' {
+            if (!$key -or !$value -or !$value.StartsWith('/clang64/share/licenses/', [StringComparison]::Ordinal) -or $version) {
+                throw "Unexpected MSYS2 license row: $row"
+            }
+            if (!$licensesByPackage.ContainsKey($key)) {
+                $licensesByPackage[$key] = [Collections.Generic.List[string]]::new()
+            }
+            $licensesByPackage[$key].Add($value)
+        }
+        default { throw "Unexpected MSYS2 package metadata row: $row" }
+    }
+}
+if ($expectedPaths.Count -ne 0) { throw "MSYS2 ownership lookup did not answer for $($expectedPaths -join ', ')" }
+
 $pkgLines = [Collections.Generic.List[string]]::new()
 $pkgSet = [ordered]@{}
 $pkgNames = [ordered]@{}
 foreach ($d in $dlls) {
-    $owner = (& $bash -lc "LC_ALL=C pacman -Qqo /clang64/bin/$($d.Name) 2>/dev/null" | Select-Object -First 1)
+    $owner = $owners["/clang64/bin/$($d.Name)"]
     if ($owner) {
-        $ver = (& $bash -lc "LC_ALL=C pacman -Q $owner" | Select-Object -First 1).Split(' ')[1]
-        $pkgLines.Add("$($d.Name)`t$owner`t$ver")
-        $pkgSet["$owner $ver"] = $true
-        $pkgNames[$owner] = $true
+        $pkgLines.Add("$($d.Name)`t$($owner.Package)`t$($owner.Version)")
+        $pkgSet["$($owner.Package) $($owner.Version)"] = $true
+        $pkgNames[$owner.Package] = $true
     } else {
         $pkgLines.Add("$($d.Name)`t(not from an MSYS2 package: built with qemu, source in the source package)`t-")
     }
@@ -377,9 +412,7 @@ foreach ($d in $dlls) {
 # Bundle each MSYS2 package's installed license texts under licenses/msys2/.
 $msysLicRoot = Join-Path $bundleDir 'licenses\msys2'
 foreach ($owner in $pkgNames.Keys) {
-    $licFiles = @(& $bash -lc "LC_ALL=C pacman -Ql $owner 2>/dev/null" | ForEach-Object {
-        if ($_ -match '^\S+\s+(/clang64/share/licenses/.+)$' -and -not $Matches[1].EndsWith('/')) { $Matches[1] }
-    })
+    $licFiles = $licensesByPackage[$owner]
     foreach ($lf in $licFiles) {
         $rel = $lf.Substring('/clang64/share/licenses/'.Length)
         $srcFile = Join-Path $Msys2 ($lf.TrimStart('/') -replace '/', '\')
