@@ -8,13 +8,20 @@ use std::sync::{Mutex, MutexGuard};
 
 static LOCK: Mutex<()> = Mutex::new(());
 
-const VARS: [&str; 7] = [
+const VARS: [&str; 14] = [
     "REIMS_CTL_CONFIG_DIR",
     "REIMS_CTL_DATA_DIR",
     "REIMS_CTL_OPENVMM",
+    "REIMS_CTL_OPENVMM_IMG",
     "REIMS_CTL_QEMU",
     "REIMS_CTL_UTIL",
+    "REIMS_OPENVMM_GRAPHICS_EFI",
+    "REIMS_OPENVMM_GRAPHICS_ROM",
+    "REIMS_OPENVMM_MSVM_FD",
+    "REIMS_OPENVMM_OC_SHIM",
     "REIMS_RUNTIME_DIR",
+    "REIMS_STAMBHA_EFI",
+    "REIMS_VGPU_DLL",
     "XDG_CACHE_HOME",
 ];
 
@@ -44,10 +51,21 @@ impl Env {
         env.set("XDG_CACHE_HOME", env.root.join("cache"));
         // SAFETY: the tests that set the environment hold LOCK.
         unsafe {
-            std::env::remove_var("REIMS_CTL_OPENVMM");
-            std::env::remove_var("REIMS_CTL_QEMU");
-            std::env::remove_var("REIMS_CTL_UTIL");
-            std::env::remove_var("REIMS_RUNTIME_DIR");
+            for var in [
+                "REIMS_CTL_OPENVMM",
+                "REIMS_CTL_OPENVMM_IMG",
+                "REIMS_CTL_QEMU",
+                "REIMS_CTL_UTIL",
+                "REIMS_OPENVMM_GRAPHICS_EFI",
+                "REIMS_OPENVMM_GRAPHICS_ROM",
+                "REIMS_OPENVMM_MSVM_FD",
+                "REIMS_OPENVMM_OC_SHIM",
+                "REIMS_RUNTIME_DIR",
+                "REIMS_STAMBHA_EFI",
+                "REIMS_VGPU_DLL",
+            ] {
+                std::env::remove_var(var);
+            }
         }
         env
     }

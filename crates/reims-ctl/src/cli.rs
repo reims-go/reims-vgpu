@@ -1805,52 +1805,65 @@ fn doctor_on(
                 .unwrap_or_else(|| format!(": {}", crate::host::UNSUPPORTED))
         ),
     );
+    let vms = registered_vms();
+    let portable = install::portable_runtime();
+    let runtime_kind = if host.os == crate::host::Os::Windows {
+        "OpenVMM"
+    } else {
+        "QEMU"
+    };
     line(
         true,
         "files",
         format!(
-            "settings in {}, VMs and QEMU in {}",
+            "settings in {}, VMs and {runtime_kind} in {}",
             paths::tilde(&paths::config_dir()),
             paths::tilde(&paths::data_dir())
         ),
     );
     let Some(profile) = profile else { return Ok(1) };
-    for &p in Profile::supported_on(host) {
-        // The default profile's QEMU is "qemu", as it was before a host ran two.
-        let what = if p == profile {
-            "qemu".to_string()
-        } else {
-            format!("qemu for {} VMs", p.id())
-        };
-        let what = what.as_str();
-        match install::qemu_binary(p) {
-            Ok(q) => {
-                line(
-                    true,
-                    what,
-                    format!(
-                        "{} ({})",
-                        q.display(),
-                        install::qemu_version(&q).unwrap_or_default()
-                    ),
-                );
-                let b = install::audio_backends(&q);
-                line(
-                    true,
-                    "audio backends",
-                    format!(
-                        "{} (default {})",
-                        b.join(", "),
-                        install::default_audio_backend(&b)
-                    ),
-                );
+    if host.os == crate::host::Os::Windows {
+        windows_openvmm_runtime_checks(&vms, portable.as_ref(), &mut line);
+    } else {
+        for &p in Profile::supported_on(host) {
+            // The default profile's QEMU is "qemu", as it was before a host ran two.
+            let what = if p == profile {
+                "qemu".to_string()
+            } else {
+                format!("qemu for {} VMs", p.id())
+            };
+            let what = what.as_str();
+            match install::qemu_binary(p) {
+                Ok(q) => {
+                    line(
+                        true,
+                        what,
+                        format!(
+                            "{} ({})",
+                            q.display(),
+                            install::qemu_version(&q).unwrap_or_default()
+                        ),
+                    );
+                    let b = install::audio_backends(&q);
+                    line(
+                        true,
+                        "audio backends",
+                        format!(
+                            "{} (default {})",
+                            b.join(", "),
+                            install::default_audio_backend(&b)
+                        ),
+                    );
+                }
+                Err(e) => line(false, what, format!("{e:#}")),
             }
-            Err(e) => line(false, what, format!("{e:#}")),
         }
     }
-    if Profile::supported_on(host).contains(&Profile::VmappleArm64) {
-        // What an arm64 VM boots on: Ambrosia, which a start downloads where it is missing, and
-        // the configuration bundle of what this reims-ctl carries.
+    if Profile::supported_on(host).contains(&Profile::VmappleArm64)
+        && Profile::VmappleArm64.accel(host) != "whpx"
+    {
+        // What an arm64 VM boots on under QEMU vmapple: Ambrosia, which a start downloads where it
+        // is missing, and the configuration bundle of what this reims-ctl carries.
         line(
             true,
             "ambrosia",
@@ -1880,8 +1893,8 @@ fn doctor_on(
             },
         );
     }
-    match install::Install::load() {
-        Some(i) => line(
+    match (install::Install::load(), portable.as_ref()) {
+        (Some(i), _) => line(
             true,
             "checkout",
             format!(
@@ -1891,7 +1904,20 @@ fn doctor_on(
                 update::following(&i.repo)
             ),
         ),
-        None => line(
+        (None, Some(rt)) => line(
+            true,
+            "runtime",
+            format!(
+                "{} ({})",
+                rt.root.display(),
+                if rt.commit.is_empty() {
+                    "portable"
+                } else {
+                    rt.commit.as_str()
+                }
+            ),
+        ),
+        (None, None) => line(
             false,
             "checkout",
             format!(
@@ -1903,7 +1929,6 @@ fn doctor_on(
     // The kernel a VM on reims-vgpu's GPU needs, under any accelerator; then KVM and the
     // library's needs, for the x86-64 VMs Linux runs; KVM alone for the arm64 VMs arm64 Linux
     // runs.
-    let vms = registered_vms();
     if host.os == crate::host::Os::Linux
         && let Some(v) = kernel()
     {
@@ -2020,6 +2045,90 @@ fn doctor_on(
         }
     }
     Ok(if bad == 0 { 0 } else { 1 })
+}
+
+/// doctor's checks of the OpenVMM/Stambha runtime components on Windows.
+fn windows_openvmm_runtime_checks(
+    vms: &[Vm],
+    portable: Option<&install::PortableRuntime>,
+    line: &mut dyn FnMut(bool, &str, String),
+) {
+    match install::openvmm_binary() {
+        Ok(ovmm) => match install::qemu_version(&ovmm) {
+            Some(v) if !v.is_empty() => line(true, "openvmm", format!("{} ({v})", ovmm.display())),
+            _ => line(
+                false,
+                "openvmm",
+                format!("{} does not run (--version failed)", ovmm.display()),
+            ),
+        },
+        Err(e) => line(false, "openvmm", format!("{e:#}")),
+    }
+    match install::openvmm_img() {
+        Ok(img) => {
+            let ok = std::process::Command::new(&img)
+                .arg("--help")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            line(
+                ok,
+                "openvmm-img",
+                if ok {
+                    img.display().to_string()
+                } else {
+                    format!("{} does not run (--help failed)", img.display())
+                },
+            );
+        }
+        Err(e) => line(false, "openvmm-img", format!("{e:#}")),
+    }
+    match install::reims_vgpu_dll() {
+        Ok(p) => line(true, "reims-vgpu", p.display().to_string()),
+        Err(e) => line(false, "reims-vgpu", format!("{e:#}")),
+    }
+    let mut fw_paths = Vec::new();
+    let mut fw_missing = Vec::new();
+    for (name, res) in [
+        ("MSVM.fd", install::msvm_fd()),
+        ("reims-oc-shim.efi", install::oc_shim_efi()),
+        ("ReimsGraphics.efi", install::reims_graphics_efi()),
+        ("ReimsGraphics.rom", install::reims_graphics_rom()),
+    ] {
+        match res {
+            Ok(p) => fw_paths.push(p),
+            Err(_) => fw_missing.push(name),
+        }
+    }
+    if fw_missing.is_empty() {
+        let dir = fw_paths
+            .first()
+            .and_then(|p| p.parent())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "found".into());
+        line(
+            true,
+            "firmware",
+            format!(
+                "{dir} (MSVM.fd, reims-oc-shim.efi, ReimsGraphics.efi, ReimsGraphics.rom)"
+            ),
+        );
+    } else {
+        line(false, "firmware", format!("missing {}", fw_missing.join(", ")));
+    }
+    let arm64_required = portable
+        .is_some_and(|rt| rt.capabilities.iter().any(|c| c == "guest.arm64.stambha"))
+        || vms
+            .iter()
+            .any(|vm| vm.config.profile == Profile::VmappleArm64)
+        || std::env::var_os("REIMS_STAMBHA_EFI").is_some();
+    match install::stambha_efi() {
+        Ok(p) => line(true, "stambha", p.display().to_string()),
+        Err(e) if arm64_required => line(false, "stambha", format!("{e:#}")),
+        Err(_) => line(true, "stambha", "not installed (x86-64 VMs only)".into()),
+    }
 }
 
 /// Whether this user can open /dev/kvm, and what doctor says of it.
@@ -2719,6 +2828,93 @@ mod tests {
         assert_eq!(installer(&vm), None);
         assert!(copy.is_file());
         drop(held);
-        std::fs::remove_dir_all(&d).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_openvmm_doctor_checks_required_assets_and_portable_manifest() {
+        let env = Env::new("doctor-win-openvmm");
+        let rt = env.root.join("portable");
+        let bin = rt.join("bin");
+        let fw = rt.join("firmware");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&fw).unwrap();
+        std::fs::write(
+            rt.join("manifest.json"),
+            r#"{"commit":"test-openvmm","capabilities":["whpx","guest.arm64.stambha"]}"#,
+        )
+        .unwrap();
+
+        let ovmm = crate::testenv::program(
+            &bin.join("openvmm"),
+            "#!/bin/sh\necho 'openvmm 0.6.0+gdeadbeef'\n",
+        );
+        let img = crate::testenv::program(
+            &bin.join("openvmm-img"),
+            "#!/bin/sh\necho 'usage: openvmm-img'\n",
+        );
+        let util = crate::testenv::program(
+            &bin.join("reims-util"),
+            "#!/bin/sh\necho 'reims-util 0.1.0'\n",
+        );
+        let dll = bin.join("reims_vgpu_c.dll");
+        let msvm = fw.join("MSVM.fd");
+        let shim = fw.join("reims-oc-shim.efi");
+        let gfx_efi = fw.join("ReimsGraphics.efi");
+        let gfx_rom = fw.join("ReimsGraphics.rom");
+        let stambha = fw.join("stambha.efi");
+        for f in [&dll, &msvm, &shim, &gfx_efi, &gfx_rom, &stambha] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        env.set("REIMS_RUNTIME_DIR", &rt);
+        env.set("REIMS_CTL_OPENVMM", &ovmm);
+        env.set("REIMS_CTL_OPENVMM_IMG", &img);
+        env.set("REIMS_CTL_UTIL", &util);
+
+        let mut ok_lines = Vec::new();
+        let portable = install::portable_runtime();
+        assert!(portable.is_some());
+        windows_openvmm_runtime_checks(&[], portable.as_ref(), &mut |ok, what, detail| {
+            ok_lines.push((ok, what.to_string(), detail));
+        });
+        assert!(ok_lines.iter().all(|(ok, _, _)| *ok), "{ok_lines:?}");
+        assert!(ok_lines.iter().any(|(_, w, d)| w == "openvmm" && d.contains("0.6.0+gdeadbeef")));
+        assert!(ok_lines.iter().any(|(_, w, _)| w == "openvmm-img"));
+        assert!(ok_lines.iter().any(|(_, w, _)| w == "reims-vgpu"));
+        assert!(ok_lines.iter().any(|(_, w, _)| w == "firmware"));
+        assert!(ok_lines.iter().any(|(_, w, _)| w == "stambha"));
+
+        // Verify full doctor_on uses portable runtime record and skips legacy arm64 bundle.
+        let mut full_lines = Vec::new();
+        let _ = doctor_on(
+            Host {
+                os: crate::host::Os::Windows,
+                arch: crate::host::Arch::X86_64,
+            },
+            &|| None,
+            &mut |l| full_lines.push(l),
+        )
+        .unwrap();
+        assert!(!full_lines.iter().any(|l| l.contains("arm64 bundle")));
+        assert!(!full_lines.iter().any(|l| l.contains("audio backends")));
+        assert!(full_lines.iter().any(|l| l.starts_with("ok   runtime: ")), "{full_lines:?}");
+
+        // Removing MSVM.fd fails the firmware check.
+        std::fs::remove_file(&msvm).unwrap();
+        let mut missing_fw = Vec::new();
+        windows_openvmm_runtime_checks(&[], portable.as_ref(), &mut |ok, what, detail| {
+            missing_fw.push((ok, what.to_string(), detail));
+        });
+        assert!(missing_fw.iter().any(|(ok, w, d)| !*ok && w == "firmware" && d.contains("MSVM.fd")));
+
+        // Removing stambha.efi when guest.arm64.stambha is advertised fails the stambha check.
+        std::fs::write(&msvm, b"x").unwrap();
+        std::fs::remove_file(&stambha).unwrap();
+        let mut missing_stambha = Vec::new();
+        windows_openvmm_runtime_checks(&[], portable.as_ref(), &mut |ok, what, detail| {
+            missing_stambha.push((ok, what.to_string(), detail));
+        });
+        assert!(missing_stambha.iter().any(|(ok, w, _)| !*ok && w == "stambha"));
     }
 }

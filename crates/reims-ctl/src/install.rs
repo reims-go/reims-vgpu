@@ -261,6 +261,31 @@ pub fn stambha_efi() -> Result<PathBuf> {
     )
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PortableRuntime {
+    #[serde(skip)]
+    pub root: PathBuf,
+    #[serde(default)]
+    pub commit: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// Discovers a portable OpenVMM runtime `manifest.json` from `runtime_roots()`.
+pub fn portable_runtime() -> Option<PortableRuntime> {
+    for root in runtime_roots() {
+        let manifest_path = paths::native(root.join("manifest.json"));
+        let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        if let Ok(mut rt) = serde_json::from_str::<PortableRuntime>(&text) {
+            rt.root = paths::native(root);
+            return Some(rt);
+        }
+    }
+    None
+}
+
 /// The QEMU binary for `profile`.
 pub fn qemu_binary(profile: Profile) -> Result<PathBuf> {
     if cfg!(windows) {
@@ -457,6 +482,9 @@ pub fn qemu_version(qemu: &Path) -> Option<String> {
         .arg("--version")
         .output()
         .ok()?;
+    if !o.status.success() {
+        return None;
+    }
     String::from_utf8_lossy(&o.stdout)
         .lines()
         .next()
