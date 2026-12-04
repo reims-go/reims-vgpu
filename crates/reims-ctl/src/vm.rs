@@ -74,6 +74,7 @@ pub enum ImageFormat {
     #[default]
     Qcow2,
     Raw,
+    Vhdx,
 }
 
 impl ImageFormat {
@@ -81,25 +82,27 @@ impl ImageFormat {
         match self {
             ImageFormat::Qcow2 => "qcow2",
             ImageFormat::Raw => "raw",
+            ImageFormat::Vhdx => "vhdx",
         }
     }
 
-    /// The format of the image at `path`, from its first bytes: qcow2's magic, else raw.
+    /// The format of the image at `path`, from its magic bytes: qcow2, vhdx, else raw.
     pub fn detect(path: &Path) -> Result<ImageFormat> {
         use std::io::Read;
-        let mut magic = [0u8; 4];
+        let mut magic = [0u8; 8];
         let mut f =
             std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
         let n = f.read(&mut magic)?;
-        Ok(if n == 4 && magic == *b"QFI\xfb" {
+        Ok(if n >= 4 && magic[..4] == *b"QFI\xfb" {
             ImageFormat::Qcow2
+        } else if n == 8 && magic == *b"vhdxfile" {
+            ImageFormat::Vhdx
         } else {
             ImageFormat::Raw
         })
     }
 
-    /// The bytes the guest's disk of the image at `path`, in this format, holds: a qcow2 image's
-    /// virtual size, from its header, or a raw image's length.
+    /// The bytes the guest's disk of the image at `path`, in this format, holds.
     pub fn guest_bytes(self, path: &Path) -> Result<u64> {
         match self {
             ImageFormat::Qcow2 => {
@@ -116,8 +119,117 @@ impl ImageFormat {
             ImageFormat::Raw => Ok(std::fs::metadata(path)
                 .with_context(|| format!("read {}", path.display()))?
                 .len()),
+            ImageFormat::Vhdx => {
+                if let Some(sz) = vhdx_virtual_size_from_header(path)? {
+                    return Ok(sz);
+                }
+                let img = crate::install::openvmm_img()?;
+                let out = std::process::Command::new(&img)
+                    .args(["info", "--json"])
+                    .arg(path)
+                    .output()
+                    .with_context(|| format!("run {}", img.display()))?;
+                if !out.status.success() {
+                    bail!(
+                        "openvmm-img info {} failed: {}",
+                        path.display(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                let info: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+                info.get("virtual-size")
+                    .and_then(|v| v.as_u64())
+                    .with_context(|| format!("missing virtual-size for {}", path.display()))
+            }
         }
     }
+}
+
+/// Reads a VHDX image's VirtualDiskSize directly from its active metadata table without running an
+/// external binary (handles standard VHDX 1.0 files where Metadata Region is present).
+fn vhdx_virtual_size_from_header(path: &Path) -> Result<Option<u64>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const REGION_SIG: &[u8; 4] = b"regi";
+    // Virtual Disk Size metadata item GUID (bytes in little-endian MS GUID order):
+    // 2FA54224-CD1B-4876-B211-5DBED83BF4B8
+    const VIRTUAL_DISK_SIZE_GUID: [u8; 16] = [
+        0x24, 0x42, 0xA5, 0x2F, 0x1B, 0xCD, 0x76, 0x48, 0xB2, 0x11, 0x5D, 0xBE, 0xD8, 0x3B, 0xF4,
+        0xB8,
+    ];
+    // Metadata Region GUID: 8B7CA206-4790-4B9A-B8FE-575F050F886E
+    const METADATA_REGION_GUID: [u8; 16] = [
+        0x06, 0xA2, 0x7C, 0x8B, 0x90, 0x47, 0x9A, 0x4B, 0xB8, 0xFE, 0x57, 0x5F, 0x05, 0x0F, 0x88,
+        0x6E,
+    ];
+    let mut f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut id = [0u8; 8];
+    if f.read_exact(&mut id).is_err() || &id != b"vhdxfile" {
+        return Ok(None);
+    }
+    let mut best_seq = 0u64;
+    let mut data_write_guid = [0u8; 16];
+    let mut found_hdr = false;
+    for off in [64 * 1024u64, 128 * 1024u64] {
+        if f.seek(SeekFrom::Start(off)).is_err() {
+            continue;
+        }
+        let mut h = [0u8; 4096];
+        if f.read_exact(&mut h).is_err() || &h[0..4] != b"head" {
+            continue;
+        }
+        let seq = u64::from_le_bytes(h[8..16].try_into().unwrap());
+        if !found_hdr || seq > best_seq {
+            best_seq = seq;
+            data_write_guid.copy_from_slice(&h[32..48]);
+            found_hdr = true;
+        }
+    }
+    let _ = (found_hdr, data_write_guid);
+    let mut meta_off = None;
+    for r_off in [192 * 1024u64, 256 * 1024u64] {
+        if f.seek(SeekFrom::Start(r_off)).is_err() {
+            continue;
+        }
+        let mut reg = [0u8; 4096];
+        if f.read_exact(&mut reg).is_err() || &reg[0..4] != REGION_SIG {
+            continue;
+        }
+        let count = u32::from_le_bytes(reg[8..12].try_into().unwrap()) as usize;
+        for i in 0..count.min(120) {
+            let e = &reg[16 + i * 32..16 + (i + 1) * 32];
+            if e[0..16] == METADATA_REGION_GUID {
+                meta_off = Some(u64::from_le_bytes(e[16..24].try_into().unwrap()));
+                break;
+            }
+        }
+        if meta_off.is_some() {
+            break;
+        }
+    }
+    let Some(moff) = meta_off else {
+        return Ok(None);
+    };
+    if f.seek(SeekFrom::Start(moff)).is_err() {
+        return Ok(None);
+    }
+    let mut mhdr = [0u8; 64 * 1024];
+    if f.read_exact(&mut mhdr).is_err() || &mhdr[0..8] != b"metadata" {
+        return Ok(None);
+    }
+    let entries = u16::from_le_bytes(mhdr[10..12].try_into().unwrap()) as usize;
+    for i in 0..entries.min(2047) {
+        let e = &mhdr[32 + i * 32..32 + (i + 1) * 32];
+        if e[0..16] == VIRTUAL_DISK_SIZE_GUID {
+            let item_off = u32::from_le_bytes(e[16..20].try_into().unwrap()) as usize;
+            let item_len = u32::from_le_bytes(e[20..24].try_into().unwrap()) as usize;
+            if item_len >= 8 && item_off + 8 <= mhdr.len() {
+                return Ok(Some(u64::from_le_bytes(
+                    mhdr[item_off..item_off + 8].try_into().unwrap(),
+                )));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The guest's graphics device.
@@ -959,11 +1071,32 @@ impl Vm {
     }
 
     pub fn qemu_log(&self) -> PathBuf {
-        self.logs_dir().join("qemu.log")
+        self.logs_dir().join(if cfg!(windows) {
+            "openvmm.log"
+        } else {
+            "qemu.log"
+        })
     }
 
     pub fn serial_log(&self) -> PathBuf {
         self.logs_dir().join("serial.log")
+    }
+
+    pub fn vmgs_file(&self) -> PathBuf {
+        self.dir.join("nvram.vmgs")
+    }
+
+    pub fn stambha_esp(&self) -> PathBuf {
+        self.dir.join("stambha-esp.img")
+    }
+
+    pub fn vmmctl_socket(&self) -> PathBuf {
+        vmmctl_socket_in(
+            &self.dir,
+            &self.config.name,
+            &paths::runtime_dir(),
+            &paths::short_runtime_dir(),
+        )
     }
 
     pub fn pidfile(&self) -> PathBuf {
@@ -977,11 +1110,17 @@ impl Vm {
         if let Some(q) = &self.config.q35 {
             v.extend([&q.opencore, &q.firmware_code, &q.firmware_vars].map(|p| self.path(p)));
             v.extend(q.installer.as_deref().map(|p| self.path(p)));
+            if cfg!(windows) {
+                v.push(self.vmgs_file());
+            }
         }
         if let Some(a) = &self.config.vmapple {
             v.push(self.path(&a.aux));
             v.push(self.aux_trimmed());
             v.push(self.ambrosia_config());
+            if cfg!(windows) {
+                v.push(self.stambha_esp());
+            }
         }
         v
     }
@@ -1018,15 +1157,38 @@ impl Vm {
     }
 }
 
-/// The pid file QEMU writes in a VM's directory while it runs.
+/// The pid file the VMM writes in a VM's directory while it runs.
 pub fn pidfile_in(dir: &Path) -> PathBuf {
-    dir.join("qemu.pid")
+    dir.join(if cfg!(windows) {
+        "openvmm.pid"
+    } else {
+        "qemu.pid"
+    })
 }
 
 /// The longest path a Unix socket of reims-ctl's takes: std refuses one of sun_path's size or
 /// more, which on macOS is 104 bytes (Linux's is 108), though macOS and QEMU take 104 (measured
 /// 2026-10-23, M3 Max).
 const SOCKET_PATH_MAX: usize = 103;
+
+pub fn vmmctl_socket_in(dir: &Path, name: &str, runtime: &Path, short: &Path) -> PathBuf {
+    let own = dir.join("vmmctl.sock");
+    if own.as_os_str().len() < 100 {
+        return own;
+    }
+    let named = runtime.join(format!("{name}.vmmctl"));
+    if named.as_os_str().len() <= SOCKET_PATH_MAX {
+        return named;
+    }
+    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let hashed = runtime.join(format!("{hash:016x}.vmmctl"));
+    if hashed.as_os_str().len() <= SOCKET_PATH_MAX {
+        return hashed;
+    }
+    short.join(format!("{hash:016x}.vmmctl"))
+}
 
 /// The QMP socket of the VM named `name` in `dir`: `qmp.sock` in `dir` where that path is
 /// shorter than 100 bytes; else `<name>.qmp` in `runtime`, where that fits a socket; else, for

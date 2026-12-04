@@ -377,14 +377,19 @@ impl App {
 
     fn new(host: Host) -> Result<App> {
         let mut app = App::with(host);
-        app.qemu = host
-            .default_profile()
-            .and_then(|p| install::qemu_binary(p).ok())
-            .map(|q| {
-                install::qemu_version(&q)
-                    .map(|v| v.replace("QEMU emulator version ", "QEMU "))
-                    .unwrap_or_else(|| paths::tilde(&q))
-            });
+        app.qemu = if host.os == Os::Windows {
+            install::openvmm_binary()
+                .ok()
+                .map(|p| format!("OpenVMM ({})", paths::tilde(&p)))
+        } else {
+            host.default_profile()
+                .and_then(|p| install::qemu_binary(p).ok())
+                .map(|q| {
+                    install::qemu_version(&q)
+                        .map(|v| v.replace("QEMU emulator version ", "QEMU "))
+                        .unwrap_or_else(|| paths::tilde(&q))
+                })
+        };
         app.reload()?;
         if !app.rows.is_empty() {
             app.table.select(Some(0));
@@ -404,13 +409,15 @@ impl App {
                 Level::Error,
             );
         } else if app.qemu.is_none() {
-            app.say(
-                &format!(
+            let msg = if host.os == Os::Windows {
+                "OpenVMM is not installed: install the portable OpenVMM runtime or set REIMS_CTL_OPENVMM".to_string()
+            } else {
+                format!(
                     "QEMU is not installed: run {} in your reims-vgpu checkout",
                     install::INSTALL_SCRIPT
-                ),
-                Level::Warn,
-            );
+                )
+            };
+            app.say(&msg, Level::Warn);
         }
         Ok(app)
     }
@@ -1667,8 +1674,9 @@ impl App {
                 let script = inv.shell_script(&cli::script_comment(&vm));
                 self.overlay = Some(Overlay::Text {
                     title: format!(
-                        "{}: the QEMU command  (w write launch.sh · y copy · Esc close)",
-                        vm.name()
+                        "{}: the {} command  (w write launch.sh · y copy · Esc close)",
+                        vm.name(),
+                        if cfg!(windows) { "OpenVMM" } else { "QEMU" },
                     ),
                     lines: script.lines().map(String::from).collect(),
                     scroll: 0,

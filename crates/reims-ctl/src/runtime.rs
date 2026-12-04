@@ -92,8 +92,14 @@ fn preflight_on(vm: &Vm, host: Host, kernel: &dyn Fn() -> Option<(u32, u32)>) ->
         Profile::Q35X86_64 => {
             let q = c.q35.as_ref().unwrap();
             need(&vm.path(&q.opencore), "the OpenCore image")?;
-            need(&vm.path(&q.firmware_code), "the firmware")?;
-            need(&vm.path(&q.firmware_vars), "the firmware variables")?;
+            if host.os == Os::Windows {
+                if !vm.path(&q.firmware_code).exists() && crate::install::msvm_fd().is_err() {
+                    bail!("MSVM.fd firmware is missing (install portable runtime or set REIMS_OPENVMM_MSVM_FD)");
+                }
+            } else {
+                need(&vm.path(&q.firmware_code), "the firmware")?;
+                need(&vm.path(&q.firmware_vars), "the firmware variables")?;
+            }
             if let Some(i) = q.installer.as_ref().map(|i| vm.path(i))
                 && !i.exists()
             {
@@ -107,7 +113,14 @@ fn preflight_on(vm: &Vm, host: Host, kernel: &dyn Fn() -> Option<(u32, u32)>) ->
         }
         Profile::VmappleArm64 => {
             let a = c.vmapple.as_ref().unwrap();
-            if !vm.aux_trimmed().exists() {
+            if host.os == Os::Windows {
+                if !vm.stambha_esp().exists() && crate::install::stambha_efi().is_err() {
+                    bail!("stambha.efi / stambha-esp.img is missing (install portable runtime or set REIMS_STAMBHA_EFI)");
+                }
+                if crate::install::msvm_fd().is_err() {
+                    bail!("MSVM.fd firmware is missing (install portable runtime or set REIMS_OPENVMM_MSVM_FD)");
+                }
+            } else if !vm.aux_trimmed().exists() {
                 need(&vm.path(&a.aux), "the auxiliary storage")?;
             }
             if c.graphics() != Graphics::ReimsVgpu {
@@ -481,6 +494,30 @@ fn rotate(path: &Path) {
 }
 
 pub fn context(vm: &Vm, host: Host) -> Result<Ctx> {
+    if host.os == Os::Windows {
+        let qemu = crate::install::openvmm_binary()?;
+        let screen = crate::host::has_screen(&vm.config.extra_env);
+        let graphics_rom = if vm.config.profile == Profile::Q35X86_64
+            && vm.config.graphics() == Graphics::ReimsVgpu
+        {
+            crate::install::reims_graphics_rom()
+                .or_else(|_| crate::prebuilt::graphics_rom())?
+        } else {
+            std::path::PathBuf::new()
+        };
+        return Ok(Ctx {
+            host,
+            qemu,
+            audio_backend: "none".into(),
+            sound: crate::os::sound_devices(),
+            nested_vmx: false,
+            avx512_xstate: false,
+            smbios_memory_type: false,
+            screen,
+            graphics_rom,
+            arm64: None,
+        });
+    }
     let qemu = crate::install::qemu_binary(vm.config.profile)?;
     let backends = crate::install::audio_backends(&qemu);
     let audio_backend = crate::install::default_audio_backend(&backends);
@@ -607,6 +644,22 @@ pub fn trim_aux(vm: &Vm) -> Result<()> {
 pub fn invocation_for_print(vm: &Vm, host: Host) -> Result<Invocation> {
     let ctx = context(vm, host).unwrap_or_else(|_| {
         let qemu = crate::install::qemu_binary_or_default(vm.config.profile);
+        if host.os == Os::Windows {
+            return Ctx {
+                host,
+                qemu,
+                audio_backend: "none".into(),
+                sound: crate::os::sound_devices(),
+                nested_vmx: false,
+                avx512_xstate: false,
+                smbios_memory_type: false,
+                screen: crate::host::has_screen(&vm.config.extra_env),
+                graphics_rom: crate::install::reims_graphics_rom()
+                    .or_else(|_| crate::prebuilt::graphics_rom())
+                    .unwrap_or_else(|_| crate::prebuilt::graphics_rom_path()),
+                arm64: None,
+            };
+        }
         let avx512_xstate = avx512_xstate(vm, host, &qemu);
         let smbios_memory_type = smbios_memory_type(vm, &qemu);
         Ctx {
@@ -667,7 +720,11 @@ fn prepare_run(vm: &Vm) -> Result<std::path::PathBuf> {
     if vm.config.logs.enabled {
         rotate(&vm.serial_log());
     }
-    let sock = vm.qmp_socket();
+    let sock = if cfg!(windows) {
+        vm.vmmctl_socket()
+    } else {
+        vm.qmp_socket()
+    };
     if let Some(d) = sock.parent().filter(|d| *d != vm.dir) {
         private_dir(d)?;
     }
@@ -696,6 +753,9 @@ pub fn prepare(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Vec<String> {
     }
     // An update's change that waited while the VM ran (crate::migrate).
     crate::migrate::at_start(vm, progress);
+    if cfg!(windows) {
+        cold_migrate_for_openvmm(vm, progress, &mut w);
+    }
     let name = vm.name().to_string();
     if crate::opencore::holds_unused_guest_kexts(vm) {
         let graphics = vm.config.graphics().name();
@@ -905,7 +965,7 @@ pub fn start(vm: &Vm, host: Host, progress: &mut dyn FnMut(&str)) -> Result<Star
         );
     }
     preflight(vm, host)?;
-    if vm.config.profile == Profile::VmappleArm64 {
+    if vm.config.profile == Profile::VmappleArm64 && host.os != Os::Windows {
         crate::ambrosia::image()?;
         trim_aux(vm)?;
     }
@@ -962,7 +1022,14 @@ pub fn start(vm: &Vm, host: Host, progress: &mut dyn FnMut(&str)) -> Result<Star
         loop {
             if let Some(p) = pid(vm) {
                 seen = true;
-                if qmp::Qmp::connect(&sock, Duration::from_secs(2)).is_ok() {
+                let ready = if host.os == Os::Windows {
+                    crate::vmmctl::VmmCtl::connect(&sock, Duration::from_secs(2))
+                        .and_then(|mut c| c.ping())
+                        .is_ok()
+                } else {
+                    qmp::Qmp::connect(&sock, Duration::from_secs(2)).is_ok()
+                };
+                if ready {
                     return Ok(started(p));
                 }
             } else if seen || Instant::now() > deadline - Duration::from_secs(50) {
@@ -1048,6 +1115,47 @@ pub fn stop(
         progress("not running");
         return Ok(());
     };
+    if cfg!(windows) {
+        let sock = vm.vmmctl_socket();
+        if !force {
+            let asked = match crate::vmmctl::VmmCtl::connect(&sock, Duration::from_secs(5))
+                .and_then(|mut c| c.graceful_shutdown())
+            {
+                Ok(()) => {
+                    progress("asked the guest to shut down (Control-Option-Command-Power)");
+                    true
+                }
+                Err(e) => {
+                    progress(&keys_unsent(&e));
+                    false
+                }
+            };
+            let start = Instant::now();
+            let button_at = timeout.unwrap_or(DEFAULT_STOP_TIMEOUT) / 3;
+            let mut button = false;
+            while timeout.is_none_or(|t| start.elapsed() < t) {
+                if !alive(p) {
+                    progress("shut down");
+                    return Ok(());
+                }
+                if !button && (!asked || start.elapsed() >= button_at) {
+                    button = true;
+                    match crate::vmmctl::run(&sock, Duration::from_secs(5), "powerdown") {
+                        Ok(_) => progress("still running: pressed its power button"),
+                        Err(e) if !asked && timeout.is_none() => bail!(
+                            "{e:#}: neither the keys nor the power button reach {}, which runs on; \
+                             a forced stop powers it off",
+                            vm.name()
+                        ),
+                        Err(_) => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            progress(NO_SHUTDOWN);
+        }
+        return power_off(vm, p, &mut progress);
+    }
     let sock = vm.qmp_socket();
     if !force {
         let chord: Vec<_> = ["ctrl", "alt", "meta_l", "power"]
@@ -1105,7 +1213,11 @@ pub const NO_SHUTDOWN: &str = "the guest did not shut down in time (a question a
 /// Powers the VM off: QMP's `quit`, then, where QEMU has not ended [`crate::os::QUIT_WAIT`] on,
 /// each of [`crate::os::ENDS`] in turn, 5 s apart.
 fn power_off(vm: &Vm, p: i32, progress: &mut impl FnMut(&str)) -> Result<()> {
-    let _ = qmp::run(&vm.qmp_socket(), "quit", None);
+    if cfg!(windows) {
+        let _ = crate::vmmctl::run(&vm.vmmctl_socket(), Duration::from_secs(5), "quit");
+    } else {
+        let _ = qmp::run(&vm.qmp_socket(), "quit", None);
+    }
     if wait_gone(p, crate::os::QUIT_WAIT) {
         progress("powered off");
         return Ok(());
@@ -1117,7 +1229,121 @@ fn power_off(vm: &Vm, p: i32, progress: &mut impl FnMut(&str)) -> Result<()> {
             return Ok(());
         }
     }
-    bail!("QEMU (pid {p}) did not exit")
+    bail!("VM (pid {p}) did not exit")
+}
+
+/// Automatically converts legacy read-only `.qcow2` disks / OpenCore images to OpenVMM `.vhdx` /
+/// patched raw `.img` on Windows while leaving original `.qcow2` files untouched.
+fn cold_migrate_for_openvmm(vm: &mut Vm, progress: &mut dyn FnMut(&str), warnings: &mut Vec<String>) {
+    if vm.config.disk_format == ImageFormat::Qcow2 && crate::install::openvmm_img().is_ok() {
+        let src = vm.disk();
+        let target_rel = vm.config.disk.with_extension("vhdx");
+        let dst = vm.path(&target_rel);
+        if src.is_file() {
+            if !dst.exists() {
+                progress(&format!(
+                    "cold-migrating {} to VHDX (keeping original read-only)",
+                    src.display()
+                ));
+                let part = dst.with_extension("vhdx.part");
+                let conv = crate::create::openvmm_img(&[
+                    "convert".as_ref(),
+                    "--verify".as_ref(),
+                    "-f".as_ref(),
+                    "qcow2".as_ref(),
+                    "-O".as_ref(),
+                    "vhdx".as_ref(),
+                    src.as_os_str(),
+                    part.as_os_str(),
+                ])
+                .and_then(|()| std::fs::rename(&part, &dst).map_err(Into::into));
+                if let Err(e) = conv {
+                    let _ = std::fs::remove_file(&part);
+                    warnings.push(format!("failed to cold-migrate disk to VHDX: {e:#}"));
+                    return;
+                }
+            }
+            vm.config.disk = target_rel;
+            vm.config.disk_format = ImageFormat::Vhdx;
+            if let Some(q) = vm.config.q35.as_mut() {
+                q.disk_controller = DiskController::Nvme;
+            }
+            if let Err(e) = vm.save() {
+                warnings.push(format!("save migrated vm.toml: {e:#}"));
+            }
+        }
+    }
+    if let Some(q) = vm.config.q35.clone() {
+        let mut changed = false;
+        if q.opencore_format == ImageFormat::Qcow2 && crate::install::openvmm_img().is_ok() {
+            let src = vm.path(&q.opencore);
+            let dst = vm.dir.join("opencore.img");
+            if src.is_file() {
+                if !dst.exists() {
+                    let part = vm.dir.join("opencore.img.part");
+                    let conv = crate::create::openvmm_img(&[
+                        "convert".as_ref(),
+                        "-f".as_ref(),
+                        "qcow2".as_ref(),
+                        "-O".as_ref(),
+                        "raw".as_ref(),
+                        src.as_os_str(),
+                        part.as_os_str(),
+                    ])
+                    .and_then(|()| std::fs::rename(&part, &dst).map_err(Into::into));
+                    if let Err(e) = conv {
+                        let _ = std::fs::remove_file(&part);
+                        warnings.push(format!("cold-migrate OpenCore image failed: {e:#}"));
+                    }
+                }
+                if dst.is_file() {
+                    if let Some(qm) = vm.config.q35.as_mut() {
+                        qm.opencore = "opencore.img".into();
+                        qm.opencore_format = ImageFormat::Raw;
+                        qm.firmware_code = "MSVM.fd".into();
+                        qm.firmware_vars = "nvram.vmgs".into();
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(qm) = &vm.config.q35
+            && qm.opencore_format == ImageFormat::Raw
+            && let (Ok(shim_p), Ok(gop_p)) = (
+                crate::install::oc_shim_efi(),
+                crate::install::reims_graphics_efi(),
+            )
+        {
+            let oc_path = vm.path(&qm.opencore);
+            if oc_path.is_file()
+                && let (Ok(shim), Ok(gop)) = (std::fs::read(&shim_p), std::fs::read(&gop_p))
+                && !crate::opencore::is_openvmm_patched(&oc_path, &shim, &gop)
+            {
+                progress("patching OpenCore ESP for OpenVMM/MSVM.fd");
+                if let Err(e) = crate::opencore::patch_for_openvmm(&oc_path, &shim, &gop) {
+                    warnings.push(format!("patch OpenCore ESP failed: {e:#}"));
+                }
+            }
+        }
+        if changed && let Err(e) = vm.save() {
+            warnings.push(format!("save migrated OpenCore settings: {e:#}"));
+        }
+    }
+    if vm.config.profile == Profile::VmappleArm64
+        && let Some(a) = &vm.config.vmapple
+        && !vm.stambha_esp().exists()
+        && let Ok(stambha_p) = crate::install::stambha_efi()
+        && let Ok(bytes) = std::fs::read(&stambha_p)
+        && let Err(e) = crate::opencore::write_stambha_esp(
+            &vm.stambha_esp(),
+            &bytes,
+            vm.config.cpus,
+            a.ecid,
+            &vm.disk(),
+        )
+    {
+        warnings.push(format!("build stambha-esp.img failed: {e:#}"));
+    }
 }
 
 fn wait_gone(p: i32, t: Duration) -> bool {
@@ -1272,7 +1498,7 @@ pub(crate) fn test_qemu(pidfile: &Path, secs: u32) -> TestQemu {
     static N: AtomicU32 = AtomicU32::new(0);
     let me = std::env::current_exe().unwrap();
     let n = N.fetch_add(1, Ordering::Relaxed);
-    let exe = me.with_file_name(format!("qemu-system-test-{}-{n}.exe", std::process::id()));
+    let exe = me.with_file_name(format!("openvmm-test-{}-{n}.exe", std::process::id()));
     std::fs::copy(&me, &exe).unwrap();
     let child = std::process::Command::new(&exe)
         .args(["--exact", "runtime::tests::fake_qemu", "--nocapture"])
@@ -1839,7 +2065,11 @@ mod tests {
             dir: d.clone(),
             config: toml::from_str(config).unwrap(),
         };
-        let sock = vm.qmp_socket();
+        let sock = if cfg!(windows) {
+            vm.vmmctl_socket()
+        } else {
+            vm.qmp_socket()
+        };
         std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
         std::fs::write(&sock, "").unwrap();
         std::fs::write(vm.pidfile(), "1234\n").unwrap();
@@ -1906,6 +2136,24 @@ mod tests {
         assert!(not_dir.is_err(), "{not_dir:?}");
     }
 
+    fn fake_vmmctl(sock: &Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        use std::io::BufRead;
+        let listener = crate::os::UnixListener::bind(sock).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            for mut conn in listener.incoming().map_while(Result::ok) {
+                let reader = std::io::BufReader::new(conn.try_clone().unwrap());
+                for line in reader.lines().map_while(Result::ok) {
+                    record.lock().unwrap().push(line.trim().to_string());
+                    let _ = conn.write_all(b"ok\n");
+                    let _ = conn.flush();
+                }
+            }
+        });
+        seen
+    }
+
     #[test]
     fn a_stop_timeout_of_0_waits_for_the_guest() {
         let d = std::env::temp_dir().join(format!("reims-ctl-stop-{}", std::process::id()));
@@ -1928,7 +2176,16 @@ mod tests {
         };
         let qemu = || test_qemu(&vm.pidfile(), 10);
         let mut running = qemu();
-        let asked = fake_qmp(&vm.qmp_socket());
+        let sock = if cfg!(windows) {
+            vm.vmmctl_socket()
+        } else {
+            vm.qmp_socket()
+        };
+        let asked = if cfg!(windows) {
+            fake_vmmctl(&sock)
+        } else {
+            fake_qmp(&sock)
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         let stopping = {
             let vm = vm.clone();
@@ -1947,14 +2204,18 @@ mod tests {
         let stopped = stopping.join().unwrap();
         let steps: Vec<String> = rx.try_iter().collect();
 
-        std::fs::remove_file(vm.qmp_socket()).unwrap();
+        std::fs::remove_file(&sock).unwrap();
         let mut running = qemu();
         let unreached = stop(&vm, false, vm.config.stop_timeout(), |_| {});
         let _ = running.kill();
         let _ = running.wait();
         std::fs::remove_dir_all(&d).unwrap();
 
-        assert_eq!(commands, ["send-key"]);
+        if cfg!(windows) {
+            assert!(commands.iter().any(|c| c == "powerdown"), "{commands:?}");
+        } else {
+            assert_eq!(commands, ["send-key"]);
+        }
         assert!(waited);
         stopped.unwrap();
         assert_eq!(

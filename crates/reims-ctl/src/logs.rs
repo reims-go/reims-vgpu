@@ -67,9 +67,16 @@ pub fn bundle(vm: &Vm, host: Host) -> Result<PathBuf> {
                 .as_bytes(),
         )?;
     }
-    // Before the logs are read, so that QEMU's ends with the counts as of the report.
+    // Before the logs are read, so that VMM log ends with the counts as of the report.
     let state = match runtime::pid(vm) {
-        Some(p) => format!("running, pid {p}\n{}\n", ask_counts(&vm.qmp_socket())),
+        Some(p) => {
+            let counts = if cfg!(windows) {
+                ask_counts_vmmctl(&vm.vmmctl_socket())
+            } else {
+                ask_counts(&vm.qmp_socket())
+            };
+            format!("running, pid {p}\n{counts}\n")
+        }
         None => "stopped\n".to_string(),
     };
     zip.add(&format!("{prefix}/state.txt"), state.as_bytes())?;
@@ -90,6 +97,17 @@ pub fn bundle(vm: &Vm, host: Host) -> Result<PathBuf> {
     }
     zip.finish()?;
     Ok(out)
+}
+
+/// Asks an OpenVMM VM on `socket` (`vmmctl.sock`) to write its degradation counts now.
+fn ask_counts_vmmctl(socket: &Path) -> String {
+    let asked = crate::vmmctl::VmmCtl::connect(socket, COUNTS_WAIT).and_then(|mut c| c.counts());
+    match asked {
+        Ok(()) => "degradation counts: the library wrote them into logs/openvmm.log for this \
+                   report, where it had counted any"
+            .to_string(),
+        Err(e) => format!("degradation counts: not written for this report: {e:#}"),
+    }
 }
 
 /// Asks the VM on QMP's `socket` to write its library's degradation counts into its QEMU log now

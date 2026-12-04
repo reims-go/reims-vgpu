@@ -156,7 +156,7 @@ impl Profile {
     pub fn supported_on(host: Host) -> &'static [Profile] {
         match (host.os, host.arch) {
             (Os::Linux, Arch::X86_64) => &[Profile::Q35X86_64, Profile::VmappleArm64],
-            (Os::Windows, Arch::X86_64) => &[Profile::Q35X86_64],
+            (Os::Windows, Arch::X86_64) => &[Profile::Q35X86_64, Profile::VmappleArm64],
             (Os::Mac | Os::Linux, Arch::Aarch64) => &[Profile::VmappleArm64],
             _ => &[],
         }
@@ -172,8 +172,9 @@ impl Profile {
     /// What it is, with its accelerator on `host`.
     pub fn describe(self, host: Host) -> &'static str {
         match (self, self.accel(host)) {
-            (Profile::Q35X86_64, "whpx") => "x86-64 macOS guest (q35 and OpenCore, WHPX)",
+            (Profile::Q35X86_64, "whpx") => "x86-64 macOS guest (OpenVMM/WHPX)",
             (Profile::Q35X86_64, _) => "x86-64 macOS guest (q35 and OpenCore, KVM)",
+            (Profile::VmappleArm64, "whpx") => "arm64 macOS guest (Stambha on OpenVMM/WHPX)",
             (Profile::VmappleArm64, "hvf") => "arm64 macOS guest (vmapple and Ambrosia, HVF)",
             (Profile::VmappleArm64, "kvm") => "arm64 macOS guest (vmapple and Ambrosia, KVM)",
             (Profile::VmappleArm64, _) => {
@@ -196,7 +197,7 @@ impl Profile {
     /// QEMU's emulation, on an x86-64 host.
     pub fn accel(self, host: Host) -> &'static str {
         match (self, host.os, host.arch) {
-            (Profile::Q35X86_64, Os::Windows, _) => "whpx",
+            (Profile::Q35X86_64 | Profile::VmappleArm64, Os::Windows, _) => "whpx",
             (Profile::Q35X86_64, ..) => "kvm",
             (Profile::VmappleArm64, Os::Mac, _) => "hvf",
             (Profile::VmappleArm64, _, Arch::Aarch64) => "kvm",
@@ -326,12 +327,16 @@ mod tests {
             arch: Arch::X86_64,
         };
         let q35 = Profile::Q35X86_64;
-        assert_eq!(Profile::supported_on(windows), [q35]);
+        let arm = Profile::VmappleArm64;
+        assert_eq!(Profile::supported_on(windows), [q35, arm]);
         assert_eq!(q35.accel(windows), "whpx");
+        assert_eq!(arm.accel(windows), "whpx");
         assert!(q35.section_ram(windows) && !q35.memfd_ram(windows));
         assert!(q35.ram_whole_at_start(windows));
         assert!(q35.gpu_choice(windows));
+        assert!(arm.gpu_choice(windows));
         assert!(q35.describe(windows).ends_with("WHPX)"));
+        assert!(arm.describe(windows).ends_with("WHPX)"));
         assert_eq!(windows.to_string(), "Windows on x86-64");
     }
 

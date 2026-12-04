@@ -81,8 +81,191 @@ impl Install {
     }
 }
 
+/// The OpenVMM binary on Windows.
+pub fn openvmm_binary() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("REIMS_CTL_OPENVMM") {
+        return Ok(paths::native(PathBuf::from(p)));
+    }
+    if let Some(p) = std::env::var_os("REIMS_CTL_QEMU") {
+        let pb = paths::native(PathBuf::from(p));
+        let is_openvmm = pb
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().starts_with("openvmm"));
+        if is_openvmm {
+            return Ok(pb);
+        }
+    }
+    for cand in runtime_bin_candidates("openvmm.exe") {
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    bail!(
+        "OpenVMM is not installed (openvmm.exe not found in REIMS_CTL_OPENVMM, beside \
+         reims-ctl.exe, REIMS_RUNTIME_DIR, or the portable runtime directory)"
+    )
+}
+
+pub fn openvmm_binary_or_default() -> PathBuf {
+    openvmm_binary().unwrap_or_else(|_| {
+        runtime_bin_candidates("openvmm.exe")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PathBuf::from("openvmm.exe"))
+    })
+}
+
+/// `openvmm-img.exe` on Windows, beside `openvmm.exe` or `reims-ctl.exe` or in the runtime.
+pub fn openvmm_img() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("REIMS_CTL_OPENVMM_IMG") {
+        let pb = paths::native(PathBuf::from(p));
+        if pb.is_file() {
+            return Ok(pb);
+        }
+        bail!("REIMS_CTL_OPENVMM_IMG points to missing {}", pb.display());
+    }
+    if let Ok(ovmm) = openvmm_binary() {
+        let sibling = ovmm.with_file_name(if cfg!(windows) {
+            "openvmm-img.exe"
+        } else {
+            "openvmm-img"
+        });
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    for cand in runtime_bin_candidates(if cfg!(windows) {
+        "openvmm-img.exe"
+    } else {
+        "openvmm-img"
+    }) {
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    bail!(
+        "openvmm-img.exe is missing: install the portable OpenVMM runtime or set \
+         REIMS_CTL_OPENVMM_IMG"
+    )
+}
+
+fn runtime_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = std::env::var_os("REIMS_RUNTIME_DIR") {
+        let p = paths::native(PathBuf::from(dir));
+        roots.push(p);
+    }
+    if let Ok(ovmm) = std::env::var("REIMS_CTL_OPENVMM") {
+        let p = paths::native(PathBuf::from(ovmm));
+        if let Some(parent) = p.parent() {
+            roots.push(parent.to_path_buf());
+            if let Some(grand) = parent.parent() {
+                roots.push(grand.to_path_buf());
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        roots.push(parent.to_path_buf());
+        if let Some(grand) = parent.parent() {
+            roots.push(grand.to_path_buf());
+        }
+    }
+    roots.push(paths::data_dir().join("runtime").join("current"));
+    roots.push(paths::qemu_root().join("current"));
+    roots
+}
+
+fn runtime_bin_candidates(name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for root in runtime_roots() {
+        out.push(paths::native(root.join("bin").join(name)));
+        out.push(paths::native(root.join(name)));
+    }
+    out
+}
+
+fn find_runtime_asset(env_keys: &[&str], rel_names: &[&str], label: &str) -> Result<PathBuf> {
+    for key in env_keys {
+        if let Some(v) = std::env::var_os(key) {
+            let p = paths::native(PathBuf::from(v));
+            if p.is_file() {
+                return Ok(p);
+            }
+            bail!("{key} points to missing {}", p.display());
+        }
+    }
+    for root in runtime_roots() {
+        for rel in rel_names {
+            for candidate in [
+                root.join(rel),
+                root.join("firmware").join(rel),
+                root.join("bin").join(rel),
+            ] {
+                let candidate = paths::native(candidate);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    bail!(
+        "{label} not found in portable runtime or via {}",
+        env_keys.join(" / ")
+    )
+}
+
+pub fn msvm_fd() -> Result<PathBuf> {
+    find_runtime_asset(&["REIMS_OPENVMM_MSVM_FD"], &["MSVM.fd"], "MSVM.fd")
+}
+
+pub fn oc_shim_efi() -> Result<PathBuf> {
+    find_runtime_asset(
+        &["REIMS_OPENVMM_OC_SHIM"],
+        &["reims-oc-shim.efi"],
+        "reims-oc-shim.efi",
+    )
+}
+
+pub fn reims_graphics_efi() -> Result<PathBuf> {
+    find_runtime_asset(
+        &["REIMS_OPENVMM_GRAPHICS_EFI"],
+        &["ReimsGraphics.efi", "ReimsGop.efi"],
+        "ReimsGraphics.efi",
+    )
+}
+
+pub fn reims_graphics_rom() -> Result<PathBuf> {
+    find_runtime_asset(
+        &["REIMS_OPENVMM_GRAPHICS_ROM"],
+        &["ReimsGraphics.rom"],
+        "ReimsGraphics.rom",
+    )
+}
+
+pub fn reims_vgpu_dll() -> Result<PathBuf> {
+    find_runtime_asset(
+        &["REIMS_VGPU_DLL", "REIMS_VGPU_LIB"],
+        &["reims_vgpu_c.dll", "reims_vgpu.dll"],
+        "reims_vgpu_c.dll",
+    )
+}
+
+pub fn stambha_efi() -> Result<PathBuf> {
+    find_runtime_asset(
+        &["REIMS_STAMBHA_EFI"],
+        &["stambha.efi", "stela-openvmm-arm64-gpu-stripped.efi", "stela.efi"],
+        "stambha.efi",
+    )
+}
+
 /// The QEMU binary for `profile`.
 pub fn qemu_binary(profile: Profile) -> Result<PathBuf> {
+    if cfg!(windows) {
+        return openvmm_binary();
+    }
     if let Some(p) = std::env::var_os("REIMS_CTL_QEMU") {
         return Ok(paths::native(PathBuf::from(p)));
     }
@@ -102,6 +285,9 @@ pub fn qemu_binary(profile: Profile) -> Result<PathBuf> {
 
 /// The QEMU binary for `profile`, or where it would be, for printing a command.
 pub fn qemu_binary_or_default(profile: Profile) -> PathBuf {
+    if cfg!(windows) {
+        return openvmm_binary_or_default();
+    }
     qemu_binary(profile).unwrap_or_else(|_| {
         paths::qemu_root()
             .join("current")
@@ -110,14 +296,13 @@ pub fn qemu_binary_or_default(profile: Profile) -> PathBuf {
     })
 }
 
-/// `qemu-img`, beside the QEMU binary.
+/// `qemu-img`, beside the QEMU binary (on Windows: `openvmm-img.exe`).
 pub fn qemu_img(profile: Profile) -> Result<PathBuf> {
+    if cfg!(windows) {
+        return openvmm_img();
+    }
     let bin = qemu_binary(profile)?;
-    let img = bin.with_file_name(if cfg!(windows) {
-        "qemu-img.exe"
-    } else {
-        "qemu-img"
-    });
+    let img = bin.with_file_name("qemu-img");
     if !img.exists() {
         bail!(
             "{} is missing: reinstall with {INSTALL_SCRIPT}",
@@ -422,6 +607,7 @@ mod tests {
     /// a running program by the path it started from, which a newer build then took. With none
     /// running it keeps the newest three.
     #[cfg(windows)]
+    #[cfg(unix)]
     #[test]
     fn the_installers_prune_keeps_every_build_while_a_qemu_runs_on_windows() {
         let dir = std::env::var_os("CARGO_MANIFEST_DIR")
@@ -753,6 +939,7 @@ mod tests {
     /// The installer's --skip-qemu keeps the installed QEMU: with none installed it ends at
     /// once, before it builds or installs anything, saying what to do. On a host reims-ctl has
     /// no VMs for (an Intel Mac) it ends before that, saying where it runs them.
+    #[cfg(unix)]
     #[test]
     fn the_installer_skips_qemu_only_where_one_is_installed() {
         let dir = std::env::var_os("CARGO_MANIFEST_DIR")
@@ -918,5 +1105,36 @@ mod tests {
         );
         assert_eq!(default_audio_backend(&v(&["none", "alsa"])), "alsa");
         assert_eq!(default_audio_backend(&v(&["none", "dbus"])), "none");
+    }
+
+    #[test]
+    fn openvmm_runtime_discovery_finds_env_and_runtime_layout() {
+        let env = crate::testenv::Env::new("openvmm-discovery");
+        let rt = env.root.join("rt");
+        let bin = rt.join("bin");
+        let fw = rt.join("firmware");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&fw).unwrap();
+        let ovmm = bin.join("openvmm.exe");
+        let img = bin.join("openvmm-img.exe");
+        let dll = bin.join("reims_vgpu_c.dll");
+        let msvm = fw.join("MSVM.fd");
+        let shim = fw.join("reims-oc-shim.efi");
+        let gfx_efi = fw.join("ReimsGraphics.efi");
+        let gfx_rom = fw.join("ReimsGraphics.rom");
+        let stambha = fw.join("stambha.efi");
+        for f in [&ovmm, &img, &dll, &msvm, &shim, &gfx_efi, &gfx_rom, &stambha] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        env.set("REIMS_RUNTIME_DIR", &rt);
+        env.set("REIMS_CTL_OPENVMM", &ovmm);
+        assert_eq!(openvmm_binary().unwrap(), ovmm);
+        assert_eq!(openvmm_img().unwrap(), img);
+        assert_eq!(reims_vgpu_dll().unwrap(), dll);
+        assert_eq!(msvm_fd().unwrap(), msvm);
+        assert_eq!(oc_shim_efi().unwrap(), shim);
+        assert_eq!(reims_graphics_efi().unwrap(), gfx_efi);
+        assert_eq!(reims_graphics_rom().unwrap(), gfx_rom);
+        assert_eq!(stambha_efi().unwrap(), stambha);
     }
 }

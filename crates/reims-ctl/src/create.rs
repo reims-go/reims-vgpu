@@ -195,7 +195,7 @@ pub fn create_with(
         bail!("{}", crate::host::UNSUPPORTED);
     }
     if profile == Profile::VmappleArm64 {
-        return create_vmapple(spec, progress, restorer, cancel);
+        return create_vmapple(spec, host, progress, restorer, cancel);
     }
     if spec.ipsw.is_some() {
         bail!("an IPSW makes an arm64 VM, not an x86-64 one");
@@ -228,7 +228,11 @@ pub fn create_with(
     }
     match &spec.opencore {
         Some(oc) => {
-            own_firmware(oc)?;
+            if host.os != crate::host::Os::Windows {
+                own_firmware(oc)?;
+            } else if !oc.is_file() {
+                bail!("the OpenCore image {} does not exist", oc.display());
+            }
         }
         // reims-util makes one, after the disk's copy.
         None => {
@@ -250,7 +254,7 @@ pub fn create_with(
         macos = Some(i.version);
     }
     let made = claim(&dir)?;
-    let result = make_q35(&spec, graphics, &dir, macos.as_deref(), progress);
+    let result = make_q35(&spec, host, graphics, &dir, macos.as_deref(), progress);
     finish(&spec.name, &dir, made, result, progress)
 }
 
@@ -293,6 +297,7 @@ fn finish(
 /// Makes an arm64 VM: macOS restored from the spec's IPSW onto a new raw disk.
 fn create_vmapple(
     spec: Spec,
+    host: Host,
     progress: &mut dyn FnMut(&str),
     restorer: &dyn Restorer,
     cancel: &std::sync::atomic::AtomicBool,
@@ -300,6 +305,64 @@ fn create_vmapple(
     // Held until the directory of a failed restore is gone, which the interface waits for as it
     // quits.
     let _busy = restore::Busy::new();
+    if spec.macos.is_some() || spec.installer.is_some() || spec.opencore.is_some() {
+        bail!(
+            "an arm64 VM's macOS comes from its IPSW: a download, an installer and OpenCore are \
+             for x86-64 VMs"
+        );
+    }
+    if spec.graphics.is_some_and(|g| g != Graphics::ReimsVgpu) {
+        bail!("an arm64 VM runs on reims-vgpu's own device, with no choice of graphics");
+    }
+    if host.os == crate::host::Os::Windows
+        && spec.ipsw.is_none()
+        && let Some(DiskSource::Existing { path, mode }) = spec.disk.clone()
+    {
+        if !path.is_file() {
+            bail!("the disk {} does not exist", path.display());
+        }
+        let dir = spec.dir.clone().unwrap_or_else(|| default_dir(&spec.name));
+        if dir.exists() && std::fs::read_dir(&dir)?.next().is_some() {
+            return Err(not_empty(&dir));
+        }
+        let made = claim(&dir)?;
+        let result = (|| -> Result<Vm> {
+            let (disk, disk_format) = import_disk(&path, mode, &dir, "disk", host, progress)?;
+            let mut c = base_config(&spec, Profile::VmappleArm64, disk, disk_format);
+            let ecid = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x1122_3344_5566_7788)
+                ^ ((std::process::id() as u64) << 32))
+                | 1;
+            let aux = dir.join(VMAPPLE_AUX);
+            if !aux.exists() {
+                std::fs::write(&aux, [])?;
+            }
+            c.vmapple = Some(Vmapple {
+                aux: VMAPPLE_AUX.into(),
+                ecid,
+            });
+            let vm = Vm {
+                dir: dir.clone(),
+                config: c,
+            };
+            if let Ok(stambha) = install::stambha_efi() {
+                let bytes = std::fs::read(&stambha)
+                    .with_context(|| format!("read {}", stambha.display()))?;
+                opencore::write_stambha_esp(
+                    &vm.stambha_esp(),
+                    &bytes,
+                    vm.config.cpus,
+                    ecid,
+                    &vm.disk(),
+                )?;
+            }
+            Ok(vm)
+        })();
+        return finish(&spec.name, &dir, made, result, progress);
+    }
+
     let Some(want) = spec.ipsw.clone() else {
         bail!("an arm64 VM is made from an IPSW: give one with --ipsw, or --ipsw latest");
     };
@@ -310,15 +373,6 @@ fn create_vmapple(
             bail!("an arm64 VM's disk is a new one its IPSW is restored onto, not an existing one")
         }
     };
-    if spec.macos.is_some() || spec.installer.is_some() || spec.opencore.is_some() {
-        bail!(
-            "an arm64 VM's macOS comes from its IPSW: a download, an installer and OpenCore are \
-             for x86-64 VMs"
-        );
-    }
-    if spec.graphics.is_some_and(|g| g != Graphics::ReimsVgpu) {
-        bail!("an arm64 VM runs on reims-vgpu's own device, with no choice of graphics");
-    }
     let dir = spec.dir.clone().unwrap_or_else(|| default_dir(&spec.name));
     if dir.exists() && std::fs::read_dir(&dir)?.next().is_some() {
         return Err(not_empty(&dir));
@@ -349,7 +403,7 @@ fn create_vmapple(
     };
     let made = claim(&dir)?;
     let result =
-        make_vmapple(&spec, &ipsw, size_mib, &dir, progress, restorer, cancel).map_err(|e| {
+        make_vmapple(&spec, host, &ipsw, size_mib, &dir, progress, restorer, cancel).map_err(|e| {
             let kept = keep_restore_log(&dir, &spec.name);
             // Stopped (Ctrl-C, or the interface quitting), it is no failure to report.
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
@@ -396,6 +450,7 @@ pub const VMAPPLE_AUX: &str = "aux.img";
 
 fn make_vmapple(
     spec: &Spec,
+    host: Host,
     ipsw: &Path,
     size_mib: u64,
     dir: &Path,
@@ -414,25 +469,53 @@ fn make_vmapple(
             bail!("the restore left no {f} in {}", dir.display());
         }
     }
-    let mut c = base_config(
-        spec,
-        Profile::VmappleArm64,
-        VMAPPLE_DISK.into(),
-        ImageFormat::Raw,
-    );
+    let (disk_name, disk_format) = if host.os == crate::host::Os::Windows {
+        let raw_disk = dir.join(VMAPPLE_DISK);
+        let vhdx = dir.join("disk.vhdx");
+        progress("converting restored disk to VHDX");
+        openvmm_img(&[
+            "convert".as_ref(),
+            "--verify".as_ref(),
+            "-f".as_ref(),
+            "raw".as_ref(),
+            "-O".as_ref(),
+            "vhdx".as_ref(),
+            raw_disk.as_os_str(),
+            vhdx.as_os_str(),
+        ])?;
+        let _ = std::fs::remove_file(&raw_disk);
+        (PathBuf::from("disk.vhdx"), ImageFormat::Vhdx)
+    } else {
+        (VMAPPLE_DISK.into(), ImageFormat::Raw)
+    };
+    let mut c = base_config(spec, Profile::VmappleArm64, disk_name, disk_format);
     c.vmapple = Some(Vmapple {
         aux: VMAPPLE_AUX.into(),
         ecid: restored.ecid,
     });
+    let vm = Vm {
+        dir: dir.to_path_buf(),
+        config: c,
+    };
+    if host.os == crate::host::Os::Windows
+        && let Ok(stambha) = install::stambha_efi()
+    {
+        let bytes =
+            std::fs::read(&stambha).with_context(|| format!("read {}", stambha.display()))?;
+        opencore::write_stambha_esp(
+            &vm.stambha_esp(),
+            &bytes,
+            vm.config.cpus,
+            restored.ecid,
+            &vm.disk(),
+        )?;
+    }
     progress(&format!(
         "restored macOS {} ({})",
         restored.version, restored.build
     ));
     first_boot(dir, progress);
-    Ok(Vm {
-        dir: dir.to_path_buf(),
-        config: c,
-    })
+    Ok(vm)
 }
 
 /// What the VM's first boot asks of the create after the restore: one boot, in which macOS makes
@@ -524,7 +607,23 @@ fn qemu_img(profile: Profile, args: &[&std::ffi::OsStr]) -> Result<()> {
         .with_context(|| format!("run {}", img.display()))?;
     if !out.status.success() {
         bail!(
-            "qemu-img failed: {}",
+            "{} failed: {}",
+            img.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn openvmm_img(args: &[&std::ffi::OsStr]) -> Result<()> {
+    let img = install::openvmm_img()?;
+    let out = Command::new(&img)
+        .args(args)
+        .output()
+        .with_context(|| format!("run {}", img.display()))?;
+    if !out.status.success() {
+        bail!(
+            "openvmm-img failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
@@ -628,40 +727,50 @@ fn mac_of_rom(rom: &str) -> Option<String> {
 /// Makes an x86-64 VM on `graphics`, which its settings save by name.
 fn make_q35(
     spec: &Spec,
+    host: Host,
     graphics: Graphics,
     dir: &Path,
     macos: Option<&str>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Vm> {
+    let is_windows = host.os == crate::host::Os::Windows;
     // The disk.
     let (disk, disk_format) = match spec.disk.clone() {
         Some(DiskSource::New { size_mib }) => {
             progress("creating the disk");
-            let d = dir.join("disk.qcow2");
-            qemu_img(
-                Profile::Q35X86_64,
-                &[
+            if is_windows {
+                let d = dir.join("disk.vhdx");
+                let bytes = size_mib << 20;
+                openvmm_img(&[
                     "create".as_ref(),
-                    "-q".as_ref(),
                     "-f".as_ref(),
-                    "qcow2".as_ref(),
+                    "vhdx".as_ref(),
                     d.as_os_str(),
-                    format!("{size_mib}M").as_ref(),
-                ],
-            )?;
-            (PathBuf::from("disk.qcow2"), ImageFormat::Qcow2)
+                    bytes.to_string().as_ref(),
+                ])?;
+                (PathBuf::from("disk.vhdx"), ImageFormat::Vhdx)
+            } else {
+                let d = dir.join("disk.qcow2");
+                qemu_img(
+                    Profile::Q35X86_64,
+                    &[
+                        "create".as_ref(),
+                        "-q".as_ref(),
+                        "-f".as_ref(),
+                        "qcow2".as_ref(),
+                        d.as_os_str(),
+                        format!("{size_mib}M").as_ref(),
+                    ],
+                )?;
+                (PathBuf::from("disk.qcow2"), ImageFormat::Qcow2)
+            }
         }
         Some(DiskSource::Existing { path, mode }) => {
-            import_disk(&path, mode, dir, "disk", progress)?
+            import_disk(&path, mode, dir, "disk", host, progress)?
         }
         None => bail!("give the VM a disk: a new one's size, or an existing image"),
     };
 
-    // OpenCore and OVMF: made for the VM, or copies of what was given. A made image presents the
-    // Mac an existing disk's macOS ran on where the image it booted from is beside it, else a Mac
-    // of its own. A Mac's ROM is its first network card's address: a new Mac's ROM is the VM's
-    // card's, and a VM presenting the disk's Mac takes that Mac's ROM for its card, unless a MAC
-    // was given.
     let kept = disks_mac(spec, progress);
     let mac = spec
         .mac
@@ -671,48 +780,123 @@ fn make_q35(
     let (oc_name, oc_format) = match &spec.opencore {
         None => {
             let kexts = reims_util::kext_args(graphics)?;
-            let image = dir.join("opencore.qcow2");
+            let qcow_path = dir.join("opencore.qcow2");
             match &kept {
                 Some((beside, id)) => {
                     progress(&format!(
                         "presenting the Mac macOS on this disk ran on, which {} presents",
                         paths::tilde(beside)
                     ));
-                    reims_util::opencore_presenting(&image, id, &kexts, progress)?;
+                    reims_util::opencore_presenting(&qcow_path, id, &kexts, progress)?;
                 }
                 None => {
-                    reims_util::opencore(&image, &mac, macos, &kexts, progress)?;
+                    reims_util::opencore(&qcow_path, &mac, macos, &kexts, progress)?;
                     if let Some(note) = new_mac_note(spec) {
                         progress(note);
                     }
                 }
             }
-            (PathBuf::from("opencore.qcow2"), ImageFormat::Qcow2)
+            if is_windows {
+                let raw_path = dir.join("opencore.img");
+                openvmm_img(&[
+                    "convert".as_ref(),
+                    "-f".as_ref(),
+                    "qcow2".as_ref(),
+                    "-O".as_ref(),
+                    "raw".as_ref(),
+                    qcow_path.as_os_str(),
+                    raw_path.as_os_str(),
+                ])?;
+                let _ = std::fs::remove_file(&qcow_path);
+                if let (Ok(shim_p), Ok(gop_p)) = (install::oc_shim_efi(), install::reims_graphics_efi())
+                {
+                    let shim = std::fs::read(&shim_p)
+                        .with_context(|| format!("read {}", shim_p.display()))?;
+                    let gop = std::fs::read(&gop_p)
+                        .with_context(|| format!("read {}", gop_p.display()))?;
+                    opencore::patch_for_openvmm(&raw_path, &shim, &gop)?;
+                }
+                (PathBuf::from("opencore.img"), ImageFormat::Raw)
+            } else {
+                (PathBuf::from("opencore.qcow2"), ImageFormat::Qcow2)
+            }
         }
         Some(src) => {
             progress("copying the OpenCore image");
             let format = ImageFormat::detect(src)?;
-            let name = format!(
-                "opencore.{}",
-                if format == ImageFormat::Qcow2 {
-                    "qcow2"
-                } else {
-                    "img"
+            if is_windows && format == ImageFormat::Qcow2 {
+                let raw_path = dir.join("opencore.img");
+                openvmm_img(&[
+                    "convert".as_ref(),
+                    "-f".as_ref(),
+                    "qcow2".as_ref(),
+                    "-O".as_ref(),
+                    "raw".as_ref(),
+                    src.as_os_str(),
+                    raw_path.as_os_str(),
+                ])?;
+                if let (Ok(shim_p), Ok(gop_p)) = (install::oc_shim_efi(), install::reims_graphics_efi())
+                {
+                    let shim = std::fs::read(&shim_p)
+                        .with_context(|| format!("read {}", shim_p.display()))?;
+                    let gop = std::fs::read(&gop_p)
+                        .with_context(|| format!("read {}", gop_p.display()))?;
+                    opencore::patch_for_openvmm(&raw_path, &shim, &gop)?;
                 }
-            );
-            copy::file(src, &dir.join(&name), progress)?;
-            (PathBuf::from(name), format)
+                (PathBuf::from("opencore.img"), ImageFormat::Raw)
+            } else {
+                let name = format!(
+                    "opencore.{}",
+                    if format == ImageFormat::Qcow2 {
+                        "qcow2"
+                    } else {
+                        "img"
+                    }
+                );
+                let dst = dir.join(&name);
+                copy::file(src, &dst, progress)?;
+                if is_windows
+                    && format == ImageFormat::Raw
+                    && let (Ok(shim_p), Ok(gop_p)) =
+                        (install::oc_shim_efi(), install::reims_graphics_efi())
+                {
+                    let shim = std::fs::read(&shim_p)
+                        .with_context(|| format!("read {}", shim_p.display()))?;
+                    let gop = std::fs::read(&gop_p)
+                        .with_context(|| format!("read {}", gop_p.display()))?;
+                    opencore::patch_for_openvmm(&dst, &shim, &gop)?;
+                }
+                (PathBuf::from(name), format)
+            }
         }
     };
-    // An image given brings its OVMF beside it, as a made one's is written beside it.
-    if let Some(src) = &spec.opencore {
-        let (code, vars) = own_firmware(src)?;
-        progress("copying the firmware");
-        copy::file(&code, &dir.join("OVMF_CODE.fd"), progress)?;
-        copy::file(&vars, &dir.join("OVMF_VARS.fd"), progress)?;
-    }
-    // A read-only source's copy is read-only too; the variables are written.
-    let _ = crate::os::make_writable(&dir.join("OVMF_VARS.fd"));
+    let (fw_code, fw_vars, disk_ctrl) = if is_windows {
+        if let Ok(msvm) = install::msvm_fd() {
+            copy::file(&msvm, &dir.join("MSVM.fd"), progress)?;
+        } else if let Some(src) = &spec.opencore
+            && let Ok((code, _)) = own_firmware(src)
+        {
+            copy::file(&code, &dir.join("MSVM.fd"), progress)?;
+        }
+        (
+            PathBuf::from("MSVM.fd"),
+            PathBuf::from("nvram.vmgs"),
+            DiskController::Nvme,
+        )
+    } else {
+        if let Some(src) = &spec.opencore {
+            let (code, vars) = own_firmware(src)?;
+            progress("copying the firmware");
+            copy::file(&code, &dir.join("OVMF_CODE.fd"), progress)?;
+            copy::file(&vars, &dir.join("OVMF_VARS.fd"), progress)?;
+        }
+        let _ = crate::os::make_writable(&dir.join("OVMF_VARS.fd"));
+        (
+            PathBuf::from("OVMF_CODE.fd"),
+            PathBuf::from("OVMF_VARS.fd"),
+            DiskController::Ahci,
+        )
+    };
 
     let installer = match spec.installer.clone() {
         Some(i) => Some(installer_media(&i, dir, progress)?),
@@ -724,12 +908,12 @@ fn make_q35(
     c.q35 = Some(Q35 {
         opencore: oc_name,
         opencore_format: oc_format,
-        firmware_code: "OVMF_CODE.fd".into(),
-        firmware_vars: "OVMF_VARS.fd".into(),
+        firmware_code: fw_code,
+        firmware_vars: fw_vars,
         installer,
         cpu_model: default_cpu_model(),
         cpu_flags: default_cpu_flags(),
-        disk_controller: DiskController::Ahci,
+        disk_controller: disk_ctrl,
         disk_port: 3,
     });
     Ok(Vm {
@@ -743,6 +927,7 @@ fn import_disk(
     mode: ImportMode,
     dir: &Path,
     stem: &str,
+    host: Host,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(PathBuf, ImageFormat)> {
     if !src.is_file() {
@@ -750,14 +935,44 @@ fn import_disk(
     }
     let src = std::fs::canonicalize(src)?;
     let format = ImageFormat::detect(&src)?;
+    if host.os == crate::host::Os::Windows {
+        return Ok(match mode {
+            ImportMode::InPlace => (src, format),
+            ImportMode::Copy => {
+                let name = format!("{stem}.vhdx");
+                let dst = dir.join(&name);
+                if format == ImageFormat::Vhdx {
+                    progress(&format!("copying {}", file_name(&src)));
+                    copy::file(&src, &dst, progress)?;
+                    let _ = crate::os::make_writable(&dst);
+                } else {
+                    progress(&format!(
+                        "converting {} to VHDX (keeping source untouched)",
+                        file_name(&src)
+                    ));
+                    openvmm_img(&[
+                        "convert".as_ref(),
+                        "--verify".as_ref(),
+                        "-f".as_ref(),
+                        format.as_str().as_ref(),
+                        "-O".as_ref(),
+                        "vhdx".as_ref(),
+                        src.as_os_str(),
+                        dst.as_os_str(),
+                    ])?;
+                }
+                (PathBuf::from(name), ImageFormat::Vhdx)
+            }
+        });
+    }
     Ok(match mode {
         ImportMode::InPlace => (src, format),
         ImportMode::Copy => {
             progress(&format!("copying {}", file_name(&src)));
-            let ext = if format == ImageFormat::Qcow2 {
-                "qcow2"
-            } else {
-                "img"
+            let ext = match format {
+                ImageFormat::Qcow2 => "qcow2",
+                ImageFormat::Vhdx => "vhdx",
+                ImageFormat::Raw => "img",
             };
             let name = format!("{stem}.{ext}");
             copy::file(&src, &dir.join(&name), progress)?;
@@ -843,6 +1058,32 @@ pub fn installer_media(src: &Path, dir: &Path, progress: &mut dyn FnMut(&str)) -
 /// image's size and why it is written in full, then how far it is: each whole percent, at most
 /// once a second but for the first and the last.
 fn convert_dmg(src: &Path, dst: &Path, progress: &mut dyn FnMut(&str)) -> Result<()> {
+    if cfg!(windows) {
+        let img = install::openvmm_img()?;
+        let name = file_name(src);
+        let total = raw_size(&img, src);
+        progress(&format!(
+            "converting {name} to a raw image{}",
+            total
+                .map(|t| format!(", {}", reims_util::size(t)))
+                .unwrap_or_default()
+        ));
+        let out = Command::new(&img)
+            .args(["convert", "-f", "dmg", "-O", "raw"])
+            .arg(src)
+            .arg(dst)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("run {}", img.display()))?;
+        if !out.status.success() {
+            bail!(
+                "openvmm-img convert failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        progress(&format!("converting {name} to a raw image: 100%"));
+        return Ok(());
+    }
     let img = install::qemu_img(Profile::Q35X86_64)?;
     let name = file_name(src);
     let total = raw_size(&img, src);
@@ -920,8 +1161,13 @@ fn convert_percent(line: &str) -> Option<u64> {
 
 /// The size of the raw image of the DMG `src`, as qemu-img reads it, or None where it reads none.
 fn raw_size(img: &Path, src: &Path) -> Option<u64> {
+    let args = if cfg!(windows) {
+        ["info", "--json", "-f", "dmg"]
+    } else {
+        ["info", "--output=json", "-f", "dmg"]
+    };
     let out = Command::new(img)
-        .args(["info", "--output=json", "-f", "dmg"])
+        .args(args)
         .arg(src)
         .stdin(Stdio::null())
         .output()
@@ -1493,14 +1739,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(vm.config.profile, Profile::VmappleArm64);
-        let windows = Host {
+        let unsupported = Host {
             os: crate::host::Os::Windows,
-            arch: crate::host::Arch::X86_64,
+            arch: crate::host::Arch::Aarch64,
         };
         let mut spec = arm64_spec(&env);
         spec.name = "w".into();
         spec.dir = Some(env.root.join("vms/w"));
-        let e = create_with(spec, windows, &mut |_| {}, &Fake::Succeeds, &cancel).unwrap_err();
+        let e = create_with(spec, unsupported, &mut |_| {}, &Fake::Succeeds, &cancel).unwrap_err();
         assert_eq!(e.to_string(), crate::host::UNSUPPORTED);
     }
 
@@ -1687,10 +1933,21 @@ mod tests {
             os: crate::host::Os::Windows,
             arch: crate::host::Arch::X86_64,
         };
-        let e = create_with(arm64_spec(&env), win, &mut |_| {}, &Fake::Succeeds, &cancel)
-            .unwrap_err()
-            .to_string();
+        let unsupported = Host {
+            os: crate::host::Os::Windows,
+            arch: crate::host::Arch::Aarch64,
+        };
+        let e = create_with(
+            arm64_spec(&env),
+            unsupported,
+            &mut |_| {},
+            &Fake::Succeeds,
+            &cancel,
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(e, crate::host::UNSUPPORTED);
+        assert!(Profile::supported_on(win).contains(&Profile::VmappleArm64));
         assert!(!dir.exists());
     }
 }

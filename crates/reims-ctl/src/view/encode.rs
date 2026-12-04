@@ -33,6 +33,67 @@ impl Frame {
     }
 }
 
+/// Reads a screendump in either 24/32-bit uncompressed BMP (`BM`, as OpenVMM writes) or
+/// binary PPM (`P6`, as QEMU writes).
+pub fn parse_frame(data: Arc<Vec<u8>>) -> Result<Frame> {
+    if data.starts_with(b"BM") {
+        parse_bmp(data)
+    } else {
+        parse_ppm(data)
+    }
+}
+
+/// Reads an uncompressed 24-bit BGR or 32-bit BGRA BMP image (`BM`), bottom-up or top-down,
+/// converting pixels into packed top-down RGB.
+pub fn parse_bmp(data: Arc<Vec<u8>>) -> Result<Frame> {
+    let b = &data[..];
+    if b.len() < 54 || &b[0..2] != b"BM" {
+        bail!("the screendump is not a BMP");
+    }
+    let data_off = u32::from_le_bytes(b[10..14].try_into()?) as usize;
+    let dib_size = u32::from_le_bytes(b[14..18].try_into()?) as usize;
+    if dib_size < 40 || b.len() < 14 + dib_size {
+        bail!("the BMP header is cut short");
+    }
+    let w_raw = i32::from_le_bytes(b[18..22].try_into()?);
+    let h_raw = i32::from_le_bytes(b[22..26].try_into()?);
+    let bpp = u16::from_le_bytes(b[28..30].try_into()?);
+    let compression = u32::from_le_bytes(b[30..34].try_into()?);
+    if w_raw <= 0 || h_raw == 0 || (bpp != 24 && bpp != 32) || (compression != 0 && compression != 3)
+    {
+        bail!("unsupported BMP format {w_raw}x{h_raw} bpp={bpp} comp={compression}");
+    }
+    let w = w_raw as u32;
+    let h = h_raw.unsigned_abs();
+    let top_down = h_raw < 0;
+    let bypp = (bpp / 8) as usize;
+    let row_stride = ((w as usize * bypp) + 3) & !3;
+    let needed = data_off
+        .checked_add(row_stride.checked_mul(h as usize).context("BMP too large")?)
+        .context("BMP overflow")?;
+    if b.len() < needed {
+        bail!("the BMP screendump's pixels are cut short");
+    }
+    let mut px = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h as usize {
+        let src_row = if top_down { y } else { h as usize - 1 - y };
+        let row_start = data_off + src_row * row_stride;
+        for x in 0..w as usize {
+            let p = row_start + x * bypp;
+            // BGR(A) -> RGB
+            px.push(b[p + 2]);
+            px.push(b[p + 1]);
+            px.push(b[p]);
+        }
+    }
+    Ok(Frame {
+        w,
+        h,
+        data: Arc::new(px),
+        off: 0,
+    })
+}
+
 /// Reads a binary PPM (P6, 8 bits a channel), as QEMU's screendump writes it: each row at its
 /// pixman line buffer's stride (ui/ui-qmp-cmds.c, `ppm_save`), which pads a row of a width not
 /// a multiple of 4, such as 1366's, to 4 bytes. Padded rows are copied together.

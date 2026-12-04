@@ -33,6 +33,7 @@ mod update;
 mod usb;
 mod view;
 mod vm;
+mod vmmctl;
 
 use clap::Parser;
 

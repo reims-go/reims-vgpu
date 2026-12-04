@@ -228,16 +228,6 @@ fn optp(p: &Path) -> String {
 
 pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
     let c = &vm.config;
-    let mut a: Vec<String> = Vec::new();
-    let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
-    push(&["-name", &c.name]);
-    match c.profile {
-        Profile::Q35X86_64 => q35(vm, ctx, &mut a)?,
-        Profile::VmappleArm64 => vmapple(vm, ctx, &mut a)?,
-    }
-    common(vm, ctx, &mut a)?;
-    a.extend(c.extra_args.iter().cloned());
-
     let mut env = Vec::new();
     let mut unset = vec!["REIMS_VGPU_WINDOW".to_string()];
     let graphics = c.graphics();
@@ -257,8 +247,6 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
     }
     if library && c.profile.gpu_choice(ctx.host) {
         if let Some((vendor, device)) = c.gpu.selected()? {
-            // The GPU first, every other GPU and driver kept: Mesa's device-select layer reads
-            // MESA_VK_DEVICE_SELECT, the loader VK_LOADER_DEVICE_SELECT (crate::gpu).
             env.push((
                 "MESA_VK_DEVICE_SELECT".into(),
                 format!("{vendor:04x}:{device:04x}"),
@@ -268,7 +256,6 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
                 format!("{vendor:#06x}:{device:#06x}"),
             ));
         } else if let Some(f) = &c.gpu.driver_file {
-            // The loader reads VK_DRIVER_FILES; loaders before 1.3.207 read VK_ICD_FILENAMES.
             let f = f.to_string_lossy().into_owned();
             env.push(("VK_DRIVER_FILES".into(), f.clone()));
             env.push(("VK_ICD_FILENAMES".into(), f));
@@ -277,8 +264,30 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
             }
         }
     }
+
+    let mut a: Vec<String> = Vec::new();
+    if ctx.host.os == Os::Windows {
+        openvmm_args(vm, ctx, &mut a)?;
+        if c.profile == Profile::Q35X86_64 {
+            let osk = std::env::var("REIMS_SMC_OSK")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| OSK.to_string());
+            env.push(("REIMS_SMC_OSK".into(), osk));
+        }
+        a.extend(c.extra_args.iter().cloned());
+    } else {
+        let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
+        push(&["-name", &c.name]);
+        match c.profile {
+            Profile::Q35X86_64 => q35(vm, ctx, &mut a)?,
+            Profile::VmappleArm64 => vmapple(vm, ctx, &mut a)?,
+        }
+        common(vm, ctx, &mut a)?;
+        a.extend(c.extra_args.iter().cloned());
+    }
+
     for (k, v) in &c.extra_env {
-        // A name the shell's export takes, so the printed script runs as start does.
         crate::vm::check_env_name(k)?;
         env.retain(|(ek, _)| ek != k);
         unset.retain(|u| u != k);
@@ -290,6 +299,218 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
         env,
         unset,
     })
+}
+
+fn openvmm_vgpu_dll(ctx: &Ctx) -> PathBuf {
+    crate::install::reims_vgpu_dll().unwrap_or_else(|_| {
+        ctx.qemu
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("reims_vgpu_c.dll")
+    })
+}
+
+fn openvmm_msvm_fd(vm: &Vm, _ctx: &Ctx) -> PathBuf {
+    if let Some(q) = &vm.config.q35 {
+        let candidate = vm.path(&q.firmware_code);
+        if candidate
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("MSVM.fd"))
+            && candidate.is_file()
+        {
+            return candidate;
+        }
+    }
+    crate::install::msvm_fd().unwrap_or_else(|_| vm.dir.join("MSVM.fd"))
+}
+
+fn openvmm_args(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
+    let c = &vm.config;
+    if !c.usb.is_empty() {
+        bail!("USB passthrough is not supported under Windows OpenVMM");
+    }
+    if !c.host_disks.is_empty() {
+        bail!("{}", crate::disks::ONLY);
+    }
+    let msvm = openvmm_msvm_fd(vm, ctx);
+    let dll = openvmm_vgpu_dll(ctx);
+    let win_mode = if opens_window(vm, ctx) {
+        let (w, h) = c.display.window_size().unwrap_or((1920, 1080));
+        format!("window={w}x{h}")
+    } else {
+        "headless".to_string()
+    };
+    let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
+    let vmgs_path = vm.vmgs_file();
+    let vmgs_arg = if vmgs_path.exists() {
+        format!("file:{}", vmgs_path.display())
+    } else {
+        format!("file:{};create=VMGS_DEFAULT,fmt-on-fail", vmgs_path.display())
+    };
+    match c.profile {
+        Profile::Q35X86_64 => {
+            let q = c.q35.as_ref().context("no [q35] settings")?;
+            if c.graphics() != Graphics::ReimsVgpu {
+                bail!("OpenVMM requires reims-vgpu graphics");
+            }
+            push(&[
+                "--single-process",
+                "--hypervisor",
+                "whp",
+                "--memory",
+                &format!("{}M", c.memory_mib),
+                "--processors",
+                &c.cpus.to_string(),
+                "--smt",
+                "off",
+                "--vps-per-socket",
+                &c.cpus.to_string(),
+                "--macos-x64-compat",
+                "--applesmc",
+                "--uefi",
+                &format!(
+                    "firmware={},console=com1,disable_frontpage,default_boot_always_attempt",
+                    msvm.display()
+                ),
+            ]);
+            if c.logs.enabled {
+                push(&["--com1", &format!("file={}", vm.serial_log().display())]);
+            }
+            push(&[
+                "--vmgs",
+                &vmgs_arg,
+                "--pcie-ecam-below-4gb",
+                "--pcie-root-complex",
+                "rc0,low_mmio=2688M,high_mmio=4G",
+                "--pcie-root-port",
+                "rc0:gpu",
+                "--reims-vgpu",
+                &format!(
+                    "port=gpu,{win_mode},rom={},dll={}",
+                    ctx.graphics_rom.display(),
+                    dll.display()
+                ),
+                "--pcie-root-port",
+                "rc0:xhci",
+                "--usb-xhci",
+                "xhci",
+                "--usb-device",
+                "mock-hid",
+                "--reims-input-listen",
+                &format!("unix:{}", vm.vmmctl_socket().display()),
+                "--pcie-root-port",
+                "rc0:oc",
+                "--nvme-pci",
+                "id=oc,pcie_port=oc,serial=REIMSOC0",
+                "--disk",
+                &format!("file:{},on=oc", vm.path(&q.opencore).display()),
+                "--pcie-root-port",
+                "rc0:sys",
+                "--nvme-pci",
+                "id=sys,pcie_port=sys,serial=reims-ctl",
+                "--disk",
+                &format!("file:{},on=sys", vm.disk().display()),
+            ]);
+            if let Some(inst) = &q.installer {
+                push(&[
+                    "--pcie-root-port",
+                    "rc0:inst",
+                    "--nvme-pci",
+                    "id=inst,pcie_port=inst,serial=REIMSINST",
+                    "--disk",
+                    &format!("file:{},ro,on=inst", vm.path(inst).display()),
+                ]);
+            }
+            for (i, hd) in c.host_disks.iter().enumerate() {
+                let id = format!("hd{i}");
+                push(&[
+                    "--pcie-root-port",
+                    &format!("rc0:{id}"),
+                    "--nvme-pci",
+                    &format!("id={id},pcie_port={id},serial=REIMSHD{i}"),
+                    "--disk",
+                    &format!("file:{},on={id}", hd.path.display()),
+                ]);
+            }
+        }
+        Profile::VmappleArm64 => {
+            let _v = c.vmapple.as_ref().context("no [vmapple] settings")?;
+            if c.graphics() != Graphics::ReimsVgpu {
+                bail!("an arm64 VM runs on reims-vgpu's own device");
+            }
+            if !c.host_disks.is_empty() {
+                bail!("{}", crate::disks::ONLY);
+            }
+            push(&[
+                "--single-process",
+                "--hypervisor",
+                "whp",
+                "--memory",
+                &format!("{}M", c.memory_mib),
+                "--processors",
+                &c.cpus.to_string(),
+                "--uefi",
+                &format!(
+                    "firmware={},console=com1,disable_frontpage,default_boot_always_attempt",
+                    msvm.display()
+                ),
+            ]);
+            if c.logs.enabled {
+                push(&["--com1", &format!("file={}", vm.serial_log().display())]);
+            }
+            push(&[
+                "--vmgs",
+                &vmgs_arg,
+                "--pcie-ecam-below-4gb",
+                "--pcie-root-complex",
+                "rc0,low_mmio=256M,high_mmio=16G",
+                "--pcie-root-port",
+                "rc0:boot",
+                "--nvme-pci",
+                "id=boot,pcie_port=boot,serial=STELAMEDIA",
+                "--disk",
+                &format!("file:{},ro,on=boot", vm.stambha_esp().display()),
+                "--pcie-root-port",
+                "rc0:storage",
+                "--nvme-pci",
+                "id=storage,pcie_port=storage,serial=STELAANS",
+                "--disk",
+                &format!("file:{},on=storage", vm.disk().display()),
+                "--pcie-root-port",
+                "rc0:kbd",
+                "--virtio-input",
+                "keyboard,port=kbd",
+                "--pcie-root-port",
+                "rc0:tab",
+                "--virtio-input",
+                "tablet,port=tab",
+                "--pcie-root-port",
+                "rc0:gpu",
+                "--reims-vgpu",
+                &format!("port=gpu,{win_mode},hosted_arm64,dll={}", dll.display()),
+                "--reims-input-listen",
+                &format!("unix:{}", vm.vmmctl_socket().display()),
+            ]);
+        }
+    }
+    if c.network.enabled {
+        let mac = c.network.mac.replace(':', "-");
+        let mut net = format!("pcie_port=net:mac={mac}:consomme:slirp");
+        if let Some(port) = c.network.ssh_port {
+            net.push_str(&format!(",hostfwd=tcp:127.0.0.1:{port}-:22"));
+        }
+        push(&["--pcie-root-port", "rc0:net", "--virtio-net", &net]);
+    }
+    push(&[
+        "--pidfile",
+        &vm.pidfile().to_string_lossy(),
+        "--guest-shutdown-action",
+        "exit",
+        "--guest-crash-action",
+        "exit:2",
+    ]);
+    Ok(())
 }
 
 /// `REIMS_VGPU_LOG` with logs off: the library's warnings, into QEMU's log beside QEMU's own
@@ -759,7 +980,7 @@ fn common(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         "-qmp",
         &format!("unix:{},server=on,wait=off", optp(&vm.qmp_socket())),
     ]);
-    push(&["-pidfile", &vm.pidfile().to_string_lossy()]);
+    push(&["-pidfile", &vm.dir.join("qemu.pid").to_string_lossy()]);
     Ok(())
 }
 
@@ -1320,18 +1541,40 @@ pub(crate) mod tests {
             os: Os::Windows,
             arch: Arch::X86_64,
         };
-        let w = unix_paths(&invocation(&q35_vm(), &ctx(windows)).unwrap().args);
-        let mut want = unix_paths(&invocation(&q35_vm(), &ctx(linux())).unwrap().args);
-        for (option, value) in [
-            ("-machine", "q35,memory-backend=ram,max-ram-below-4g=1G"),
-            ("-object", "memory-backend-ram,id=ram,size=12288M,share=on"),
-            ("-accel", "whpx"),
-        ] {
-            let i = want.iter().position(|a| a == option).unwrap();
-            want[i + 1] = value.to_string();
-        }
-        assert_eq!(w, want);
-        assert!(!w.iter().any(|a| a.contains("dump-guest-core")));
+        let mut vm = q35_vm();
+        vm.config.disk = "disk.vhdx".into();
+        vm.config.disk_format = ImageFormat::Vhdx;
+        vm.config.q35.as_mut().unwrap().opencore = "opencore.img".into();
+        vm.config.q35.as_mut().unwrap().opencore_format = ImageFormat::Raw;
+        let inv = invocation(&vm, &ctx(windows)).unwrap();
+        let w = unix_paths(&inv.args);
+        assert!(has(&w, &["--single-process", "--hypervisor", "whp"]));
+        assert!(has(&w, &["--macos-x64-compat", "--applesmc"]));
+        assert!(has(&w, &["--nvme-pci", "id=oc,pcie_port=oc,serial=REIMSOC0"]));
+        assert!(has(&w, &["--nvme-pci", "id=sys,pcie_port=sys,serial=reims-ctl"]));
+        assert!(has(&w, &["--usb-device", "mock-hid"]));
+        assert!(w.iter().any(|x| x.contains("mac=52-54-00-aa-bb-cc")));
+        assert!(inv.env.iter().any(|(k, _)| k == "REIMS_SMC_OSK"));
+    }
+
+    #[test]
+    fn arm64_on_windows_runs_stambha_on_openvmm_whpx() {
+        let windows = Host {
+            os: Os::Windows,
+            arch: Arch::X86_64,
+        };
+        let mut vm = arm64_vm();
+        vm.config.disk = "disk.vhdx".into();
+        vm.config.disk_format = ImageFormat::Vhdx;
+        let inv = invocation(&vm, &arm64_ctx(windows)).unwrap();
+        let a = unix_paths(&inv.args);
+        assert!(has(&a, &["--single-process", "--hypervisor", "whp"]));
+        assert!(has(&a, &["--pcie-root-complex", "rc0,low_mmio=256M,high_mmio=16G"]));
+        assert!(has(&a, &["--nvme-pci", "id=boot,pcie_port=boot,serial=STELAMEDIA"]));
+        assert!(has(&a, &["--nvme-pci", "id=storage,pcie_port=storage,serial=STELAANS"]));
+        assert!(has(&a, &["--virtio-input", "keyboard,port=kbd"]));
+        assert!(has(&a, &["--virtio-input", "tablet,port=tab"]));
+        assert!(a.iter().any(|x| x.contains("hosted_arm64")));
     }
 
     #[test]

@@ -438,24 +438,57 @@ pub fn renew(
         let _ = std::fs::remove_file(&new);
         return Err(e);
     }
-    // The file the old image's path names, where it is in the VM's directory and not the image
-    // made: compared with links, '.' and '..' resolved, so a path given as "../x" or
-    // "sub/../opencore.qcow2" is neither taken for one in the directory nor for another file.
+    let use_openvmm_raw = cfg!(windows) && crate::install::openvmm_img().is_ok();
+    let (target_name, target_format) = if use_openvmm_raw {
+        let img_tool = crate::install::openvmm_img()?;
+        let raw_new = vm.dir.join("opencore.new.img");
+        let conv = std::process::Command::new(&img_tool)
+            .args(["convert", "-f", "qcow2", "-O", "raw"])
+            .arg(&new)
+            .arg(&raw_new)
+            .output()
+            .with_context(|| format!("run {}", img_tool.display()))?;
+        let _ = std::fs::remove_file(&new);
+        if !conv.status.success() {
+            let _ = std::fs::remove_file(&raw_new);
+            bail!(
+                "openvmm-img convert OpenCore failed: {}",
+                String::from_utf8_lossy(&conv.stderr).trim()
+            );
+        }
+        if let (Ok(shim_p), Ok(gop_p)) =
+            (crate::install::oc_shim_efi(), crate::install::reims_graphics_efi())
+        {
+            let shim = std::fs::read(&shim_p)
+                .with_context(|| format!("read {}", shim_p.display()))?;
+            let gop = std::fs::read(&gop_p)
+                .with_context(|| format!("read {}", gop_p.display()))?;
+            if let Err(e) = patch_for_openvmm(&raw_new, &shim, &gop) {
+                let _ = std::fs::remove_file(&raw_new);
+                return Err(e);
+            }
+        }
+        let target = vm.dir.join("opencore.img");
+        std::fs::rename(&raw_new, &target)
+            .with_context(|| format!("replace {}", target.display()))?;
+        ("opencore.img", ImageFormat::Raw)
+    } else {
+        std::fs::rename(&new, &image).with_context(|| format!("replace {}", image.display()))?;
+        ("opencore.qcow2", ImageFormat::Qcow2)
+    };
     let replaced = std::fs::canonicalize(&vm.dir)
         .ok()
         .and_then(|dir| Some((entry(&old)?, dir)))
-        .filter(|(e, dir)| e.starts_with(dir) && *e != dir.join("opencore.qcow2"))
+        .filter(|(e, dir)| e.starts_with(dir) && *e != dir.join(target_name))
         .map(|(e, _)| e);
-    std::fs::rename(&new, &image).with_context(|| format!("replace {}", image.display()))?;
-    // The new image is read at the next ask, whatever its stamp: a file system may keep it with
-    // the old one's length and time of last write, as one keeping times to two seconds may.
+    let cache_path = vm.dir.join(target_name);
     KEPT.lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .remove(&image);
+        .remove(&cache_path);
     *vm = Vm::load(&vm.dir)?;
     if let Some(q) = vm.config.q35.as_mut() {
-        q.opencore = "opencore.qcow2".into();
-        q.opencore_format = ImageFormat::Qcow2;
+        q.opencore = target_name.into();
+        q.opencore_format = target_format;
     }
     vm.save()?;
     // An image the VM was given under another name, in its directory, is replaced too.
@@ -540,6 +573,7 @@ pub(crate) fn partitions(disk: &Disk, kind: &[u8; 16]) -> Result<Vec<u64>> {
 pub(crate) enum Disk {
     Raw { file: File, size: u64 },
     Qcow2(Qcow2),
+    Vhdx(Vhdx),
 }
 
 impl Disk {
@@ -551,6 +585,7 @@ impl Disk {
                 file,
             },
             ImageFormat::Qcow2 => Disk::Qcow2(Qcow2::open(file)?),
+            ImageFormat::Vhdx => Disk::Vhdx(Vhdx::open(file)?),
         })
     }
 
@@ -563,6 +598,7 @@ impl Disk {
         let size = match self {
             Disk::Raw { size, .. } => *size,
             Disk::Qcow2(q) => q.size,
+            Disk::Vhdx(v) => v.size,
         };
         ensure!(
             offset.saturating_add(buf.len() as u64) <= size,
@@ -571,6 +607,135 @@ impl Disk {
         match self {
             Disk::Raw { file, .. } => file.read_exact_at(buf, offset)?,
             Disk::Qcow2(q) => q.read(offset, buf)?,
+            Disk::Vhdx(v) => v.read(offset, buf)?,
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Vhdx {
+    file: File,
+    size: u64,
+    block_size: u64,
+    chunk_ratio: u64,
+    bat: Vec<u64>,
+}
+
+impl Vhdx {
+    fn open(mut file: File) -> Result<Vhdx> {
+        use std::io::{Read, Seek, SeekFrom};
+        const REGION_SIG: &[u8; 4] = b"regi";
+        const METADATA_REGION_GUID: [u8; 16] = [
+            0x06, 0xA2, 0x7C, 0x8B, 0x90, 0x47, 0x9A, 0x4B, 0xB8, 0xFE, 0x57, 0x5F, 0x05, 0x0F,
+            0x88, 0x6E,
+        ];
+        const BAT_REGION_GUID: [u8; 16] = [
+            0x66, 0x77, 0xC2, 0x2D, 0x23, 0xF6, 0x00, 0x42, 0x9D, 0x64, 0x11, 0x5E, 0x9B, 0xFD,
+            0x4A, 0x08,
+        ];
+        const FILE_PARAMS_GUID: [u8; 16] = [
+            0x37, 0x67, 0xA1, 0xCA, 0x36, 0xFA, 0x43, 0x4D, 0xB3, 0xB6, 0x33, 0xF0, 0xAA, 0x44,
+            0xE7, 0x6B,
+        ];
+        const VIRTUAL_DISK_SIZE_GUID: [u8; 16] = [
+            0x24, 0x42, 0xA5, 0x2F, 0x1B, 0xCD, 0x76, 0x48, 0xB2, 0x11, 0x5D, 0xBE, 0xD8, 0x3B,
+            0xF4, 0xB8,
+        ];
+        const LOGICAL_SECTOR_SIZE_GUID: [u8; 16] = [
+            0x1D, 0xBF, 0x41, 0x81, 0x6F, 0xA9, 0x09, 0x47, 0xBA, 0x47, 0xF2, 0x33, 0xA8, 0xFA,
+            0xAB, 0x5F,
+        ];
+
+        let mut id = [0u8; 8];
+        file.read_exact(&mut id)?;
+        ensure!(&id == b"vhdxfile", "not a VHDX image");
+
+        let mut meta_loc = None;
+        let mut bat_loc = None;
+        for r_off in [192 * 1024u64, 256 * 1024u64] {
+            if file.seek(SeekFrom::Start(r_off)).is_err() {
+                continue;
+            }
+            let mut reg = [0u8; 4096];
+            if file.read_exact(&mut reg).is_err() || &reg[0..4] != REGION_SIG {
+                continue;
+            }
+            let count = le32(&reg, 8) as usize;
+            for i in 0..count.min(120) {
+                let e = &reg[16 + i * 32..16 + (i + 1) * 32];
+                let off = le64(e, 16);
+                let len = le32(e, 24) as usize;
+                if e[0..16] == METADATA_REGION_GUID {
+                    meta_loc = Some((off, len));
+                } else if e[0..16] == BAT_REGION_GUID {
+                    bat_loc = Some((off, len));
+                }
+            }
+            if meta_loc.is_some() && bat_loc.is_some() {
+                break;
+            }
+        }
+        let (moff, _mlen) = meta_loc.context("VHDX metadata region missing")?;
+        let (boff, blen) = bat_loc.context("VHDX BAT region missing")?;
+
+        file.seek(SeekFrom::Start(moff))?;
+        let mut mhdr = [0u8; 64 * 1024];
+        file.read_exact(&mut mhdr)?;
+        ensure!(&mhdr[0..8] == b"metadata", "bad VHDX metadata header");
+        let entries = le16(&mhdr, 10) as usize;
+        let mut size = None;
+        let mut block_size = None;
+        let mut logical_sector_size = 512u64;
+        for i in 0..entries.min(2047) {
+            let e = &mhdr[32 + i * 32..32 + (i + 1) * 32];
+            let ioff = le32(e, 16) as usize;
+            let ilen = le32(e, 20) as usize;
+            if e[0..16] == VIRTUAL_DISK_SIZE_GUID && ilen >= 8 && ioff + 8 <= mhdr.len() {
+                size = Some(le64(&mhdr, ioff));
+            } else if e[0..16] == FILE_PARAMS_GUID && ilen >= 8 && ioff + 8 <= mhdr.len() {
+                block_size = Some(u64::from(le32(&mhdr, ioff)));
+            } else if e[0..16] == LOGICAL_SECTOR_SIZE_GUID && ilen >= 4 && ioff + 4 <= mhdr.len() {
+                logical_sector_size = u64::from(le32(&mhdr, ioff)).max(512);
+            }
+        }
+        let size = size.context("VHDX virtual size missing")?;
+        let block_size = block_size.context("VHDX block size missing")?;
+        ensure!(block_size > 0, "VHDX zero block size");
+        let chunk_ratio = ((1u64 << 23) * logical_sector_size / block_size).max(1);
+
+        let mut bat_raw = vec![0u8; blen];
+        file.seek(SeekFrom::Start(boff))?;
+        file.read_exact(&mut bat_raw)?;
+        let bat = bat_raw
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+
+        Ok(Vhdx {
+            file,
+            size,
+            block_size,
+            chunk_ratio,
+            bat,
+        })
+    }
+
+    fn read(&self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
+        while !buf.is_empty() {
+            let block = offset / self.block_size;
+            let in_block = offset % self.block_size;
+            let take = buf.len().min((self.block_size - in_block) as usize);
+            let bat_idx = (block + block / self.chunk_ratio) as usize;
+            let entry = self.bat.get(bat_idx).copied().unwrap_or(0);
+            let state = entry & 0x7;
+            if state == 6 {
+                let file_off = (entry >> 20) * (1024 * 1024) + in_block;
+                self.file.read_exact_at(&mut buf[..take], file_off)?;
+            } else {
+                buf[..take].fill(0);
+            }
+            offset += take as u64;
+            buf = &mut buf[take..];
         }
         Ok(())
     }
@@ -788,12 +953,46 @@ impl<'a> Fat32<'a> {
         }
         Ok(())
     }
+
+    /// Walks all regular files inside the FAT32 filesystem recursively (`EFI/...`).
+    fn list_files(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        let mut files = Vec::new();
+        let mut stack = vec![(self.root, String::new())];
+        while let Some((cluster, prefix)) = stack.pop() {
+            let dir_bytes = self.read_chain(cluster, u64::MAX)?;
+            for e in entries(&dir_bytes) {
+                let name = e.long.clone().unwrap_or_else(|| e.short.clone());
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let path = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if e.is_dir {
+                    if e.cluster >= 2 {
+                        stack.push((e.cluster, path));
+                    }
+                } else {
+                    let data = if e.size == 0 || e.cluster < 2 {
+                        Vec::new()
+                    } else {
+                        self.read_chain(e.cluster, u64::from(e.size))?
+                    };
+                    files.push((path, data));
+                }
+            }
+        }
+        Ok(files)
+    }
 }
 
 /// A directory entry: its long name where one precedes it, and its 8.3 name.
 struct Entry {
     long: Option<String>,
     short: String,
+    is_dir: bool,
     cluster: u32,
     size: u32,
 }
@@ -842,6 +1041,7 @@ fn entries(bytes: &[u8]) -> Vec<Entry> {
                 out.push(Entry {
                     long,
                     short: format!("{base}.{ext}").trim_end_matches('.').to_string(),
+                    is_dir: attr & 0x10 != 0,
                     cluster: u32::from(le16(e, 20)) << 16 | u32::from(le16(e, 26)),
                     size: le32(e, 28),
                 });
@@ -869,6 +1069,635 @@ fn be32(b: &[u8], o: usize) -> u32 {
 
 fn be64(b: &[u8], o: usize) -> u64 {
     u64::from(be32(b, o)) << 32 | u64::from(be32(b, o + 4))
+}
+
+/// VFAT LFN checksum over an 11-byte 8.3 short name.
+fn lfn_checksum(short: &[u8; 11]) -> u8 {
+    let mut sum = 0u8;
+    for &b in short {
+        sum = sum.rotate_right(1).wrapping_add(b);
+    }
+    sum
+}
+
+/// Encodes VFAT long file name directory slots in reverse on-disk order.
+fn encode_lfn_slots(name: &str, short: &[u8; 11]) -> Vec<[u8; 32]> {
+    let csum = lfn_checksum(short);
+    let mut units: Vec<u16> = name.encode_utf16().collect();
+    units.push(0);
+    while !units.len().is_multiple_of(13) {
+        units.push(0xffff);
+    }
+    let n = units.len() / 13;
+    (0..n)
+        .rev()
+        .map(|i| {
+            let mut e = [0u8; 32];
+            e[0] = (i + 1) as u8 | if i == n - 1 { 0x40 } else { 0 };
+            e[11] = 0x0f;
+            e[13] = csum;
+            let offsets = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+            for (o, u) in offsets.into_iter().zip(&units[i * 13..]) {
+                e[o..o + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            e
+        })
+        .collect()
+}
+
+fn encode_short_entry(name: &[u8; 11], attr: u8, cluster: u32, size: u32) -> [u8; 32] {
+    let mut e = [0u8; 32];
+    e[..11].copy_from_slice(name);
+    e[11] = attr;
+    e[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+    e[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
+    e[28..32].copy_from_slice(&size.to_le_bytes());
+    e
+}
+
+fn make_short_83(name: &str, idx: usize) -> [u8; 11] {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| {
+            let cleaned: String = e
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(3)
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            cleaned
+        })
+        .unwrap_or_default();
+    let tag = format!("F{idx:07X}");
+    let mut out = [b' '; 11];
+    for (dst, src) in out[..8].iter_mut().zip(tag.as_bytes()) {
+        *dst = *src;
+    }
+    for (dst, src) in out[8..11].iter_mut().zip(ext.as_bytes()) {
+        *dst = *src;
+    }
+    out
+}
+
+/// Builds a UEFI-compliant raw GPT + FAT32 EFI System Partition image from `(path, bytes)` pairs.
+/// Uses 512-byte sectors/clusters and at least 65,540 data clusters (~33.6 MiB) so firmware and
+/// OS FAT32 drivers always treat it as FAT32.
+pub fn build_gpt_fat32_esp(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+    enum Node {
+        Dir {
+            parent: usize,
+            children: Vec<(String, usize)>,
+        },
+        File(Vec<u8>),
+    }
+    let mut nodes = vec![Node::Dir {
+        parent: 0,
+        children: Vec::new(),
+    }];
+    for (raw_path, bytes) in files {
+        let trimmed = raw_path.trim_matches(|c| c == '/' || c == '\\');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut at = 0usize;
+        for (i, &name) in parts.iter().enumerate() {
+            let is_last = i + 1 == parts.len();
+            let existing = match &nodes[at] {
+                Node::Dir { children, .. } => children
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                    .map(|(_, c)| *c),
+                Node::File(_) => bail!("{} traverses through a file", raw_path),
+            };
+            if let Some(c) = existing {
+                if is_last {
+                    nodes[c] = Node::File(bytes.to_vec());
+                }
+                at = c;
+                continue;
+            }
+            let new_idx = nodes.len();
+            nodes.push(if is_last {
+                Node::File(bytes.to_vec())
+            } else {
+                Node::Dir {
+                    parent: at,
+                    children: Vec::new(),
+                }
+            });
+            if let Node::Dir { children, .. } = &mut nodes[at] {
+                children.push((name.to_string(), new_idx));
+            }
+            at = new_idx;
+        }
+    }
+
+    let mut sizes = vec![0usize; nodes.len()];
+    for (idx, node) in nodes.iter().enumerate() {
+        sizes[idx] = match node {
+            Node::Dir { children, .. } => {
+                let mut slots = if idx == 0 { 0 } else { 2 }; // . and ..
+                for (name, c) in children {
+                    let sname = make_short_83(name, *c);
+                    slots += encode_lfn_slots(name, &sname).len() + 1;
+                }
+                (slots + 1).div_ceil(16).max(1)
+            }
+            Node::File(b) => b.len().div_ceil(512),
+        };
+    }
+
+    let mut first = vec![0u32; nodes.len()];
+    let mut next = 2u32;
+    for (idx, &sz) in sizes.iter().enumerate() {
+        if sz > 0 {
+            first[idx] = next;
+            next = next
+                .checked_add(sz as u32)
+                .context("ESP image cluster overflow")?;
+        }
+    }
+
+    const PART_START_LBA: usize = 2048;
+    const RESERVED_SECTORS: usize = 32;
+    const NUM_FATS: usize = 2;
+    let used_clusters = (next - 2) as usize;
+    let data_clusters = used_clusters.max(65_540);
+    let fat_sectors = ((data_clusters + 2) * 4).div_ceil(512);
+    let part_sectors = RESERVED_SECTORS + NUM_FATS * fat_sectors + data_clusters;
+    let total_lbas = PART_START_LBA + part_sectors + 34;
+
+    let mut img = vec![0u8; total_lbas * 512];
+    let put = |buf: &mut Vec<u8>, off: usize, src: &[u8]| {
+        buf[off..off + src.len()].copy_from_slice(src);
+    };
+
+    // Protective MBR at LBA 0
+    put(&mut img, 446 + 4, &[0xEE]);
+    put(&mut img, 446 + 8, &1u32.to_le_bytes());
+    let mbr_secs = (total_lbas.saturating_sub(1)).min(u32::MAX as usize) as u32;
+    put(&mut img, 446 + 12, &mbr_secs.to_le_bytes());
+    put(&mut img, 510, &[0x55, 0xAA]);
+
+    // Primary & backup GPT entries (128 * 128 bytes = 32 sectors)
+    let mut entries_buf = vec![0u8; 128 * 128];
+    entries_buf[0..16].copy_from_slice(&ESP_TYPE);
+    // Deterministic unique partition GUID
+    entries_buf[16..32].copy_from_slice(&[
+        0x52, 0x45, 0x49, 0x4D, 0x53, 0x45, 0x53, 0x50, 0x80, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+        0x07,
+    ]);
+    let part_first_lba = PART_START_LBA as u64;
+    let part_last_lba = (PART_START_LBA + part_sectors - 1) as u64;
+    entries_buf[32..40].copy_from_slice(&part_first_lba.to_le_bytes());
+    entries_buf[40..48].copy_from_slice(&part_last_lba.to_le_bytes());
+    let name_u16: Vec<u16> = "EFI System Partition".encode_utf16().collect();
+    for (i, u) in name_u16.iter().take(36).enumerate() {
+        entries_buf[56 + i * 2..58 + i * 2].copy_from_slice(&u.to_le_bytes());
+    }
+    let entries_crc = crc32fast::hash(&entries_buf);
+    put(&mut img, 2 * 512, &entries_buf);
+    let backup_entries_lba = (total_lbas - 33) as u64;
+    put(&mut img, (backup_entries_lba as usize) * 512, &entries_buf);
+
+    let write_gpt_header = |buf: &mut Vec<u8>, lba: u64, alt_lba: u64, pe_lba: u64| {
+        let mut h = [0u8; 92];
+        h[0..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&lba.to_le_bytes());
+        h[32..40].copy_from_slice(&alt_lba.to_le_bytes());
+        h[40..48].copy_from_slice(&34u64.to_le_bytes());
+        h[48..56].copy_from_slice(&((total_lbas - 34) as u64).to_le_bytes());
+        h[56..72].copy_from_slice(&[
+            0x52, 0x45, 0x49, 0x4D, 0x53, 0x44, 0x53, 0x4B, 0x90, 0x01, 0x02, 0x03, 0x04, 0x05,
+            0x06, 0x07,
+        ]);
+        h[72..80].copy_from_slice(&pe_lba.to_le_bytes());
+        h[80..84].copy_from_slice(&128u32.to_le_bytes());
+        h[84..88].copy_from_slice(&128u32.to_le_bytes());
+        h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        let hcrc = crc32fast::hash(&h);
+        h[16..20].copy_from_slice(&hcrc.to_le_bytes());
+        let off = (lba as usize) * 512;
+        buf[off..off + 92].copy_from_slice(&h);
+    };
+    let backup_hdr_lba = (total_lbas - 1) as u64;
+    write_gpt_header(&mut img, 1, backup_hdr_lba, 2);
+    write_gpt_header(&mut img, backup_hdr_lba, 1, backup_entries_lba);
+
+    // FAT32 BPB + FSInfo
+    let esp_off = PART_START_LBA * 512;
+    let mut bpb = [0u8; 512];
+    bpb[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+    bpb[3..11].copy_from_slice(b"MSWIN4.1");
+    bpb[11..13].copy_from_slice(&512u16.to_le_bytes());
+    bpb[13] = 1; // 1 sector per cluster
+    bpb[14..16].copy_from_slice(&(RESERVED_SECTORS as u16).to_le_bytes());
+    bpb[16] = NUM_FATS as u8;
+    bpb[21] = 0xF8;
+    bpb[32..36].copy_from_slice(&(part_sectors as u32).to_le_bytes());
+    bpb[36..40].copy_from_slice(&(fat_sectors as u32).to_le_bytes());
+    bpb[44..48].copy_from_slice(&2u32.to_le_bytes()); // root cluster = 2
+    bpb[48..50].copy_from_slice(&1u16.to_le_bytes()); // FSInfo sector = 1
+    bpb[50..52].copy_from_slice(&6u16.to_le_bytes()); // backup boot sector = 6
+    bpb[64] = 0x80;
+    bpb[66] = 0x29;
+    bpb[67..71].copy_from_slice(&0x5245_494Du32.to_le_bytes());
+    bpb[71..82].copy_from_slice(b"EFI        ");
+    bpb[82..90].copy_from_slice(b"FAT32   ");
+    bpb[510..512].copy_from_slice(&[0x55, 0xAA]);
+    put(&mut img, esp_off, &bpb);
+    put(&mut img, esp_off + 6 * 512, &bpb);
+
+    let mut fsinfo = [0u8; 512];
+    fsinfo[0..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
+    fsinfo[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
+    let free_clusters = data_clusters.saturating_sub(used_clusters) as u32;
+    fsinfo[488..492].copy_from_slice(&free_clusters.to_le_bytes());
+    fsinfo[492..496].copy_from_slice(&next.to_le_bytes());
+    fsinfo[508..512].copy_from_slice(&0xAA55_0000u32.to_le_bytes());
+    put(&mut img, esp_off + 512, &fsinfo);
+    put(&mut img, esp_off + 7 * 512, &fsinfo);
+
+    // Reserved FAT entries 0 and 1
+    let fat0_off = esp_off + RESERVED_SECTORS * 512;
+    let fat1_off = fat0_off + fat_sectors * 512;
+    for foff in [fat0_off, fat1_off] {
+        put(&mut img, foff, &0x0FFF_FFF8u32.to_le_bytes());
+        put(&mut img, foff + 4, &0x0FFF_FFFFu32.to_le_bytes());
+    }
+    let data_off = esp_off + (RESERVED_SECTORS + NUM_FATS * fat_sectors) * 512;
+
+    for (idx, node) in nodes.iter().enumerate() {
+        let start = first[idx];
+        let sz = sizes[idx];
+        if sz == 0 {
+            continue;
+        }
+        for c in start..start + sz as u32 {
+            let link = if c + 1 == start + sz as u32 {
+                0x0FFF_FFFFu32
+            } else {
+                c + 1
+            };
+            let byte_off = (c as usize) * 4;
+            put(&mut img, fat0_off + byte_off, &link.to_le_bytes());
+            put(&mut img, fat1_off + byte_off, &link.to_le_bytes());
+        }
+        let payload = match node {
+            Node::Dir { parent, children } => {
+                let mut d = Vec::new();
+                if idx != 0 {
+                    let dot = *b".          ";
+                    let dotdot = *b"..         ";
+                    d.extend_from_slice(&encode_short_entry(&dot, 0x10, start, 0));
+                    let pclus = if *parent == 0 { 0 } else { first[*parent] };
+                    d.extend_from_slice(&encode_short_entry(&dotdot, 0x10, pclus, 0));
+                }
+                for (name, child) in children {
+                    let sname = make_short_83(name, *child);
+                    for slot in encode_lfn_slots(name, &sname) {
+                        d.extend_from_slice(&slot);
+                    }
+                    let (attr, size) = match &nodes[*child] {
+                        Node::Dir { .. } => (0x10, 0),
+                        Node::File(b) => (0x20, b.len() as u32),
+                    };
+                    d.extend_from_slice(&encode_short_entry(&sname, attr, first[*child], size));
+                }
+                d.extend_from_slice(&[0u8; 32]);
+                d
+            }
+            Node::File(b) => b.clone(),
+        };
+        let cluster_off = data_off + (start as usize - 2) * 512;
+        put(&mut img, cluster_off, &payload);
+    }
+
+    Ok(img)
+}
+
+/// Updates an OpenCore `config.plist` XML buffer for OpenVMM/MSVM.fd:
+/// - Applies verified `Booter > Quirks` flags.
+/// - Replaces `AudioDxe.efi` with `ReimsGop.efi` (or adds `ReimsGop.efi`) under `UEFI > Drivers`.
+pub fn patch_config_plist_for_openvmm(raw_plist: &[u8]) -> Result<Vec<u8>> {
+    let mut val = plist::Value::from_reader_xml(std::io::Cursor::new(raw_plist))
+        .context("parse EFI/OC/config.plist")?;
+    let root = val
+        .as_dictionary_mut()
+        .context("config.plist root is not a dictionary")?;
+
+    fn ensure_dict<'a>(
+        parent: &'a mut plist::Dictionary,
+        key: &str,
+    ) -> &'a mut plist::Dictionary {
+        if !matches!(parent.get(key), Some(plist::Value::Dictionary(_))) {
+            parent.insert(key.into(), plist::Value::Dictionary(Default::default()));
+        }
+        parent.get_mut(key).unwrap().as_dictionary_mut().unwrap()
+    }
+
+    {
+        let booter = ensure_dict(root, "Booter");
+        let quirks = ensure_dict(booter, "Quirks");
+        for (k, v) in [
+            ("EnableWriteUnprotector", true),
+            ("RebuildAppleMemoryMap", true),
+            ("SyncRuntimePermissions", true),
+            ("SetupVirtualMap", false),
+            ("DevirtualiseMmio", false),
+            ("AvoidRuntimeDefrag", true),
+            ("ProtectUefiServices", false),
+        ] {
+            quirks.insert(k.into(), plist::Value::Boolean(v));
+        }
+    }
+
+    {
+        let uefi = ensure_dict(root, "UEFI");
+        let mut dict_mode = false;
+        let mut has_gop = false;
+        if let Some(plist::Value::Array(arr)) = uefi.get_mut("Drivers") {
+            let mut kept = Vec::with_capacity(arr.len() + 1);
+            for item in arr.drain(..) {
+                match &item {
+                    plist::Value::String(s) => {
+                        if s.eq_ignore_ascii_case("AudioDxe.efi") {
+                            continue;
+                        }
+                        if s.eq_ignore_ascii_case("ReimsGop.efi") {
+                            has_gop = true;
+                        }
+                        kept.push(item);
+                    }
+                    plist::Value::Dictionary(d) => {
+                        dict_mode = true;
+                        let p = d.get("Path").and_then(plist::Value::as_string).unwrap_or("");
+                        if p.eq_ignore_ascii_case("AudioDxe.efi") {
+                            continue;
+                        }
+                        if p.eq_ignore_ascii_case("ReimsGop.efi") {
+                            has_gop = true;
+                        }
+                        kept.push(item);
+                    }
+                    _ => kept.push(item),
+                }
+            }
+            if !has_gop {
+                if dict_mode {
+                    let mut d = plist::Dictionary::new();
+                    d.insert("Arguments".into(), plist::Value::String(String::new()));
+                    d.insert("Comment".into(), plist::Value::String("Reims GOP".into()));
+                    d.insert("Enabled".into(), plist::Value::Boolean(true));
+                    d.insert("LoadEarly".into(), plist::Value::Boolean(false));
+                    d.insert("Path".into(), plist::Value::String("ReimsGop.efi".into()));
+                    kept.push(plist::Value::Dictionary(d));
+                } else {
+                    kept.push(plist::Value::String("ReimsGop.efi".into()));
+                }
+            }
+            *arr = kept;
+        } else {
+            let mut d = plist::Dictionary::new();
+            d.insert("Arguments".into(), plist::Value::String(String::new()));
+            d.insert("Comment".into(), plist::Value::String("Reims GOP".into()));
+            d.insert("Enabled".into(), plist::Value::Boolean(true));
+            d.insert("LoadEarly".into(), plist::Value::Boolean(false));
+            d.insert("Path".into(), plist::Value::String("ReimsGop.efi".into()));
+            uefi.insert(
+                "Drivers".into(),
+                plist::Value::Array(vec![plist::Value::Dictionary(d)]),
+            );
+        }
+    }
+
+    let mut out = Vec::new();
+    plist::to_writer_xml(&mut out, &val).context("encode patched config.plist")?;
+    Ok(out)
+}
+
+/// Checks whether a raw OpenCore ESP image already carries `reims-oc-shim.efi` as BOOTx64.efi,
+/// `ReimsGop.efi`, and the required `Booter > Quirks` for OpenVMM.
+pub fn is_openvmm_patched(esp_path: &Path, shim_efi: &[u8], gop_efi: &[u8]) -> bool {
+    let Ok(disk) = Disk::open(esp_path, ImageFormat::Raw) else {
+        return false;
+    };
+    let Ok(start) = esp_start(&disk) else {
+        return false;
+    };
+    let Ok(fat) = Fat32::open(&disk, start) else {
+        return false;
+    };
+    if fat.holds("EFI/BOOT/BOOTx64.efi", shim_efi).ok() != Some(Some(true)) {
+        return false;
+    }
+    if fat.holds("EFI/OC/Drivers/ReimsGop.efi", gop_efi).ok() != Some(Some(true)) {
+        return false;
+    }
+    let Ok(Some(plist_bytes)) = fat.read_file("EFI/OC/config.plist") else {
+        return false;
+    };
+    let Ok(val) = plist::Value::from_reader_xml(std::io::Cursor::new(&plist_bytes)) else {
+        return false;
+    };
+    val.as_dictionary()
+        .and_then(|r| r.get("Booter"))
+        .and_then(plist::Value::as_dictionary)
+        .and_then(|b| b.get("Quirks"))
+        .and_then(plist::Value::as_dictionary)
+        .and_then(|q| q.get("SetupVirtualMap"))
+        .and_then(plist::Value::as_boolean)
+        == Some(false)
+}
+
+/// Patches a raw OpenCore ESP image in-place (atomically via temp file + rename) for OpenVMM/MSVM.fd.
+pub fn patch_for_openvmm(esp_path: &Path, shim_efi: &[u8], gop_efi: &[u8]) -> Result<()> {
+    let disk = Disk::open(esp_path, ImageFormat::Raw)?;
+    let start = esp_start(&disk)?;
+    let fat = Fat32::open(&disk, start)?;
+    let existing = fat.list_files()?;
+    drop(fat);
+    drop(disk);
+
+    let mut files: Vec<(String, Vec<u8>)> = Vec::with_capacity(existing.len() + 2);
+    let mut replaced_boot = false;
+    let mut replaced_gop = false;
+    let mut patched_plist = false;
+
+    for (path, bytes) in existing {
+        if path.eq_ignore_ascii_case("EFI/BOOT/BOOTx64.efi") {
+            files.push(("EFI/BOOT/BOOTx64.efi".into(), shim_efi.to_vec()));
+            replaced_boot = true;
+        } else if path.eq_ignore_ascii_case("EFI/OC/Drivers/AudioDxe.efi") {
+            continue;
+        } else if path.eq_ignore_ascii_case("EFI/OC/Drivers/ReimsGop.efi") {
+            files.push(("EFI/OC/Drivers/ReimsGop.efi".into(), gop_efi.to_vec()));
+            replaced_gop = true;
+        } else if path.eq_ignore_ascii_case("EFI/OC/config.plist") {
+            files.push((
+                "EFI/OC/config.plist".into(),
+                patch_config_plist_for_openvmm(&bytes)?,
+            ));
+            patched_plist = true;
+        } else {
+            files.push((path, bytes));
+        }
+    }
+    if !replaced_boot {
+        files.push(("EFI/BOOT/BOOTx64.efi".into(), shim_efi.to_vec()));
+    }
+    if !replaced_gop {
+        files.push(("EFI/OC/Drivers/ReimsGop.efi".into(), gop_efi.to_vec()));
+    }
+    if !patched_plist {
+        bail!("EFI/OC/config.plist missing inside {}", esp_path.display());
+    }
+
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (p.as_str(), b.as_slice())).collect();
+    let img = build_gpt_fat32_esp(&refs)?;
+    let tmp = esp_path.with_extension("img.tmp");
+    std::fs::write(&tmp, &img).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, esp_path).with_context(|| format!("replace {}", esp_path.display()))?;
+    Ok(())
+}
+
+/// Formats a mixed-endian GPT GUID as canonical lowercase UUID string.
+fn format_gpt_guid(b: &[u8]) -> String {
+    let d1 = le32(b, 0);
+    let d2 = le16(b, 4);
+    let d3 = le16(b, 6);
+    format!(
+        "{d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Reads the Apple APFS container UniquePartitionGUID from a `.raw` or `.vhdx` disk image,
+/// or honors `REIMS_ARM_LVG_UUID` if set.
+pub fn read_apfs_container_uuid(disk_path: &Path) -> Option<String> {
+    if let Ok(env_uuid) = std::env::var("REIMS_ARM_LVG_UUID")
+        && !env_uuid.trim().is_empty()
+    {
+        return Some(env_uuid.trim().to_string());
+    }
+    // Apple APFS container GPT type GUID: 7C3457EF-0000-11AA-AA11-00306543ECAC
+    const APFS_TYPE: [u8; 16] = [
+        0xEF, 0x57, 0x34, 0x7C, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC,
+        0xAC,
+    ];
+    let head = match ImageFormat::detect(disk_path).ok()? {
+        ImageFormat::Raw => {
+            use std::io::Read;
+            let mut buf = vec![0u8; 34 * 512];
+            let mut f = File::open(disk_path).ok()?;
+            f.read_exact(&mut buf).ok()?;
+            buf
+        }
+        ImageFormat::Vhdx => read_vhdx_lba0_block(disk_path, 34 * 512)?,
+        ImageFormat::Qcow2 => return None,
+    };
+    if &head[512..520] != b"EFI PART" {
+        return None;
+    }
+    let count = le32(&head, 512 + 80) as usize;
+    let size = le32(&head, 512 + 84) as usize;
+    let pe_off = (le64(&head, 512 + 72) as usize).checked_mul(512)?;
+    if size < 128 || pe_off + size > head.len() {
+        return None;
+    }
+    let max_entries = ((head.len() - pe_off) / size).min(count);
+    for i in 0..max_entries {
+        let e = &head[pe_off + i * size..pe_off + (i + 1) * size];
+        if e[0..16] == APFS_TYPE {
+            return Some(format_gpt_guid(&e[16..32]));
+        }
+    }
+    None
+}
+
+fn read_vhdx_lba0_block(path: &Path, len: usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const REGION_SIG: &[u8; 4] = b"regi";
+    const BAT_REGION_GUID: [u8; 16] = [
+        0x66, 0x77, 0xC2, 0x2D, 0x23, 0xF6, 0x00, 0x42, 0x9D, 0x64, 0x11, 0x5E, 0x9B, 0xFD, 0x4A,
+        0x08,
+    ];
+    let mut f = File::open(path).ok()?;
+    let mut bat_off = None;
+    for r_off in [192 * 1024u64, 256 * 1024u64] {
+        if f.seek(SeekFrom::Start(r_off)).is_err() {
+            continue;
+        }
+        let mut reg = [0u8; 4096];
+        if f.read_exact(&mut reg).is_err() || &reg[0..4] != REGION_SIG {
+            continue;
+        }
+        let count = le32(&reg, 8) as usize;
+        for i in 0..count.min(120) {
+            let e = &reg[16 + i * 32..16 + (i + 1) * 32];
+            if e[0..16] == BAT_REGION_GUID {
+                bat_off = Some(le64(e, 16));
+                break;
+            }
+        }
+        if bat_off.is_some() {
+            break;
+        }
+    }
+    let boff = bat_off?;
+    f.seek(SeekFrom::Start(boff)).ok()?;
+    let mut entry = [0u8; 8];
+    f.read_exact(&mut entry).ok()?;
+    let val = u64::from_le_bytes(entry);
+    let state = val & 0x7;
+    if state != 6 {
+        // Payload block not fully present
+        return None;
+    }
+    let file_offset_mb = val >> 20;
+    let payload_off = file_offset_mb * 1024 * 1024;
+    if payload_off == 0 {
+        return None;
+    }
+    f.seek(SeekFrom::Start(payload_off)).ok()?;
+    let mut out = vec![0u8; len];
+    f.read_exact(&mut out).ok()?;
+    Some(out)
+}
+
+/// Generates `stambha-esp.img` holding `EFI/BOOT/BOOTX64.EFI` and `EFI/stela/stela.cfg`.
+pub fn write_stambha_esp(
+    out_path: &Path,
+    stambha_efi: &[u8],
+    cpus: u32,
+    ecid: u64,
+    disk_path: &Path,
+) -> Result<()> {
+    let uuid = read_apfs_container_uuid(disk_path)
+        .unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".into());
+    let cfg = format!(
+        "--system --preboot STELAANS:{uuid} --storage STELAANS:{uuid} --nor STELAANS:{uuid} \
+         --guest-pes {cpus} --input --scanout-mirror --ecid {ecid:#018x} \
+         --hosted-reims-base 0x300000000 --hosted-reims-irq auto \
+         --tier2 on --tlbi-keep on --hle --hosted-reims-irq-mode event\n"
+    );
+    let img = build_gpt_fat32_esp(&[
+        ("EFI/BOOT/BOOTX64.EFI", stambha_efi),
+        ("EFI/stela/stela.cfg", cfg.as_bytes()),
+    ])?;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = out_path.with_extension("img.tmp");
+    std::fs::write(&tmp, &img).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, out_path).with_context(|| format!("replace {}", out_path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1542,7 +2371,7 @@ pub(crate) mod tests {
     /// A VM on reims-vgpu in `dir` whose OpenCore image is `image`, in `format`.
     pub(crate) fn on_reims_vgpu(dir: &Path, image: &[u8], format: ImageFormat) -> Vm {
         let (file, format) = match format {
-            ImageFormat::Raw => ("opencore.img", "raw"),
+            ImageFormat::Raw | ImageFormat::Vhdx => ("opencore.img", "raw"),
             ImageFormat::Qcow2 => ("opencore.qcow2", "qcow2"),
         };
         std::fs::write(dir.join(file), image).unwrap();
@@ -1594,7 +2423,7 @@ pub(crate) mod tests {
         more.extend(paths.iter().map(|p| (p.as_str(), &b"event"[..])));
         for format in [ImageFormat::Raw, ImageFormat::Qcow2] {
             let as_made = |raw: Vec<u8>| match format {
-                ImageFormat::Raw => raw,
+                ImageFormat::Raw | ImageFormat::Vhdx => raw,
                 ImageFormat::Qcow2 => qcow2(&raw),
             };
             let v = on_reims_vgpu(&dir, &as_made(image_with_set(carried_a(), &[])), format);
@@ -1643,7 +2472,7 @@ pub(crate) mod tests {
                     ("EFI/OC/Kexts/Big.kext/Contents/MacOS/Big", exe),
                 ]);
                 let image = match format {
-                    ImageFormat::Raw => raw,
+                    ImageFormat::Raw | ImageFormat::Vhdx => raw,
                     ImageFormat::Qcow2 => qcow2(&raw),
                 };
                 std::fs::write(&p, image).unwrap();
@@ -1759,5 +2588,84 @@ pub(crate) mod tests {
         assert!(!with("").shows_picker());
         assert!(!with("<key>ShowPicker</key><false/>").shows_picker());
         assert!(with("<key>ShowPicker</key><true/>").shows_picker());
+    }
+
+    #[test]
+    fn patch_for_openvmm_injects_shim_gop_and_quirks_and_preserves_kexts() {
+        let env = crate::testenv::Env::new("oc-openvmm-patch");
+        let kext_bytes = b"kext-payload";
+        let orig_plist = plist(&enabled("ReimsVgpu.kext")).replace(
+            "</dict></plist>",
+            "<key>UEFI</key><dict><key>Drivers</key><array>\
+             <dict><key>Path</key><string>AudioDxe.efi</string><key>Enabled</key><true/></dict>\
+             </array></dict></dict></plist>",
+        );
+        let raw = image_of(&[
+            ("EFI/BOOT/BOOTx64.efi", b"old-bootx64"),
+            ("EFI/OC/config.plist", orig_plist.as_bytes()),
+            ("EFI/OC/Drivers/AudioDxe.efi", b"audio"),
+            ("EFI/OC/Kexts/ReimsVgpu.kext/Contents/MacOS/ReimsVgpu", kext_bytes),
+        ]);
+        let esp = env.root.join("opencore.img");
+        std::fs::write(&esp, raw).unwrap();
+        let shim = b"REIMS-OC-SHIM";
+        let gop = b"REIMS-GOP-EFI";
+        assert!(!is_openvmm_patched(&esp, shim, gop));
+        patch_for_openvmm(&esp, shim, gop).unwrap();
+        assert!(is_openvmm_patched(&esp, shim, gop));
+
+        let disk = Disk::open(&esp, ImageFormat::Raw).unwrap();
+        let fat = Fat32::open(&disk, esp_start(&disk).unwrap()).unwrap();
+        assert_eq!(fat.read_file("EFI/BOOT/BOOTx64.efi").unwrap().as_deref(), Some(&shim[..]));
+        assert_eq!(
+            fat.read_file("EFI/OC/Drivers/ReimsGop.efi").unwrap().as_deref(),
+            Some(&gop[..])
+        );
+        assert!(fat.read_file("EFI/OC/Drivers/AudioDxe.efi").unwrap().is_none());
+        assert_eq!(
+            fat.read_file("EFI/OC/Kexts/ReimsVgpu.kext/Contents/MacOS/ReimsVgpu")
+                .unwrap()
+                .as_deref(),
+            Some(&kext_bytes[..])
+        );
+        let cfg = Config::read(&esp, ImageFormat::Raw).unwrap();
+        assert_eq!(cfg.identity().unwrap().serial, "C02D40VEPN5T");
+        assert_eq!(cfg.loaded_kexts(), vec!["ReimsVgpu.kext"]);
+    }
+
+    #[test]
+    fn write_stambha_esp_extracts_apfs_uuid_and_writes_boot_and_cfg() {
+        let env = crate::testenv::Env::new("stambha-esp");
+        let mut raw_disk = vec![0u8; 40 * 512];
+        raw_disk[512..520].copy_from_slice(b"EFI PART");
+        raw_disk[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes());
+        raw_disk[512 + 80..512 + 84].copy_from_slice(&128u32.to_le_bytes());
+        raw_disk[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes());
+        let apfs_type: [u8; 16] = [
+            0xEF, 0x57, 0x34, 0x7C, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43,
+            0xEC, 0xAC,
+        ];
+        raw_disk[1024..1040].copy_from_slice(&apfs_type);
+        let part_guid: [u8; 16] = [
+            0x78, 0x56, 0x34, 0x12, 0xBC, 0x9A, 0xF0, 0xDE, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x77, 0x88,
+        ];
+        raw_disk[1040..1056].copy_from_slice(&part_guid);
+        let disk_path = env.root.join("arm.raw");
+        std::fs::write(&disk_path, raw_disk).unwrap();
+
+        let esp_path = env.root.join("stambha-esp.img");
+        write_stambha_esp(&esp_path, b"MZ-STAMBHA", 8, 0x1122_3344_5566_7788, &disk_path).unwrap();
+        let disk = Disk::open(&esp_path, ImageFormat::Raw).unwrap();
+        let fat = Fat32::open(&disk, esp_start(&disk).unwrap()).unwrap();
+        assert_eq!(
+            fat.read_file("EFI/BOOT/BOOTX64.EFI").unwrap().as_deref(),
+            Some(&b"MZ-STAMBHA"[..])
+        );
+        let cfg = String::from_utf8(fat.read_file("EFI/stela/stela.cfg").unwrap().unwrap()).unwrap();
+        assert!(cfg.contains("STELAANS:12345678-9abc-def0-1122-334455667788"), "{cfg}");
+        assert!(cfg.contains("--guest-pes 8"), "{cfg}");
+        assert!(cfg.contains("--ecid 0x1122334455667788"), "{cfg}");
+        assert!(cfg.contains("--hosted-reims-base 0x300000000"), "{cfg}");
     }
 }

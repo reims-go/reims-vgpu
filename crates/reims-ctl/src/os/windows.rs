@@ -331,9 +331,8 @@ pub fn cmdline(pid: i32) -> Option<Vec<u8>> {
     Some(std::ffi::OsString::from_wide(line).into_encoded_bytes())
 }
 
-/// Whether process `pid` may be a QEMU: its program's name starts `qemu-system`, as each of
-/// QEMU's system emulators' does (`qemu-system-x86_64.exe`). Windows gives a pid to a new process
-/// soon after its last owner ended, so a pid file a QEMU left can name another program.
+/// Whether process `pid` may be the VM runner (`openvmm.exe`). Windows gives a pid to a new
+/// process soon after its last owner ended, so a pid file left behind can name another program.
 pub fn may_be_qemu(pid: i32) -> bool {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::Threading::{
@@ -354,7 +353,7 @@ pub fn may_be_qemu(pid: i32) -> bool {
     image
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.to_ascii_lowercase().starts_with("qemu-system"))
+        .is_some_and(|n| n.to_ascii_lowercase().starts_with("openvmm"))
 }
 
 /// Runs `cmd` detached, its standard input empty and its output and errors into `log`, and

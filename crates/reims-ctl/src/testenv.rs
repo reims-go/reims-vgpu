@@ -8,11 +8,13 @@ use std::sync::{Mutex, MutexGuard};
 
 static LOCK: Mutex<()> = Mutex::new(());
 
-const VARS: [&str; 5] = [
+const VARS: [&str; 7] = [
     "REIMS_CTL_CONFIG_DIR",
     "REIMS_CTL_DATA_DIR",
+    "REIMS_CTL_OPENVMM",
     "REIMS_CTL_QEMU",
     "REIMS_CTL_UTIL",
+    "REIMS_RUNTIME_DIR",
     "XDG_CACHE_HOME",
 ];
 
@@ -42,8 +44,10 @@ impl Env {
         env.set("XDG_CACHE_HOME", env.root.join("cache"));
         // SAFETY: the tests that set the environment hold LOCK.
         unsafe {
+            std::env::remove_var("REIMS_CTL_OPENVMM");
             std::env::remove_var("REIMS_CTL_QEMU");
             std::env::remove_var("REIMS_CTL_UTIL");
+            std::env::remove_var("REIMS_RUNTIME_DIR");
         }
         env
     }

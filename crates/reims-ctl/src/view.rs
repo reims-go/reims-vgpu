@@ -102,11 +102,17 @@ pub fn run(vm: &Vm, opts: &Options) -> Result<Option<String>> {
     }
     let target = Target::for_vm(vm);
     let dir = FrameDir::new()?;
-    let file = dir.0.join("frame.ppm");
+    let file = dir.0.join(if cfg!(windows) { "frame.bmp" } else { "frame.ppm" });
     // A screendump before the terminal is taken, so that what stops one shows plainly.
-    Qmp::connect(&target.socket, Duration::from_secs(5))
-        .and_then(|mut q| q.execute("screendump", Some(target.screendump(&file))))
-        .with_context(|| format!("take a screendump of {name}"))?;
+    if cfg!(windows) {
+        crate::vmmctl::VmmCtl::connect(&target.socket, Duration::from_secs(5))
+            .and_then(|mut c| c.screenshot(0, &file).map(|_| ()))
+            .with_context(|| format!("take a screendump of {name}"))?;
+    } else {
+        Qmp::connect(&target.socket, Duration::from_secs(5))
+            .and_then(|mut q| q.execute("screendump", Some(target.screendump(&file))))
+            .with_context(|| format!("take a screendump of {name}"))?;
+    }
 
     let mut tg = TermGuard::new()?;
     let caps = term::query(Duration::from_secs(1));
@@ -198,7 +204,11 @@ struct Target {
 impl Target {
     fn for_vm(vm: &Vm) -> Target {
         Target {
-            socket: vm.qmp_socket(),
+            socket: if cfg!(windows) {
+                vm.vmmctl_socket()
+            } else {
+                vm.qmp_socket()
+            },
             device: "gfx",
         }
     }
@@ -887,6 +897,65 @@ fn connect<'a>(conn: &'a mut Option<Qmp>, socket: &Path) -> Result<&'a mut Qmp> 
     Ok(conn.as_mut().unwrap())
 }
 
+fn send_vmmctl_input(
+    conn: &mut Option<crate::vmmctl::VmmCtl>,
+    t: &Target,
+    evs: Vec<Ev>,
+) -> Result<()> {
+    if conn.is_none() {
+        *conn = Some(crate::vmmctl::VmmCtl::connect(&t.socket, Duration::from_secs(5))?);
+    }
+    let c = conn.as_mut().unwrap();
+    let mut abs_x = 0u16;
+    let mut abs_y = 0u16;
+    let mut buttons = 0u8;
+    let mut has_pointer = false;
+    let r = (|| -> Result<()> {
+        for e in evs {
+            match e {
+                Ev::Key(q, down) => {
+                    if let Some((hid, linux)) = crate::vmmctl::qcode_to_codes(q) {
+                        c.hid(hid, down)?;
+                        c.key(linux, down)?;
+                    }
+                }
+                Ev::Abs(x, y) => {
+                    abs_x = x;
+                    abs_y = y;
+                    has_pointer = true;
+                }
+                Ev::Btn(b, down) => {
+                    match b {
+                        "left" => {
+                            if down { buttons |= 1; } else { buttons &= !1; }
+                            has_pointer = true;
+                        }
+                        "right" => {
+                            if down { buttons |= 2; } else { buttons &= !2; }
+                            has_pointer = true;
+                        }
+                        "middle" => {
+                            if down { buttons |= 4; } else { buttons &= !4; }
+                            has_pointer = true;
+                        }
+                        "wheel-up" if down => c.wheel(1)?,
+                        "wheel-down" if down => c.wheel(-1)?,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if has_pointer {
+            c.abs(abs_x, abs_y, buttons)?;
+        }
+        Ok(())
+    })();
+    if r.is_err() {
+        *conn = None;
+    }
+    r
+}
+
 fn send_input(conn: &mut Option<Qmp>, t: &Target, evs: Vec<Ev>) -> Result<()> {
     let mut events = Vec::new();
     for e in evs {
@@ -906,6 +975,7 @@ fn send_input(conn: &mut Option<Qmp>, t: &Target, evs: Vec<Ev>) -> Result<()> {
 
 fn qmp_thread(c: Capture) {
     let mut conn: Option<Qmp> = None;
+    let mut vmm_conn: Option<crate::vmmctl::VmmCtl> = None;
     let mut pending: VecDeque<Vec<Ev>> = VecDeque::new();
     // Scancodes the guest has yet to take from its queue, by estimate.
     let mut queued = 0.0f64;
@@ -954,7 +1024,12 @@ fn qmp_thread(c: Capture) {
             }
             pending.retain(|g| !g.iter().any(|e| matches!(e, Ev::Key(_, true))));
             if !pending.is_empty() {
-                let _ = send_input(&mut conn, &c.target, pending.drain(..).flatten().collect());
+                let evs = pending.drain(..).flatten().collect();
+                if cfg!(windows) {
+                    let _ = send_vmmctl_input(&mut vmm_conn, &c.target, evs);
+                } else {
+                    let _ = send_input(&mut conn, &c.target, evs);
+                }
             }
             break;
         }
@@ -967,7 +1042,12 @@ fn qmp_thread(c: Capture) {
             input_at = Some(t);
             // Show what the input did soon.
             next = next.min(t + Duration::from_millis(30));
-            if let Err(e) = send_input(&mut conn, &c.target, batch) {
+            let res = if cfg!(windows) {
+                send_vmmctl_input(&mut vmm_conn, &c.target, batch)
+            } else {
+                send_input(&mut conn, &c.target, batch)
+            };
+            if let Err(e) = res {
                 if gone() {
                     break;
                 }
@@ -979,11 +1059,23 @@ fn qmp_thread(c: Capture) {
             continue;
         }
         let t0 = Instant::now();
-        let dumped = connect(&mut conn, &c.target.socket)
-            .and_then(|q| q.execute("screendump", Some(c.target.screendump(&c.file))))
-            .and_then(|_| Ok(std::fs::read(&c.file)?));
-        // Between frames QMP's socket is free for other clients.
-        conn = None;
+        let dumped = if cfg!(windows) {
+            let res = if let Some(c_vmm) = vmm_conn.as_mut() {
+                c_vmm.screenshot(0, &c.file)
+            } else {
+                crate::vmmctl::VmmCtl::connect(&c.target.socket, Duration::from_secs(5))
+                    .and_then(|mut ctl| ctl.screenshot(0, &c.file))
+            };
+            vmm_conn = None;
+            res
+        } else {
+            let res = connect(&mut conn, &c.target.socket)
+                .and_then(|q| q.execute("screendump", Some(c.target.screendump(&c.file))))
+                .and_then(|_| Ok(std::fs::read(&c.file)?));
+            // Between frames QMP's socket is free for other clients.
+            conn = None;
+            res
+        };
         let data = match dumped {
             Ok(d) => d,
             Err(e) => {
@@ -999,9 +1091,9 @@ fn qmp_thread(c: Capture) {
         if last.as_deref() == Some(&data) {
             same += 1;
         } else {
-            // Compared as QEMU wrote it: a frame of padded rows holds its own copy.
+            // Compared as written: a frame of padded rows holds its own copy.
             let data = Arc::new(data);
-            match encode::parse_ppm(data.clone()) {
+            match encode::parse_frame(data.clone()) {
                 Ok(f) => {
                     same = 0;
                     last = Some(data);
