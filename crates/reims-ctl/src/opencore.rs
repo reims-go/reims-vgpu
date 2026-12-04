@@ -443,9 +443,17 @@ pub fn renew(
         let img_tool = crate::install::openvmm_img()?;
         let raw_new = vm.dir.join("opencore.new.img");
         let conv = std::process::Command::new(&img_tool)
-            .args(["convert", "-f", "qcow2", "-O", "raw"])
-            .arg(&new)
+            .args([
+                "convert",
+                "--input-format",
+                "qcow2",
+                "--output-format",
+                "raw",
+                "--force",
+                "--output",
+            ])
             .arg(&raw_new)
+            .arg(&new)
             .output()
             .with_context(|| format!("run {}", img_tool.display()))?;
         let _ = std::fs::remove_file(&new);

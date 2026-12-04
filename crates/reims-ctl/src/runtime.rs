@@ -1249,12 +1249,14 @@ fn cold_migrate_for_openvmm(vm: &mut Vm, progress: &mut dyn FnMut(&str), warning
                 let conv = crate::create::openvmm_img(&[
                     "convert".as_ref(),
                     "--verify".as_ref(),
-                    "-f".as_ref(),
+                    "--input-format".as_ref(),
                     "qcow2".as_ref(),
-                    "-O".as_ref(),
+                    "--output-format".as_ref(),
                     "vhdx".as_ref(),
-                    src.as_os_str(),
+                    "--output".as_ref(),
                     part.as_os_str(),
+                    "--force".as_ref(),
+                    src.as_os_str(),
                 ])
                 .and_then(|()| std::fs::rename(&part, &dst).map_err(Into::into));
                 if let Err(e) = conv {
@@ -1283,12 +1285,14 @@ fn cold_migrate_for_openvmm(vm: &mut Vm, progress: &mut dyn FnMut(&str), warning
                     let part = vm.dir.join("opencore.img.part");
                     let conv = crate::create::openvmm_img(&[
                         "convert".as_ref(),
-                        "-f".as_ref(),
+                        "--input-format".as_ref(),
                         "qcow2".as_ref(),
-                        "-O".as_ref(),
+                        "--output-format".as_ref(),
                         "raw".as_ref(),
-                        src.as_os_str(),
+                        "--output".as_ref(),
                         part.as_os_str(),
+                        "--force".as_ref(),
+                        src.as_os_str(),
                     ])
                     .and_then(|()| std::fs::rename(&part, &dst).map_err(Into::into));
                     if let Err(e) = conv {

@@ -476,12 +476,14 @@ fn make_vmapple(
         openvmm_img(&[
             "convert".as_ref(),
             "--verify".as_ref(),
-            "-f".as_ref(),
+            "--input-format".as_ref(),
             "raw".as_ref(),
-            "-O".as_ref(),
+            "--output-format".as_ref(),
             "vhdx".as_ref(),
-            raw_disk.as_os_str(),
+            "--output".as_ref(),
             vhdx.as_os_str(),
+            "--force".as_ref(),
+            raw_disk.as_os_str(),
         ])?;
         let _ = std::fs::remove_file(&raw_disk);
         (PathBuf::from("disk.vhdx"), ImageFormat::Vhdx)
@@ -743,10 +745,12 @@ fn make_q35(
                 let bytes = size_mib << 20;
                 openvmm_img(&[
                     "create".as_ref(),
-                    "-f".as_ref(),
-                    "vhdx".as_ref(),
                     d.as_os_str(),
+                    "--format".as_ref(),
+                    "vhdx".as_ref(),
+                    "--size".as_ref(),
                     bytes.to_string().as_ref(),
+                    "--force".as_ref(),
                 ])?;
                 (PathBuf::from("disk.vhdx"), ImageFormat::Vhdx)
             } else {
@@ -800,12 +804,14 @@ fn make_q35(
                 let raw_path = dir.join("opencore.img");
                 openvmm_img(&[
                     "convert".as_ref(),
-                    "-f".as_ref(),
+                    "--input-format".as_ref(),
                     "qcow2".as_ref(),
-                    "-O".as_ref(),
+                    "--output-format".as_ref(),
                     "raw".as_ref(),
-                    qcow_path.as_os_str(),
+                    "--output".as_ref(),
                     raw_path.as_os_str(),
+                    "--force".as_ref(),
+                    qcow_path.as_os_str(),
                 ])?;
                 let _ = std::fs::remove_file(&qcow_path);
                 if let (Ok(shim_p), Ok(gop_p)) = (install::oc_shim_efi(), install::reims_graphics_efi())
@@ -828,12 +834,14 @@ fn make_q35(
                 let raw_path = dir.join("opencore.img");
                 openvmm_img(&[
                     "convert".as_ref(),
-                    "-f".as_ref(),
+                    "--input-format".as_ref(),
                     "qcow2".as_ref(),
-                    "-O".as_ref(),
+                    "--output-format".as_ref(),
                     "raw".as_ref(),
-                    src.as_os_str(),
+                    "--output".as_ref(),
                     raw_path.as_os_str(),
+                    "--force".as_ref(),
+                    src.as_os_str(),
                 ])?;
                 if let (Ok(shim_p), Ok(gop_p)) = (install::oc_shim_efi(), install::reims_graphics_efi())
                 {
@@ -953,12 +961,14 @@ fn import_disk(
                     openvmm_img(&[
                         "convert".as_ref(),
                         "--verify".as_ref(),
-                        "-f".as_ref(),
+                        "--input-format".as_ref(),
                         format.as_str().as_ref(),
-                        "-O".as_ref(),
+                        "--output-format".as_ref(),
                         "vhdx".as_ref(),
-                        src.as_os_str(),
+                        "--output".as_ref(),
                         dst.as_os_str(),
+                        "--force".as_ref(),
+                        src.as_os_str(),
                     ])?;
                 }
                 (PathBuf::from(name), ImageFormat::Vhdx)
@@ -1069,9 +1079,17 @@ fn convert_dmg(src: &Path, dst: &Path, progress: &mut dyn FnMut(&str)) -> Result
                 .unwrap_or_default()
         ));
         let out = Command::new(&img)
-            .args(["convert", "-f", "dmg", "-O", "raw"])
-            .arg(src)
+            .args([
+                "convert",
+                "--input-format",
+                "dmg",
+                "--output-format",
+                "raw",
+                "--force",
+                "--output",
+            ])
             .arg(dst)
+            .arg(src)
             .stdin(Stdio::null())
             .output()
             .with_context(|| format!("run {}", img.display()))?;
@@ -1161,13 +1179,11 @@ fn convert_percent(line: &str) -> Option<u64> {
 
 /// The size of the raw image of the DMG `src`, as qemu-img reads it, or None where it reads none.
 fn raw_size(img: &Path, src: &Path) -> Option<u64> {
-    let args = if cfg!(windows) {
-        ["info", "--json", "-f", "dmg"]
-    } else {
-        ["info", "--output=json", "-f", "dmg"]
-    };
+    if cfg!(windows) {
+        return None;
+    }
     let out = Command::new(img)
-        .args(args)
+        .args(["info", "--output=json", "-f", "dmg"])
         .arg(src)
         .stdin(Stdio::null())
         .output()
