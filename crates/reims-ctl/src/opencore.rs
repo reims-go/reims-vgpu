@@ -675,27 +675,46 @@ impl Vhdx {
                 break;
             }
         }
-        let (moff, _mlen) = meta_loc.context("VHDX metadata region missing")?;
+        let (moff, mlen) = meta_loc.context("VHDX metadata region missing")?;
         let (boff, blen) = bat_loc.context("VHDX BAT region missing")?;
 
+        let table_len = mlen.min(64 * 1024);
+        ensure!(table_len >= 32, "VHDX metadata table too short");
         file.seek(SeekFrom::Start(moff))?;
-        let mut mhdr = [0u8; 64 * 1024];
+        let mut mhdr = vec![0u8; table_len];
         file.read_exact(&mut mhdr)?;
         ensure!(&mhdr[0..8] == b"metadata", "bad VHDX metadata header");
+        let region_limit = (mlen.max(64 * 1024)).min(1024 * 1024);
         let entries = le16(&mhdr, 10) as usize;
         let mut size = None;
         let mut block_size = None;
         let mut logical_sector_size = 512u64;
+        let read_u32_at = |f: &mut File, rel: usize| -> Result<u32> {
+            f.seek(SeekFrom::Start(moff + rel as u64))?;
+            let mut b = [0u8; 4];
+            f.read_exact(&mut b)?;
+            Ok(u32::from_le_bytes(b))
+        };
+        let read_u64_at = |f: &mut File, rel: usize| -> Result<u64> {
+            f.seek(SeekFrom::Start(moff + rel as u64))?;
+            let mut b = [0u8; 8];
+            f.read_exact(&mut b)?;
+            Ok(u64::from_le_bytes(b))
+        };
         for i in 0..entries.min(2047) {
-            let e = &mhdr[32 + i * 32..32 + (i + 1) * 32];
+            let pos = 32 + i * 32;
+            if pos + 32 > mhdr.len() {
+                break;
+            }
+            let e = &mhdr[pos..pos + 32];
             let ioff = le32(e, 16) as usize;
             let ilen = le32(e, 20) as usize;
-            if e[0..16] == VIRTUAL_DISK_SIZE_GUID && ilen >= 8 && ioff + 8 <= mhdr.len() {
-                size = Some(le64(&mhdr, ioff));
-            } else if e[0..16] == FILE_PARAMS_GUID && ilen >= 8 && ioff + 8 <= mhdr.len() {
-                block_size = Some(u64::from(le32(&mhdr, ioff)));
-            } else if e[0..16] == LOGICAL_SECTOR_SIZE_GUID && ilen >= 4 && ioff + 4 <= mhdr.len() {
-                logical_sector_size = u64::from(le32(&mhdr, ioff)).max(512);
+            if e[0..16] == VIRTUAL_DISK_SIZE_GUID && ilen >= 8 && ioff >= 32 && ioff + 8 <= region_limit {
+                size = Some(read_u64_at(&mut file, ioff)?);
+            } else if e[0..16] == FILE_PARAMS_GUID && ilen >= 8 && ioff >= 32 && ioff + 8 <= region_limit {
+                block_size = Some(u64::from(read_u32_at(&mut file, ioff)?));
+            } else if e[0..16] == LOGICAL_SECTOR_SIZE_GUID && ilen >= 4 && ioff >= 32 && ioff + 4 <= region_limit {
+                logical_sector_size = u64::from(read_u32_at(&mut file, ioff)?).max(512);
             }
         }
         let size = size.context("VHDX virtual size missing")?;

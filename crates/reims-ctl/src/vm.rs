@@ -185,7 +185,7 @@ fn vhdx_virtual_size_from_header(path: &Path) -> Result<Option<u64>> {
         }
     }
     let _ = (found_hdr, data_write_guid);
-    let mut meta_off = None;
+        let mut meta_off: Option<(u64, u64)> = None;
     for r_off in [192 * 1024u64, 256 * 1024u64] {
         if f.seek(SeekFrom::Start(r_off)).is_err() {
             continue;
@@ -198,7 +198,9 @@ fn vhdx_virtual_size_from_header(path: &Path) -> Result<Option<u64>> {
         for i in 0..count.min(120) {
             let e = &reg[16 + i * 32..16 + (i + 1) * 32];
             if e[0..16] == METADATA_REGION_GUID {
-                meta_off = Some(u64::from_le_bytes(e[16..24].try_into().unwrap()));
+                let off = u64::from_le_bytes(e[16..24].try_into().unwrap());
+                let len = u64::from(u32::from_le_bytes(e[24..28].try_into().unwrap()));
+                meta_off = Some((off, len));
                 break;
             }
         }
@@ -206,26 +208,36 @@ fn vhdx_virtual_size_from_header(path: &Path) -> Result<Option<u64>> {
             break;
         }
     }
-    let Some(moff) = meta_off else {
+    let Some((moff, mlen)) = meta_off else {
         return Ok(None);
     };
-    if f.seek(SeekFrom::Start(moff)).is_err() {
+    let mut reg_buf = [0u8; 64 * 1024];
+    let table_len = usize::try_from(mlen).unwrap_or(reg_buf.len()).min(reg_buf.len());
+    if table_len < 32 || f.seek(SeekFrom::Start(moff)).is_err() {
         return Ok(None);
     }
-    let mut mhdr = [0u8; 64 * 1024];
-    if f.read_exact(&mut mhdr).is_err() || &mhdr[0..8] != b"metadata" {
+    if f.read_exact(&mut reg_buf[..table_len]).is_err() || &reg_buf[0..8] != b"metadata" {
         return Ok(None);
     }
-    let entries = u16::from_le_bytes(mhdr[10..12].try_into().unwrap()) as usize;
+    let entries = u16::from_le_bytes(reg_buf[10..12].try_into().unwrap()) as usize;
+    let region_limit = mlen.max(64 * 1024).min(1024 * 1024) as usize;
     for i in 0..entries.min(2047) {
-        let e = &mhdr[32 + i * 32..32 + (i + 1) * 32];
+        let pos = 32 + i * 32;
+        if pos + 32 > table_len {
+            break;
+        }
+        let e = &reg_buf[pos..pos + 32];
         if e[0..16] == VIRTUAL_DISK_SIZE_GUID {
             let item_off = u32::from_le_bytes(e[16..20].try_into().unwrap()) as usize;
             let item_len = u32::from_le_bytes(e[20..24].try_into().unwrap()) as usize;
-            if item_len >= 8 && item_off + 8 <= mhdr.len() {
-                return Ok(Some(u64::from_le_bytes(
-                    mhdr[item_off..item_off + 8].try_into().unwrap(),
-                )));
+            if item_len >= 8 && item_off >= 32 && item_off + 8 <= region_limit {
+                if f.seek(SeekFrom::Start(moff + item_off as u64)).is_err() {
+                    return Ok(None);
+                }
+                let mut vbuf = [0u8; 8];
+                if f.read_exact(&mut vbuf).is_ok() {
+                    return Ok(Some(u64::from_le_bytes(vbuf)));
+                }
             }
         }
     }
@@ -1919,5 +1931,37 @@ pub(crate) mod tests {
             toml::from_str("aux = \"aux.img\"\necid = 7075345111536996972").unwrap();
         assert_eq!(small.ecid, 7_075_345_111_536_996_972);
         assert!(toml::from_str::<Vmapple>("aux = \"a\"\necid = \"0xzz\"").is_err());
+    }
+
+    #[test]
+    fn vhdx_virtual_size_reads_item_at_64k_offset() {
+        let env = crate::testenv::Env::new("vhdx-64k-meta");
+        let p = env.root.join("disk.vhdx");
+        let rt_off = 192 * 1024;
+        let meta_off = 256 * 1024;
+        let want: u64 = 128 * 1024 * 1024 * 1024;
+        let mut buf = vec![0u8; meta_off + 65536 + 8];
+        buf[0..8].copy_from_slice(b"vhdxfile");
+        buf[rt_off..rt_off + 4].copy_from_slice(b"regi");
+        buf[rt_off + 8..rt_off + 12].copy_from_slice(&1u32.to_le_bytes());
+        let meta_guid: [u8; 16] = [
+            0x06, 0xa2, 0x7c, 0x8b, 0x90, 0x47, 0x9a, 0x4b, 0xb8, 0xfe, 0x57, 0x5f, 0x05, 0x0f,
+            0x88, 0x6e,
+        ];
+        buf[rt_off + 16..rt_off + 32].copy_from_slice(&meta_guid);
+        buf[rt_off + 32..rt_off + 40].copy_from_slice(&(meta_off as u64).to_le_bytes());
+        buf[rt_off + 40..rt_off + 44].copy_from_slice(&(1024u32 * 1024).to_le_bytes());
+        buf[meta_off..meta_off + 8].copy_from_slice(b"metadata");
+        buf[meta_off + 10..meta_off + 12].copy_from_slice(&1u16.to_le_bytes());
+        let vsz_guid: [u8; 16] = [
+            0x24, 0x42, 0xa5, 0x2f, 0x1b, 0xcd, 0x76, 0x48, 0xb2, 0x11, 0x5d, 0xbe, 0xd8, 0x3b,
+            0xf4, 0xb8,
+        ];
+        buf[meta_off + 32..meta_off + 48].copy_from_slice(&vsz_guid);
+        buf[meta_off + 48..meta_off + 52].copy_from_slice(&65536u32.to_le_bytes());
+        buf[meta_off + 52..meta_off + 56].copy_from_slice(&8u32.to_le_bytes());
+        buf[meta_off + 65536..meta_off + 65536 + 8].copy_from_slice(&want.to_le_bytes());
+        std::fs::write(&p, &buf).unwrap();
+        assert_eq!(vhdx_virtual_size_from_header(&p).unwrap(), Some(want));
     }
 }
