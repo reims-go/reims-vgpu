@@ -984,12 +984,13 @@ impl<'a> Fat32<'a> {
     /// Walks all regular files inside the FAT32 filesystem recursively (`EFI/...`).
     fn list_files(&self) -> Result<Vec<(String, Vec<u8>)>> {
         let mut files = Vec::new();
+        let mut visited = std::collections::HashSet::from([self.root]);
         let mut stack = vec![(self.root, String::new())];
         while let Some((cluster, prefix)) = stack.pop() {
             let dir_bytes = self.read_chain(cluster, u64::MAX)?;
             for e in entries(&dir_bytes) {
                 let name = e.long.clone().unwrap_or_else(|| e.short.clone());
-                if name == "." || name == ".." {
+                if name.is_empty() || name == "." || name == ".." {
                     continue;
                 }
                 let path = if prefix.is_empty() {
@@ -998,7 +999,7 @@ impl<'a> Fat32<'a> {
                     format!("{prefix}/{name}")
                 };
                 if e.is_dir {
-                    if e.cluster >= 2 {
+                    if e.cluster >= 2 && visited.insert(e.cluster) {
                         stack.push((e.cluster, path));
                     }
                 } else {
@@ -1065,9 +1066,14 @@ fn entries(bytes: &[u8]) -> Vec<Entry> {
                 parts.clear();
                 let base = String::from_utf8_lossy(&e[..8]).trim_end().to_string();
                 let ext = String::from_utf8_lossy(&e[8..11]).trim_end().to_string();
+                let short = if ext.is_empty() {
+                    base
+                } else {
+                    format!("{base}.{ext}")
+                };
                 out.push(Entry {
                     long,
-                    short: format!("{base}.{ext}").trim_end_matches('.').to_string(),
+                    short,
                     is_dir: attr & 0x10 != 0,
                     cluster: u32::from(le16(e, 20)) << 16 | u32::from(le16(e, 26)),
                     size: le32(e, 28),
@@ -1253,7 +1259,7 @@ pub fn build_gpt_fat32_esp(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
     const RESERVED_SECTORS: usize = 32;
     const NUM_FATS: usize = 2;
     let used_clusters = (next - 2) as usize;
-    let data_clusters = used_clusters.max(65_540);
+    let data_clusters = (used_clusters + 4096).max(65_540);
     let fat_sectors = ((data_clusters + 2) * 4).div_ceil(512);
     let part_sectors = RESERVED_SECTORS + NUM_FATS * fat_sectors + data_clusters;
     let total_lbas = PART_START_LBA + part_sectors + 34;
@@ -2694,5 +2700,41 @@ pub(crate) mod tests {
         assert!(cfg.contains("--guest-pes 8"), "{cfg}");
         assert!(cfg.contains("--ecid 0x1122334455667788"), "{cfg}");
         assert!(cfg.contains("--hosted-reims-base 0x300000000"), "{cfg}");
+    }
+
+    #[test]
+    fn patch_for_openvmm_handles_dot_and_dotdot_dirs_idempotently() {
+        let env = crate::testenv::Env::new("oc-openvmm-dotdirs");
+        let kext_bytes = b"kext-dotdir-payload";
+        let orig_plist = plist(&enabled("ReimsVgpu.kext")).replace(
+            "</dict></plist>",
+            "<key>UEFI</key><dict><key>Drivers</key><array>\
+             <dict><key>Path</key><string>AudioDxe.efi</string><key>Enabled</key><true/></dict>\
+             </array></dict></dict></plist>",
+        );
+        // build_gpt_fat32_esp writes real "." and ".." short entries in subdirectories.
+        let raw = build_gpt_fat32_esp(&[
+            ("EFI/BOOT/BOOTx64.efi", b"old-bootx64"),
+            ("EFI/OC/config.plist", orig_plist.as_bytes()),
+            ("EFI/OC/Drivers/AudioDxe.efi", b"audio"),
+            ("EFI/OC/Kexts/ReimsVgpu.kext/Contents/MacOS/ReimsVgpu", kext_bytes),
+        ])
+        .unwrap();
+        let esp = env.root.join("opencore.img");
+        std::fs::write(&esp, raw).unwrap();
+        let shim = b"REIMS-OC-SHIM";
+        let gop = b"REIMS-GOP-EFI";
+        patch_for_openvmm(&esp, shim, gop).unwrap();
+        patch_for_openvmm(&esp, shim, gop).unwrap();
+        assert!(is_openvmm_patched(&esp, shim, gop));
+
+        let disk = Disk::open(&esp, ImageFormat::Raw).unwrap();
+        let fat = Fat32::open(&disk, esp_start(&disk).unwrap()).unwrap();
+        assert_eq!(
+            fat.read_file("EFI/OC/Kexts/ReimsVgpu.kext/Contents/MacOS/ReimsVgpu")
+                .unwrap()
+                .as_deref(),
+            Some(&kext_bytes[..])
+        );
     }
 }
