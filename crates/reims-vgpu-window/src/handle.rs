@@ -211,6 +211,8 @@ pub(crate) struct UiPosts {
     open: fn(&Arc<Window>),
     /// Posts that the guest of window `id` set a mode.
     guest_mode_changed: fn(u64),
+    /// Posts a host-requested window resize `(width, height)` of window `id`.
+    request_size: fn(u64, u16, u16),
     /// Posts a cursor refresh of window `id`.
     cursor_changed: fn(u64),
     /// Posts the close of window `id`.
@@ -221,6 +223,7 @@ pub(crate) struct UiPosts {
 static NATIVE_POSTS: UiPosts = UiPosts {
     open: native::open,
     guest_mode_changed: native::guest_mode_changed,
+    request_size: native::request_size,
     cursor_changed: native::cursor_changed,
     close: native::close,
 };
@@ -356,6 +359,15 @@ impl Window {
     /// until the guest sets a mode. It sizes a window that has opened already for nothing.
     pub fn offered_mode(&self, width: u16, height: u16) {
         *self.offered.lock() = Some((width, height));
+    }
+
+    /// Requests that the host window resize its content to `width` by `height` pixels, updating
+    /// the fallback offered mode and posting a resize + relayout to the UI thread.
+    pub fn request_size(&self, width: u16, height: u16) {
+        *self.offered.lock() = Some((width, height));
+        if self.is_open() {
+            (self.posts.request_size)(self.id, width, height);
+        }
     }
 
     /// The guest set a mode `width` by `height`: the image takes its aspect ratio, and a window
@@ -711,6 +723,7 @@ mod tests {
             }
         },
         guest_mode_changed: |id| post(Job::Mode(id)),
+        request_size: |_, _, _| {},
         cursor_changed: |id| post(Job::Cursor(id)),
         close: |_| {},
     };

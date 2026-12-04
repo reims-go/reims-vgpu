@@ -1944,6 +1944,12 @@ impl Device {
         self.shared.region.base()
     }
 
+    /// The Win32 section handle backing BAR 2 on Windows, if [`Region::new`] created one.
+    #[cfg(windows)]
+    pub fn region_section(&self) -> Option<*mut std::ffi::c_void> {
+        self.shared.region.section()
+    }
+
     /// How many completion records were handed over to the queues' threads to post, from threads
     /// that may not post them ([`CompletionPoster::post_elsewhere`]) or may not wait for room
     /// ([`CompletionPoster::post_unwaiting`]).

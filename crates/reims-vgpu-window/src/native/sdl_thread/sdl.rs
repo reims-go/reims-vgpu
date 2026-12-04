@@ -243,6 +243,17 @@ pub(crate) fn follow(shell: &mut Shell, mode: (u16, u16), _taken: &[Frame]) {
     }
 }
 
+/// Resizes `shell`'s SDL window to `pixels` (`(width, height)` drawable pixels) on SDL's UI thread.
+pub(crate) fn request_size(shell: &mut Shell, pixels: (u16, u16)) {
+    let min = units_of(shell.os.display).min_content();
+    let density = metrics(shell).map_or(1.0, |(_, d)| if d > 1.0 { d } else { 1.0 });
+    let w = ((f64::from(pixels.0) / density).round() as i32).max(min.0);
+    let h = ((f64::from(pixels.1) / density).round() as i32).max(min.1);
+    shell.asked = (w, h);
+    // SAFETY: the window is SDL's, on this thread.
+    unsafe { SDL_SetWindowSize(shell.sdl, w, h) };
+}
+
 /// The window's size in points and its pixels per point: SDL's sizes of it in points and in
 /// pixels, whose ratio is the scale, fractional ones included. `None` before it has a size.
 pub(crate) fn metrics(shell: &Shell) -> Option<((f64, f64), f64)> {

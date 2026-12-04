@@ -90,6 +90,17 @@ pub(crate) fn guest_mode_changed(id: u64) {
     });
 }
 
+/// Posts a host-requested resize of window `id` to `(width, height)` pixels to the main thread.
+pub(crate) fn request_size(id: u64, width: u16, height: u16) {
+    post_main(move |mtm| {
+        if sdl_windows() {
+            sdl::windows::request_size(id, width, height);
+        } else {
+            shell::request_size(id, width, height, mtm);
+        }
+    });
+}
+
 /// Posts a cursor refresh of window `id` to the main thread.
 pub(crate) fn cursor_changed(id: u64) {
     post_main(move |mtm| {

@@ -230,6 +230,11 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, taken: &[Frame]) -> O
     })
 }
 
+/// Resizes a window to `mode` pixels on host request.
+pub(crate) fn request_size(shell: &mut Shell, mode: (u16, u16)) {
+    follow(shell, mode, &[]);
+}
+
 /// Resizes a window following the guest's mode for `mode` as AppKit's would
 /// (`super::shell::followed_frame`), clear of the windowed frames `taken`.
 pub(crate) fn follow(shell: &mut Shell, mode: (u16, u16), taken: &[Frame]) {

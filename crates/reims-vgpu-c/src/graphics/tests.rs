@@ -725,3 +725,139 @@ fn a_write_of_the_counts_writes_their_line_before_it_returns() {
         "{stderr}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn region_section_and_set_memory_map_toggle_surface_pages() {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use reims_vgpu_graphics::wire::{RGFX_FEATURE_SURFACE_PAGES, RGFX_REG_FEATURES_LO};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, SEC_COMMIT,
+        UnmapViewOfFile,
+    };
+    use crate::memory::RvgMemoryRange;
+
+    let cb = callbacks();
+    let mut cfg = config(&cb);
+    cfg.guest_arch = RVG_GUEST_ARCH_ARM64;
+    let mut device: *mut RvgGraphicsDevice = std::ptr::null_mut();
+    assert_eq!(unsafe { rvg_graphics_device_create(&cfg, &mut device) }, RVG_OK);
+    assert!(!device.is_null());
+
+    // Region exposes a writable Win32 section handle whose contents match BAR 2 base.
+    let section = unsafe { rvg_graphics_device_region_section(device) };
+    assert!(!section.is_null());
+    let mut region_size = 0u64;
+    let region_base = unsafe { rvg_graphics_device_region(device, &mut region_size) } as *const u8;
+    assert!(region_size >= 4096);
+    let view = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 4096) };
+    assert!(!view.Value.is_null());
+    unsafe {
+        let off = 0x100usize;
+        let orig = *region_base.add(off);
+        std::ptr::write_volatile(view.Value.cast::<u8>().add(off), orig ^ 0x5a);
+        assert_eq!(std::ptr::read_volatile(region_base.add(off)), orig ^ 0x5a);
+        std::ptr::write_volatile(view.Value.cast::<u8>().add(off), orig);
+        UnmapViewOfFile(view);
+    }
+
+    // Without memory map, SURFACE_PAGES is off.
+    let before = unsafe { rvg_graphics_device_mmio_read(device, u64::from(RGFX_REG_FEATURES_LO)) };
+    assert_eq!(before & RGFX_FEATURE_SURFACE_PAGES, 0);
+
+    // Attach 4 MiB section-backed RAM map -> SURFACE_PAGES turns on.
+    const RAM_LEN: usize = 4 << 20;
+    let ram_sec = unsafe {
+        OwnedHandle::from_raw_handle(CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE | SEC_COMMIT,
+            0,
+            RAM_LEN as u32,
+            std::ptr::null(),
+        ))
+    };
+    assert!(!ram_sec.as_raw_handle().is_null());
+    let ram_view = unsafe { MapViewOfFile(ram_sec.as_raw_handle(), FILE_MAP_WRITE, 0, 0, RAM_LEN) };
+    assert!(!ram_view.Value.is_null());
+
+    let range = RvgMemoryRange {
+        physical_address: 0x8000_0000,
+        physical_length: RAM_LEN as u64,
+        host_address: ram_view.Value.cast(),
+    };
+    let map = RvgMemoryMap {
+        ranges: &range,
+        range_count: 1,
+    };
+    let file = RvgMemoryRangeFile {
+        handle: ram_sec.as_raw_handle(),
+        flags: 0,
+        offset: 0,
+    };
+    assert_eq!(
+        unsafe { rvg_graphics_device_set_memory_map(device, &map, &file) },
+        RVG_OK
+    );
+    let after = unsafe { rvg_graphics_device_mmio_read(device, u64::from(RGFX_REG_FEATURES_LO)) };
+    assert_ne!(after & RGFX_FEATURE_SURFACE_PAGES, 0);
+
+    // Clearing the memory map turns SURFACE_PAGES back off.
+    assert_eq!(
+        unsafe { rvg_graphics_device_set_memory_map(device, std::ptr::null(), std::ptr::null()) },
+        RVG_OK
+    );
+    let cleared = unsafe { rvg_graphics_device_mmio_read(device, u64::from(RGFX_REG_FEATURES_LO)) };
+    assert_eq!(cleared & RGFX_FEATURE_SURFACE_PAGES, 0);
+
+    unsafe {
+        rvg_graphics_device_release(device);
+        UnmapViewOfFile(ram_view);
+    }
+}
+
+#[test]
+fn resize_display_at_updates_display_mode_and_validates_bounds() {
+    let cb = callbacks();
+    let cfg = config(&cb);
+    let mut device: *mut RvgGraphicsDevice = std::ptr::null_mut();
+    assert_eq!(unsafe { rvg_graphics_device_create(&cfg, &mut device) }, RVG_OK);
+    assert!(!device.is_null());
+
+    assert_eq!(
+        unsafe { rvg_graphics_device_resize_display_at(device, 0, 800, 600) },
+        RVG_OK
+    );
+    let mut w = 0u32;
+    let mut h = 0u32;
+    assert_eq!(
+        unsafe {
+            rvg_graphics_device_read_display_at(
+                device,
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut w,
+                &mut h,
+            )
+        },
+        RVG_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!((w, h), (800, 600));
+
+    assert_eq!(
+        unsafe { rvg_graphics_device_resize_display_at(device, 1, 800, 600) },
+        RVG_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        unsafe { rvg_graphics_device_resize_display_at(device, 0, 100, 600) },
+        RVG_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        unsafe { rvg_graphics_device_resize_display_at(std::ptr::null_mut(), 0, 800, 600) },
+        RVG_ERR_INVALID_ARGUMENT
+    );
+
+    unsafe { rvg_graphics_device_release(device) };
+}

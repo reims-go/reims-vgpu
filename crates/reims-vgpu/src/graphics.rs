@@ -49,7 +49,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use metal2vulkan_runtime::host_time;
@@ -512,11 +512,44 @@ fn no_pool(given: bool, ranged: bool, offered: bool) -> Option<&'static str> {
     }
 }
 
+/// Feature flags and deferred budget shared atomically between [`GraphicsDevice`] and
+/// [`CallbackHost`] so [`GraphicsDevice::set_memory_map`] can enable `SURFACE_PAGES` after
+/// creation (for example once ARM64 hosted firmware commits `RMAP`).
+struct HostFeatureState {
+    features: AtomicU64,
+    features_16k: AtomicU64,
+    deferred_budget: AtomicU64,
+}
+
+impl HostFeatureState {
+    fn new(features: u64, features_16k: u64, deferred_budget: u64) -> Self {
+        Self {
+            features: AtomicU64::new(features),
+            features_16k: AtomicU64::new(features_16k),
+            deferred_budget: AtomicU64::new(deferred_budget),
+        }
+    }
+
+    fn store(&self, features: u64, features_16k: u64, deferred_budget: u64) {
+        self.features_16k.store(features_16k, Ordering::Release);
+        self.deferred_budget.store(deferred_budget, Ordering::Release);
+        self.features.store(features, Ordering::Release);
+    }
+}
+
+/// How a display's mode can be resized programmatically from the host.
+enum DisplayResizer {
+    Window(Arc<Window>),
+    Headless(Arc<AtomicU64>),
+}
+
 /// The reims-graphics device.
 pub struct GraphicsDevice<P: ApiPlatform = DefaultPlatform> {
     /// The displays' windows, display `i`'s at index `i`, none without them, which close when
     /// their links drop: before the device.
     windows: Vec<WindowLink>,
+    /// Host-side resize targets for each display, indexed by display ID.
+    resizers: Vec<DisplayResizer>,
     /// The device.
     device: reims_vgpu_graphics::Device,
     /// Each display's guest cursor as the host is told it, display `i`'s at index `i`.
@@ -536,6 +569,22 @@ pub struct GraphicsDevice<P: ApiPlatform = DefaultPlatform> {
     ending: Weak<GraphicsControl<P>>,
     /// The guest's Shared pool, where the host reserved one.
     pool: Option<Pool>,
+    /// Live feature flags and deferred budget read by [`CallbackHost`].
+    feature_state: Arc<HostFeatureState>,
+    /// Non-RAM base feature bits computed at device creation (`features` before `pages_features`).
+    base_features: u64,
+    /// VideoToolbox paravirtual feature bits computed at device creation.
+    vt_features: u64,
+    /// In-place guest RAM feature bits eligible when `surface_pages_available()` holds.
+    in_place: u64,
+    /// Whether `SURFACE_CACHE_EVERY` is eligible via the Shared pool.
+    has_pool_ledger: bool,
+    /// Guest architecture configured for this device.
+    guest_arch: GuestArch,
+    /// Compiler worker thread count for recomputing `RgfxDeviceInfo`.
+    pool_threads: u64,
+    /// Serializes dynamic [`Self::set_memory_map`] updates.
+    memory_map_lock: Mutex<()>,
     /// The platform the decoder runs on.
     platform: PhantomData<fn() -> P>,
 }
@@ -642,11 +691,14 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             let guest_ram = (config.memory_map.as_ref())
                 .map(|map| map.ranges().iter().map(|r| r.physical_length).sum::<u64>())
                 .filter(|&bytes| bytes > 0);
+            let guest_arch = config.guest_arch;
+            let pool_threads = pool.threads().to_u64();
+            let has_pool_ledger = pool_ledger.is_some();
             let mut info = device_info(
                 &gpu_device.caps(),
                 identity,
-                pool.threads().to_u64(),
-                config.guest_arch,
+                pool_threads,
+                guest_arch,
                 guest_ram,
             );
             let mut decoder = GraphicsDecoder::new(Arc::clone(&platform), Arc::clone(&region));
@@ -743,7 +795,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 } else {
                     0
                 };
-            let features = u64::from(RGFX_FEATURE_CB_SUBMITTED)
+            let base_features = u64::from(RGFX_FEATURE_CB_SUBMITTED)
                 | u64::from(RGFX_FEATURE_SURFACE_ORDER)
                 | u64::from(RGFX_FEATURE_COMMIT_ORDER)
                 | u64::from(RGFX_FEATURE_INDIRECT_COMMAND_BUFFERS)
@@ -850,9 +902,9 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             // (`device::Host::features_with_16k_pages`).
             let (features, features_16k) =
                 if pages_features != 0 && decoder.surface_pages_need_16k() {
-                    (features | RGFX_FEATURE_PAGES_16K, pages_features)
+                    (base_features | RGFX_FEATURE_PAGES_16K, pages_features)
                 } else {
-                    (features | pages_features, 0)
+                    (base_features | pages_features, 0)
                 };
             // The decoder carries out each feature the device may offer; the device's registers
             // read the budget only where it offers the deferred blocks.
@@ -1045,11 +1097,15 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                     Arc::new(HostCursor::new(&platform, glyph, show, moved))
                 })
                 .collect();
-            let host = Box::new(CallbackHost {
-                callbacks: config.callbacks,
-                features: features | vt_features(&vt),
+            let vt_feat = vt_features(&vt);
+            let feature_state = Arc::new(HostFeatureState::new(
+                features | vt_feat,
                 features_16k,
                 deferred_budget,
+            ));
+            let host = Box::new(CallbackHost {
+                callbacks: config.callbacks,
+                feature_state: Arc::clone(&feature_state),
                 control: Arc::clone(&control),
                 vt,
                 vt_seen: Arc::default(),
@@ -1070,6 +1126,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             let desktop = crate::window::Desktop::new(Arc::clone(&pointer));
             let mut by_display = Vec::with_capacity(count);
             let mut windows = Vec::new();
+            let mut resizers = Vec::with_capacity(count);
             let mut screens: Vec<Box<dyn Screen>> = Vec::with_capacity(count);
             let mut reads = Vec::with_capacity(count);
             let mut first_shown = None;
@@ -1089,6 +1146,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                             window_config,
                             display.to_u64(),
                         );
+                        resizers.push(DisplayResizer::Window(Arc::clone(&screen.window)));
                         by_display.push(Some(link.weak()));
                         windows.push(link);
                         let shown = Arc::clone(&screen.shown);
@@ -1097,8 +1155,14 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                     None => {
                         by_display.push(None);
                         let shown = Arc::new(Shown::default());
+                        let mode_wh = Arc::new(AtomicU64::new(
+                            (u64::from(FALLBACK_MODE.width) << 32)
+                                | u64::from(FALLBACK_MODE.height),
+                        ));
+                        resizers.push(DisplayResizer::Headless(Arc::clone(&mode_wh)));
                         let screen = HeadlessScreen {
                             shown: Arc::clone(&shown),
+                            mode_wh,
                         };
                         (Arc::new(screen), shown)
                     }
@@ -1128,6 +1192,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             LIVE.fetch_add(1, Ordering::SeqCst);
             Ok(GraphicsDevice {
                 windows,
+                resizers,
                 device,
                 cursors,
                 ending: Arc::downgrade(&control),
@@ -1137,6 +1202,14 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 shown,
                 reads,
                 pool: shared_pool,
+                feature_state,
+                base_features,
+                vt_features: vt_feat,
+                in_place,
+                has_pool_ledger,
+                guest_arch,
+                pool_threads,
+                memory_map_lock: Mutex::new(()),
                 platform: PhantomData,
             })
         })
@@ -1188,6 +1261,90 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     /// It stays mapped until the device and its window's GPU work have ended.
     pub fn region_base(&self) -> *mut u8 {
         self.device.region_base()
+    }
+
+    /// The Win32 section handle backing BAR 2 on Windows, if created by this process.
+    #[cfg(windows)]
+    pub fn region_section(&self) -> Option<*mut std::ffi::c_void> {
+        self.device.region_section()
+    }
+
+    /// Installs or clears the guest RAM memory map after device creation (for example when ARM64
+    /// hosted firmware publishes guest RAM ranges via `RMAP`) and updates exposed feature bits and
+    /// BAR 2 device info accordingly.
+    pub fn set_memory_map(&self, map: Option<MemoryMap>) -> Result<(), Error> {
+        let _guard = self.memory_map_lock.lock();
+        let control = self.ending.upgrade().ok_or(Error::HostResources)?;
+        if let (Some(pool), Some(map)) = (&self.pool, &map) {
+            let range = pool.range();
+            if map
+                .ranges()
+                .iter()
+                .any(|r| range.overlaps(r.physical_address, r.physical_length))
+            {
+                return Err(Error::InvalidArgument);
+            }
+        }
+        let decoder = control.decoder();
+        let platform = decoder.platform();
+        let (guest_memory, guest_ram) = match &map {
+            Some(map) => {
+                let lease: GuestMemoryLease = Arc::from(platform.guest_memory(map));
+                let memory = CoreMemoryMap::new(Arc::clone(platform), &map.to_core())
+                    .ok_or(Error::InvalidArgument)?;
+                let total = map
+                    .ranges()
+                    .iter()
+                    .map(|r| r.physical_length)
+                    .sum::<u64>();
+                (Some((memory, lease)), (total > 0).then_some(total))
+            }
+            None => (None, None),
+        };
+        decoder.set_guest_memory_map(guest_memory);
+
+        let identity = control.device.identity_caps();
+        let mut info = device_info(
+            &control.device.caps(),
+            identity,
+            self.pool_threads,
+            self.guest_arch,
+            guest_ram,
+        );
+        decoder.set_max_buffer_length(info.sizes[RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH]);
+
+        let pages_features = if decoder.surface_pages_available() {
+            self.in_place
+                | u64::from(RGFX_FEATURE_SURFACE_CACHE)
+                | u64::from(RGFX_FEATURE_SURFACE_DEFERRED)
+                | RGFX_FEATURE_SURFACE_DEFERRED_CARRY
+                | cache_every(P::SURFACE_SHAPES, self.has_pool_ledger)
+        } else {
+            0
+        };
+        let (features, features_16k) =
+            if pages_features != 0 && decoder.surface_pages_need_16k() {
+                (self.base_features | RGFX_FEATURE_PAGES_16K, pages_features)
+            } else {
+                (self.base_features | pages_features, 0)
+            };
+        let offerable = features | features_16k;
+        let own_memory = control.device.own_memory_budget();
+        let deferred_budget = deferred_budget(offerable, own_memory);
+        decoder.set_deferred_budget(deferred_budget);
+        decoder.set_deferred_carries_enabled(offerable & RGFX_FEATURE_SURFACE_DEFERRED_CARRY != 0);
+
+        self.feature_state
+            .store(features | self.vt_features, features_16k, deferred_budget);
+
+        info.features_lo = u8::try_from(features & 0xff).unwrap_or_default();
+        if decoder.surface_pages_available() && features_16k == 0 {
+            info.linear_row_alignment =
+                u32::try_from(control.device.linear_row_alignment()).unwrap_or_default();
+        }
+        info.integrated = u8::from(control.device.is_integrated());
+        control.region.write(RGFX_DEVICE_INFO_OFFSET, info.as_bytes());
+        Ok(())
     }
 
     /// How many of the guest's completion records were handed over to the queues' threads to
@@ -1290,6 +1447,27 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     /// ([`GraphicsConfig::display_count`]).
     pub fn display_count(&self) -> u32 {
         u32::try_from(self.reads.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Requests that display `display` resize its offered mode / host window to `width` x `height`
+    /// pixels (`>= 320x200`).
+    pub fn resize_display_at(&self, display: u32, width: u16, height: u16) -> Result<(), Error> {
+        entry::run(|_| {
+            if width < 320 || height < 200 {
+                return Err(Error::InvalidArgument);
+            }
+            let Some(resizer) = self.resizers.get(display as usize) else {
+                return Err(Error::InvalidArgument);
+            };
+            match resizer {
+                DisplayResizer::Window(window) => window.request_size(width, height),
+                DisplayResizer::Headless(mode_wh) => {
+                    let (w, h) = geometry::offered_mode((u64::from(width), u64::from(height)));
+                    mode_wh.store((w << 32) | h, Ordering::Release);
+                }
+            }
+            Ok(())
+        })
     }
 
     /// A 32-bit read of BAR 0 at `offset`.
@@ -4779,15 +4957,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
 struct CallbackHost<P: ApiPlatform> {
     /// The host's callbacks: the device raises its interrupt through them.
     callbacks: GraphicsCallbacks,
-    /// The `RGFX_FEATURE_*` the decoder carries out, fixed at the device's make: the guest reads
-    /// them on a vCPU, which takes no lock of the decoder's.
-    features: u64,
-    /// Those it carries out only for a guest that takes `RGFX_FEATURE_PAGES_16K`, also fixed at
-    /// the make: the guest RAM's on a host of 16 KiB pages, else none.
-    features_16k: u64,
-    /// The deferred blocks' budget ([`deferred_budget`]), read once at the device's make, so the
-    /// kext's one read holds.
-    deferred_budget: u64,
+    /// Shared feature flags and deferred budget, updated atomically when guest RAM changes.
+    feature_state: Arc<HostFeatureState>,
     /// The stage-3 decoder, fed the stage-3 messages of ring 0 and of the queues' rings.
     control: Arc<GraphicsControl<P>>,
     /// The host's side of VideoToolbox's paravirtual messages ([`paravirt`]), over the decoders
@@ -4933,15 +5104,15 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
     }
 
     fn features(&self) -> u64 {
-        self.features
+        self.feature_state.features.load(Ordering::Acquire)
     }
 
     fn features_with_16k_pages(&self) -> u64 {
-        self.features_16k
+        self.feature_state.features_16k.load(Ordering::Acquire)
     }
 
     fn deferred_budget(&self) -> u64 {
-        self.deferred_budget
+        self.feature_state.deferred_budget.load(Ordering::Acquire)
     }
 
     fn surface_pages(
@@ -5581,11 +5752,20 @@ impl HostCursor {
 struct HeadlessScreen {
     /// The guest's scanout.
     shown: Arc<Shown>,
+    /// Packed `(width << 32) | height` offered by this headless display.
+    mode_wh: Arc<AtomicU64>,
 }
 
 impl Screen for HeadlessScreen {
     fn mode(&self) -> Mode {
-        FALLBACK_MODE
+        let packed = self.mode_wh.load(Ordering::Acquire);
+        let width = u32::try_from(packed >> 32).unwrap_or(FALLBACK_MODE.width);
+        let height = u32::try_from(packed & 0xffff_ffff).unwrap_or(FALLBACK_MODE.height);
+        Mode {
+            width,
+            height,
+            ..FALLBACK_MODE
+        }
     }
 
     fn scanout(&self, scanout: Option<Scanout>) {

@@ -1074,6 +1074,12 @@ impl<P: Platform> SurfaceViews<P> {
         self.age = Some(timer);
     }
 
+    /// Updates the guest RAM map and lease without discarding view configuration (`age`,
+    /// `known_imports`, `staged`, `surfaces_unviewed`).
+    pub(crate) fn set_memory(&mut self, memory: Option<(Arc<MemoryMap<P>>, Lease)>) {
+        self.memory = memory;
+    }
+
     /// The platform knows a pages block's view's import as a block, which `imports` makes
     /// ([`ViewImports`]).
     pub(crate) fn set_view_imports(&mut self, imports: ViewImports<P>) {

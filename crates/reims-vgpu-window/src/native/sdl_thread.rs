@@ -47,6 +47,11 @@ pub(crate) fn guest_mode_changed(id: u64) {
     ui::post(move || shell::guest_mode_changed(id));
 }
 
+/// Posts a host-requested resize of window `id` to `(width, height)` pixels on SDL's UI thread.
+pub(crate) fn request_size(id: u64, width: u16, height: u16) {
+    ui::post(move || shell::request_size(id, width, height));
+}
+
 /// Posts a cursor refresh of window `id` to the UI thread.
 pub(crate) fn cursor_changed(id: u64) {
     ui::post(move || shell::cursor_changed(id));

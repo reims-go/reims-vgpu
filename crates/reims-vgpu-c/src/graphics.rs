@@ -873,6 +873,62 @@ pub unsafe extern "C" fn rvg_graphics_device_region(
     })
 }
 
+/// On Windows, returns the Win32 pagefile-backed section `HANDLE` behind BAR 2 (owned by the
+/// device until `rvg_graphics_device_release`), or NULL on non-Windows platforms or when the
+/// region was not backed by a Windows section. Calls back: never.
+///
+/// # Safety
+/// `device` is a live graphics device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_region_section(
+    device: *const RvgGraphicsDevice,
+) -> *mut c_void {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        let d = unsafe { live(device, "rvg_graphics_device_region_section") };
+        #[cfg(windows)]
+        {
+            d.device.region_section().unwrap_or(std::ptr::null_mut())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = d;
+            std::ptr::null_mut()
+        }
+    })
+}
+
+/// Replaces or clears the guest RAM memory map on a live graphics device (used by hosted ARM64
+/// firmware when publishing guest RAM via `RMAP`), updating `SURFACE_PAGES` feature flags and
+/// BAR 2 `RgfxDeviceInfo`. Pass NULL `map` to clear the guest RAM map. Calls back: never.
+///
+/// # Safety
+/// `device` is NULL or a live graphics device handle; `map` and `files` obey
+/// `rvg_graphics_device_create`'s contract when non-NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_set_memory_map(
+    device: *mut RvgGraphicsDevice,
+    map: *const RvgMemoryMap,
+    files: *const RvgMemoryRangeFile,
+) -> RvgStatus {
+    ffi::export(|| {
+        if device.is_null() {
+            return RVG_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: `device` is non-NULL; caller contract guarantees it is live.
+        let d = unsafe { live(device, "rvg_graphics_device_set_memory_map") };
+        // SAFETY: caller contract matches `rvg_graphics_device_create` for `map` and `files`.
+        let parsed = match unsafe { memory_map(map, files) } {
+            Ok(m) => m,
+            Err(s) => return s,
+        };
+        match d.device.set_memory_map(parsed) {
+            Ok(()) => RVG_OK,
+            Err(e) => status(e),
+        }
+    })
+}
+
 /// A 32-bit read of BAR 0 at `offset`, below RVG_GRAPHICS_MSIX_OFFSET; offsets with no register
 /// read 0. On any thread, the vCPU's included. Calls back: never.
 ///
@@ -1157,6 +1213,31 @@ unsafe fn read_display(
         Ok(()) => RVG_OK,
         Err(e) => status(e),
     }
+}
+
+/// Requests that display `display` resize its host window and offered display mode to `width` x
+/// `height` pixels (`>= 320x200`). Calls back: never.
+///
+/// # Safety
+/// `device` is NULL or a live graphics device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_resize_display_at(
+    device: *mut RvgGraphicsDevice,
+    display: u32,
+    width: u16,
+    height: u16,
+) -> RvgStatus {
+    ffi::export(|| {
+        if device.is_null() {
+            return RVG_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: `device` is non-NULL; caller contract guarantees it is live.
+        let d = unsafe { live(device, "rvg_graphics_device_resize_display_at") };
+        match d.device.resize_display_at(display, width, height) {
+            Ok(()) => RVG_OK,
+            Err(e) => status(e),
+        }
+    })
 }
 
 /// Where the guest last put display `display`'s cursor's hot spot, in that display's pixels, as

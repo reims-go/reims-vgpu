@@ -39,6 +39,9 @@ pub(crate) mod windows {
     /// No SDL window follows the guest's mode.
     pub(crate) fn guest_mode_changed(_id: u64) {}
 
+    /// No SDL window resizes on host request.
+    pub(crate) fn request_size(_id: u64, _width: u16, _height: u16) {}
+
     /// No SDL window shows the guest's cursor.
     pub(crate) fn cursor_changed(_id: u64) {}
 

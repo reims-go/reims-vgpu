@@ -441,6 +441,13 @@ static void check_memory_files(void) {
     /* A range with no file. */
     FILE_OF(file) = NO_FILE;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
+    CHECK(rvg_graphics_device_set_memory_map(d, NULL, NULL) == RVG_OK);
+    CHECK(rvg_graphics_device_set_memory_map(d, &map, &file) == RVG_OK);
+#if defined(_WIN32)
+    CHECK(rvg_graphics_device_region_section(d) != NULL);
+#else
+    CHECK(rvg_graphics_device_region_section(d) == NULL);
+#endif
     rvg_graphics_device_release(d);
     CHECK(wait_for(&files_destroyed, 7));
 

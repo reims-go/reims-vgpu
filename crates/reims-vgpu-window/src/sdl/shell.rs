@@ -262,6 +262,19 @@ pub(crate) fn guest_mode_changed(id: u64) {
     });
 }
 
+/// Resizes window `id` to `(width, height)` pixels as requested by the host, keeping that size
+/// (`follows_guest = false`) and laying the image out again.
+pub(crate) fn request_size(id: u64, width: u16, height: u16) {
+    with_shell(id, |shell| {
+        if shell.closed {
+            return;
+        }
+        shell.follows_guest = false;
+        os::request_size(shell, (width, height));
+        shell.relayout();
+    });
+}
+
 /// The guest of window `id` changed its cursor or showed or hid it.
 pub(crate) fn cursor_changed(id: u64) {
     with_shell(id, |shell| {

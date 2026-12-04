@@ -795,6 +795,35 @@ void rvg_write_counts(void);
 // `device` is a live graphics device handle; `size` is NULL or writable.
 void *rvg_graphics_device_region(const RvgGraphicsDevice *device, uint64_t *size);
 
+// On Windows, returns the Win32 pagefile-backed section `HANDLE` behind BAR 2 (owned by the
+// device until `rvg_graphics_device_release`), or NULL on non-Windows platforms or when the
+// region was not backed by a Windows section. Calls back: never.
+//
+// # Safety
+// `device` is a live graphics device handle.
+void *rvg_graphics_device_region_section(const RvgGraphicsDevice *device);
+
+// Replaces or clears the guest RAM memory map on a live graphics device (used by hosted ARM64
+// firmware when publishing guest RAM via `RMAP`), updating `SURFACE_PAGES` feature flags and
+// BAR 2 `RgfxDeviceInfo`. Pass NULL `map` to clear the guest RAM map. Calls back: never.
+//
+// # Safety
+// `device` is NULL or a live graphics device handle; `map` and `files` obey
+// `rvg_graphics_device_create`'s contract when non-NULL.
+RvgStatus rvg_graphics_device_set_memory_map(RvgGraphicsDevice *device,
+                                             const RvgMemoryMap *map,
+                                             const RvgMemoryRangeFile *files);
+
+// Requests that display `display` resize its host window and offered display mode to `width` x
+// `height` pixels (`>= 320x200`). Calls back: never.
+//
+// # Safety
+// `device` is NULL or a live graphics device handle.
+RvgStatus rvg_graphics_device_resize_display_at(RvgGraphicsDevice *device,
+                                                uint32_t display,
+                                                uint16_t width,
+                                                uint16_t height);
+
 // A 32-bit read of BAR 0 at `offset`, below RVG_GRAPHICS_MSIX_OFFSET; offsets with no register
 // read 0. On any thread, the vCPU's included. Calls back: never.
 //

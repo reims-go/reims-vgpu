@@ -962,6 +962,22 @@ pub(crate) fn guest_mode_changed(id: u64, mtm: MainThreadMarker) {
     view.relayout();
 }
 
+/// Resizes window `id` to `(width, height)` pixels on host request.
+pub(crate) fn request_size(id: u64, width: u16, height: u16, mtm: MainThreadMarker) {
+    let found = OPEN
+        .get(mtm)
+        .borrow()
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| (s.window.clone(), s.view.clone(), s.delegate.clone()));
+    let Some((window, view, delegate)) = found else {
+        return;
+    };
+    let taken = windowed_frames(Some(id), mtm);
+    follow(&window, &delegate, (width, height), &taken, mtm);
+    view.relayout();
+}
+
 /// The guest of window `id` changed its cursor or showed or hid it.
 pub(crate) fn cursor_changed(id: u64, mtm: MainThreadMarker) {
     if let Some(view) = view_of(id, mtm) {

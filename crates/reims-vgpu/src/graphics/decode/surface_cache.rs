@@ -3827,6 +3827,11 @@ impl<P: Platform> SurfaceCaches<P> {
         self.deferred_carries = true;
     }
 
+    /// Enables or disables `SURFACE_DEFERRED_CARRY` when the guest memory map changes dynamically.
+    pub(crate) fn set_deferred_carries_enabled(&mut self, enabled: bool) {
+        self.deferred_carries = enabled;
+    }
+
     /// Whether a deferral may carry pages ([`Self::set_deferred_carries`]).
     pub(crate) fn deferred_carries(&self) -> bool {
         self.deferred_carries
@@ -7884,6 +7889,11 @@ impl<P: Platform> Caches<P> {
     /// ([`SurfaceCaches::set_deferred_carries`]): set once, at the device's make.
     pub(crate) fn set_deferred_carries(&self) {
         self.lock().set_deferred_carries();
+    }
+
+    /// Enables or disables `SURFACE_DEFERRED_CARRY` when the guest memory map changes dynamically.
+    pub(crate) fn set_deferred_carries_enabled(&self, enabled: bool) {
+        self.lock().set_deferred_carries_enabled(enabled);
     }
 
     /// Waits, letting the lock go meanwhile, while a command buffer begun and not finished that

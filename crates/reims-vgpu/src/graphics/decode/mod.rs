@@ -1820,6 +1820,24 @@ impl<P: Platform> GraphicsDecoder<P> {
             surface_pages::SurfaceViews::new(Some((memory, lease)), teardown);
     }
 
+    /// Replaces or clears the guest's RAM map after device creation while keeping `SurfaceViews`
+    /// configuration intact, starting the view-age timer when a map is first installed.
+    pub(crate) fn set_guest_memory_map(
+        &self,
+        memory: Option<(Arc<MemoryMap<P>>, Arc<dyn std::any::Any + Send + Sync>)>,
+    ) {
+        let has_map = memory.is_some();
+        self.shared.surface_views.lock().set_memory(memory);
+        if has_map {
+            self.start_views_age();
+        }
+    }
+
+    /// The platform this decoder runs on.
+    pub(crate) fn platform(&self) -> &Arc<P> {
+        &self.platform
+    }
+
     /// Runs the views' cache's age bound on a timer of its own from now on, the platform's clock
     /// its time (`surface_pages`'s module doc, "The cache", Age): set once, at the device's make,
     /// after [`Self::set_guest_memory`] and before any view is made; a second is ignored. Where
@@ -1976,6 +1994,11 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// the device's make.
     pub(crate) fn set_deferred_carries(&self) {
         self.surface_caches.set_deferred_carries();
+    }
+
+    /// Enables or disables `SURFACE_DEFERRED_CARRY` when the guest memory map changes dynamically.
+    pub(crate) fn set_deferred_carries_enabled(&self, enabled: bool) {
+        self.surface_caches.set_deferred_carries_enabled(enabled);
     }
 
     /// Whether a cached block on `device` is named by its runs, with no view: the device copies

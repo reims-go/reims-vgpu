@@ -57,6 +57,10 @@ pub struct Region {
     /// What holds the memory where the platform gave it ([`Region::over`]), which frees it as it
     /// drops; `None` for the region's own mapping ([`Region::new`]), which its drop unmaps.
     memory: Option<Box<dyn Send + Sync>>,
+    /// The anonymous Win32 pagefile section backing [`Region::new`] on Windows, so a VMM such as
+    /// OpenVMM can map BAR 2 as shared RAM. `None` when backed by caller memory ([`Region::over`]).
+    #[cfg(windows)]
+    section: Option<pages::Section>,
 }
 
 /// A block's size and who holds it.
@@ -105,13 +109,27 @@ impl Region {
         if len == 0 {
             return None;
         }
-        let base = pages::map(len)?;
-        Some(Region {
-            base,
-            len,
-            blocks: Mutex::new(BTreeMap::new()),
-            memory: None,
-        })
+        #[cfg(windows)]
+        {
+            let (base, section) = pages::map_section(len)?;
+            return Some(Region {
+                base,
+                len,
+                blocks: Mutex::new(BTreeMap::new()),
+                memory: None,
+                section: Some(section),
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            let base = pages::map(len)?;
+            Some(Region {
+                base,
+                len,
+                blocks: Mutex::new(BTreeMap::new()),
+                memory: None,
+            })
+        }
     }
 
     /// The `len` bytes at `base`, which `memory` holds and frees as it drops, after the region's
@@ -130,6 +148,8 @@ impl Region {
             len,
             blocks: Mutex::new(BTreeMap::new()),
             memory: Some(memory),
+            #[cfg(windows)]
+            section: None,
         })
     }
 
@@ -300,6 +320,12 @@ impl Region {
     /// The region's first byte: what the host maps into the guest.
     pub fn base(&self) -> *mut u8 {
         self.base
+    }
+
+    /// The Win32 section handle backing the region on Windows when created by [`Region::new`].
+    #[cfg(windows)]
+    pub fn section(&self) -> Option<*mut std::ffi::c_void> {
+        self.section.as_ref().map(pages::Section::raw)
     }
 
     /// Its size in bytes.
@@ -484,7 +510,14 @@ impl Drop for Region {
             // The platform's memory, which its holder frees.
             Some(memory) => drop(memory),
             // SAFETY: the memory `new` made, which nothing reaches after this.
-            None => unsafe { pages::unmap(self.base, self.len) },
+            None => unsafe {
+                #[cfg(windows)]
+                if let Some(section) = self.section.take() {
+                    pages::unmap_section(self.base, section);
+                }
+                #[cfg(not(windows))]
+                pages::unmap(self.base, self.len);
+            },
         }
     }
 }
@@ -690,5 +723,22 @@ mod tests {
             grown < (LEN as u64) / 4,
             "a 1 GiB region raised the peak by {grown} bytes"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_region_has_a_shareable_section() {
+        use windows_sys::Win32::System::Memory::{
+            FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
+        };
+        let region = Region::new(65536).unwrap();
+        let section = region.section().expect("Region::new should expose Win32 section");
+        let view = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 65536) };
+        assert!(!view.Value.is_null());
+        unsafe {
+            std::ptr::write_volatile(view.Value.cast::<u32>(), 0x5245_494d);
+            assert_eq!(region.read(0, 4).unwrap(), 0x5245_494d_u32.to_le_bytes());
+            UnmapViewOfFile(view);
+        }
     }
 }
