@@ -30,6 +30,8 @@ param(
     [string]$RequiredSuspendCompatID = '',
     [string]$RequiredPackagingCommit = '',
     [switch]$RequireSlim,
+    [switch]$SkipMsys2Sources,
+    [switch]$SkipSymbols,
     # Only for checking packages built before the 2026-11-28 rename ("candidate").
     [string]$ExpectChannel = 'alpha',
     [string]$TempRoot = $env:RUNNER_TEMP
@@ -41,12 +43,14 @@ $AppliedPatches = @($AppliedPatches | ForEach-Object { $_ -split ',' } | ForEach
 $names = @{
     runtime = "reims-runtime-win-x64-$Commit.tar.zst"
     source  = "reims-runtime-src-$Commit.tar.zst"
-    msys2   = "reims-runtime-msys2-src-$Commit.tar.zst"
     sums    = 'SHA256SUMS.txt'
+}
+if (-not $SkipMsys2Sources) {
+    $names.msys2 = "reims-runtime-msys2-src-$Commit.tar.zst"
 }
 
 $symbolsName = "reims-runtime-symbols-$Commit"
-if ($RequireSlim -or (Test-Path -LiteralPath (Join-Path $OutDir "$symbolsName.tar.zst"))) {
+if ((-not $SkipSymbols) -and ($RequireSlim -or (Test-Path -LiteralPath (Join-Path $OutDir "$symbolsName.tar.zst")))) {
     $names.symbols = "$symbolsName.tar.zst"
 }
 # 1. All assets for this layout.
@@ -121,6 +125,15 @@ try {
             if (!(Test-Path -LiteralPath (Join-Path $root $rel) -PathType Leaf)) { throw "Missing runtime dependency: $rel" }
         }
         Write-Host 'PASS  stripped executable hashes, detached debug members and video driver files'
+    } elseif ($RequireSlim) {
+        foreach ($rel in 'bin/reims-ctl.exe','bin/reims-util.exe','qemu/bin/qemu-system-x86_64.exe','qemu/bin/qemu-img.exe','qemu/bin/reims-vgpu-compile.exe') {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $root $rel) -Algorithm SHA256).Hash
+            if ($hash -ne $m.sha256.$rel) { throw "Manifest hash mismatch for $rel" }
+        }
+        foreach ($rel in 'qemu/bin/libva.dll','qemu/bin/libva_win32.dll','qemu/bin/vaon12_drv_video.dll','NOTICE.md','MSYS2-PACKAGES.txt') {
+            if (!(Test-Path -LiteralPath (Join-Path $root $rel) -PathType Leaf)) { throw "Missing runtime dependency: $rel" }
+        }
+        Write-Host 'PASS  stripped executable hashes and video driver files (light alpha)'
     }
 
     # 4. QEMU runs from the bundle alone and has the reims device.
@@ -139,7 +152,7 @@ try {
     if ($proc.ExitCode -ne 0) { throw "qemu -device help exited $($proc.ExitCode): $err" }
     if ($out -notmatch 'reims-graphics-pci') { throw "qemu -device help does not list reims-graphics-pci`n$out`n$err" }
     Write-Host 'PASS  qemu-system-x86_64 -device help lists reims-graphics-pci (no MSYS2 on PATH)'
-    if ($names.symbols) {
+    if ($names.symbols -or $RequireSlim) {
         $oldPath = $env:PATH
         $img = Join-Path $qemuBin 'qemu-img.exe'
         try {

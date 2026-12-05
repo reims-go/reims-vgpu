@@ -55,7 +55,12 @@ param(
     [string]$PackagingCommit = '',
     # Names from patches/series.txt actually applied. Not given: all of them.
     # Given but empty: none (every patch already upstream).
-    [string[]]$Patches  = @()
+    [string[]]$Patches  = @(),
+    # Omit the 110 MB MSYS2 copyleft source bundle (e.g. for frequent alpha previews;
+    # include for stable releases or dedicated toolchain source releases).
+    [switch]$SkipMsys2Sources,
+    # Omit the ~95 MB detached debug symbols archive (binaries are still stripped).
+    [switch]$SkipSymbols
 )
 
 $ErrorActionPreference = 'Stop'
@@ -579,7 +584,6 @@ $manifest = [ordered]@{
     capabilities       = $capabilities
     channel            = $Channel
     source_package     = "$srcName.tar.zst"
-    symbols_package    = "$symbolsName.tar.zst"
     qemu_version       = $qemuVersionLine
     util_version       = $utilVersionLine
     built_at           = (Get-Date).ToString('o')
@@ -588,6 +592,7 @@ $manifest = [ordered]@{
     raw_bytes          = [int64]((Get-ChildItem -LiteralPath $bundleDir -Recurse -File | Measure-Object Length -Sum).Sum)  # Add the manifest's own size after writing it below.
     sha256             = $hashes
 }
+if (-not $SkipSymbols) { $manifest['symbols_package'] = "$symbolsName.tar.zst" }
 if ($SuspendCompatID) { $manifest['suspend_compat_id'] = $SuspendCompatID }
 if ($PackagingCommit) { $manifest['packaging_commit'] = $PackagingCommit }
 Write-Utf8 "$bundleDir\manifest.json" ($manifest | ConvertTo-Json -Depth 5)
@@ -602,16 +607,25 @@ New-TarZst $stageRoot $bundleName $runtimeArchive
 Write-Host '==> Compressing sources'
 $srcArchive = Join-Path $OutDir "$srcName.tar.zst"
 New-TarZst $stageRoot $srcName $srcArchive
-$symbolsArchive = Join-Path $OutDir "$symbolsName.tar.zst"
-New-TarZst $stageRoot $symbolsName $symbolsArchive
 
 $rtHash  = Get-Sha256 $runtimeArchive
 $srcHash = Get-Sha256 $srcArchive
 Write-Utf8 "$runtimeArchive.sha256" "$rtHash  $bundleName.tar.zst`n"
-Write-Utf8 (Join-Path $OutDir 'SHA256SUMS.txt') "$rtHash  $bundleName.tar.zst`n$srcHash  $srcName.tar.zst`n$(Get-Sha256 $symbolsArchive)  $symbolsName.tar.zst`n"
+$sumsLines = @(
+    "$rtHash  $bundleName.tar.zst"
+    "$srcHash  $srcName.tar.zst"
+)
+if (-not $SkipSymbols) {
+    $symbolsArchive = Join-Path $OutDir "$symbolsName.tar.zst"
+    New-TarZst $stageRoot $symbolsName $symbolsArchive
+    $sumsLines += "$(Get-Sha256 $symbolsArchive)  $symbolsName.tar.zst"
+}
+Write-Utf8 (Join-Path $OutDir 'SHA256SUMS.txt') (($sumsLines -join "`n") + "`n")
 
 # Sources of the copyleft MSYS2 packages, as their own asset (adds a line to SHA256SUMS.txt).
-& (Join-Path $PSScriptRoot 'pack-msys2-sources.ps1') -PackagesFile (Join-Path $bundleDir 'MSYS2-PACKAGES.txt') -Commit $id -OutDir $OutDir -Msys2 $Msys2 -TempRoot $TempRoot
+if (-not $SkipMsys2Sources) {
+    & (Join-Path $PSScriptRoot 'pack-msys2-sources.ps1') -PackagesFile (Join-Path $bundleDir 'MSYS2-PACKAGES.txt') -Commit $id -OutDir $OutDir -Msys2 $Msys2 -TempRoot $TempRoot
+}
 
 Remove-Item -Recurse -Force -LiteralPath $stageRoot
 

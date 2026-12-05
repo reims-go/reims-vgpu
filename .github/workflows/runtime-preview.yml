@@ -25,6 +25,10 @@ on:
         description: "Plan a rebuild of an already published runtime using verified compatibility"
         type: boolean
         default: false
+      include_sources:
+        description: "Include MSYS2 copyleft source archive and detached debug symbols (for stable promotion)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -247,6 +251,8 @@ jobs:
 
       - name: Package alpha runtime and source archives
         if: steps.plan.outputs.skip != 'true'
+        env:
+          INCLUDE_FULL_SOURCES: ${{ inputs.include_sources }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -255,6 +261,7 @@ jobs:
           # In-process call, so an empty list (every patch already upstream) binds
           # as an empty array rather than being dropped as an empty argument.
           $applied = @($env:APPLIED_PATCHES -split ',' | Where-Object { $_ })
+          $full = $env:INCLUDE_FULL_SOURCES -eq 'true'
           & ./packaging/windows-runtime/scripts/pack-runtime.ps1 `
             -ReimsRepo $env:UPSTREAM_DIR `
             -UtilRepo $env:REIMS_UTIL_DIR `
@@ -268,19 +275,26 @@ jobs:
             -ReleaseId $env:RELEASE_ID `
             -SuspendCompatID $env:SUSPEND_COMPAT_ID `
             -PackagingCommit $env:GITHUB_SHA `
-            -Patches $applied
+            -Patches $applied `
+            -SkipMsys2Sources:(-not $full) `
+            -SkipSymbols:(-not $full)
 
       - name: Alpha entry gate
         if: steps.plan.outputs.skip != 'true'
+        env:
+          INCLUDE_FULL_SOURCES: ${{ inputs.include_sources }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $full = $env:INCLUDE_FULL_SOURCES -eq 'true'
           & ./packaging/windows-runtime/scripts/check-runtime-alpha.ps1 `
             -OutDir (Join-Path $env:RUNNER_TEMP 'releases') `
             -Commit $env:RELEASE_ID -RequireSlim -RequiredCapability vm-suspend `
             -RequiredSuspendCompatID $env:SUSPEND_COMPAT_ID -RequiredPackagingCommit $env:GITHUB_SHA `
             -Zstd (Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'usr\bin\zstd.exe') `
-            -AppliedPatches @($env:APPLIED_PATCHES -split ',' | Where-Object { $_ })
+            -AppliedPatches @($env:APPLIED_PATCHES -split ',' | Where-Object { $_ }) `
+            -SkipMsys2Sources:(-not $full) `
+            -SkipSymbols:(-not $full)
 
       - name: Upload alpha artifacts (non-release debug runs only)
         if: steps.plan.outputs.skip != 'true' && !(github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish)
@@ -320,7 +334,8 @@ jobs:
           $sourceRepo = $env:UPSTREAM_URL -replace '\.git$', ''
           $dir = Join-Path $env:RUNNER_TEMP 'releases'
           $assets = @("reims-runtime-win-x64-$c.tar.zst", "reims-runtime-src-$c.tar.zst", "reims-runtime-msys2-src-$c.tar.zst", "reims-runtime-symbols-$c.tar.zst", 'SHA256SUMS.txt') |
-            ForEach-Object { Join-Path $dir $_ }
+            ForEach-Object { Join-Path $dir $_ } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
           $applied = if ($env:APPLIED_PATCHES) { ($env:APPLIED_PATCHES -split ',' | ForEach-Object { "- ``$_``" }) -join "`n" } else { '- (none)' }
           $merged = if ($env:MERGED) { "`n`nAlready upstream, skipped (retire from patches/): $env:MERGED" } else { '' }
           $compatibility = if ($env:SUSPEND_PREDECESSOR) { "`nVerified against $env:SUSPEND_PREDECESSOR. $env:SUSPEND_VERIFICATION" } else { '' }
