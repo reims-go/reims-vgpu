@@ -1532,29 +1532,34 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
         })
     }
 
-    fn quiesce_device(&self) -> Option<Arc<GraphicsControl<P>>> {
+    fn quiesce_device(&self) -> Result<Arc<GraphicsControl<P>>, Error> {
+        let control = self.ending.upgrade().ok_or(Error::HostResources)?;
+        if control.device.is_lost() {
+            log::warn!(target: "reims_vgpu::graphics", "Cannot save GPU state: the GPU device is lost");
+            return Err(Error::Gpu);
+        }
         self.device.quiesce();
         if let Some(pool) = &self.pool {
             pool.quiesce();
         }
-        let control = self.ending.upgrade()?;
         control.pool.wait_idle();
         control.icb_worker.flush();
         let decoder = control.decoder();
         decoder.flush_workers();
         decoder.flush_all_surface_caches(&control.device);
-        control.device.wait_idle();
-        Some(control)
+        if let Err(err) = control.device.wait_idle() {
+            log::warn!(target: "reims_vgpu::graphics", "Cannot save GPU state: {err}");
+            self.device.unquiesce();
+            return Err(Error::Gpu);
+        }
+        Ok(control)
     }
 
     /// Quiesces the graphics device prior to VM RAM & state snapshotting: pauses VBLANK/rings,
     /// drains pending compiles and workers, flushes dirty device-cached IOSurfaces back to Guest
     /// RAM, and waits for GPU idle.
     pub fn quiesce(&self) -> Result<(), Error> {
-        entry::run(|_| {
-            let _ = self.quiesce_device();
-            Ok(())
-        })
+        entry::run(|_| self.quiesce_device().map(|_| ()))
     }
 
     /// Resumes VBLANK and ring service threads after a snapshot completes or aborts.
@@ -1570,7 +1575,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     pub fn snapshot_save(&self) -> Result<Vec<u8>, Error> {
         entry::run(|_| {
             let t0 = std::time::Instant::now();
-            let control = self.quiesce_device().ok_or(Error::HostResources)?;
+            let control = self.quiesce_device()?;
             let decoder = control.decoder();
 
             let mut device_snapshot = Vec::new();
@@ -1700,7 +1705,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             );
 
             // Wait for any replay-time buffer zeroing to finish, then upload exact saved memory!
-            control.device.wait_idle();
+            control.device.wait_idle().map_err(|_| Error::Gpu)?;
             if let (Some(pool), Some(ps)) = (&self.pool, &snap.shared_pool) {
                 pool.restore_bytes(ps)?;
             }
@@ -1749,6 +1754,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 }
             }
 
+            control.device.wait_idle().map_err(|_| Error::Gpu)?;
             log::info!(
                 target: "reims_vgpu::graphics",
                 "snapshot_load summary: dev_queues={} surface_pages={} records={} presented={:?} events={} shared_events={} bufs={} texs={} caches={}",
@@ -1762,7 +1768,6 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 snap.live_values.textures.len(),
                 snap.live_values.surface_caches.len(),
             );
-            control.device.wait_idle();
             self.device.unquiesce();
             Ok(())
         })

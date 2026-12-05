@@ -8439,7 +8439,7 @@ impl<P: Platform> Caches<P> {
             }
         }
         if flushed_any {
-            device.wait_idle();
+            device.wait_idle()?;
         }
 
         let mut to_read: Vec<(u64, P::Buffer)> = {

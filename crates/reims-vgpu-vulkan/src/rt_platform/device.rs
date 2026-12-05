@@ -2626,8 +2626,22 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         recorded_answer
     }
 
-    fn wait_idle(&self) {
-        let _ = self.rt().wait_idle();
+    fn is_lost(&self) -> bool {
+        RtDevice::is_lost(self)
+    }
+
+    fn wait_idle(&self) -> Result<(), &'static str> {
+        if self.is_lost() {
+            return Err("Vulkan device lost");
+        }
+        self.rt().wait_idle().map_err(|err| {
+            log::error!(target: "reims_vgpu_vulkan::rt_platform", "GPU idle wait failed: {err}");
+            "Vulkan idle wait failed"
+        })?;
+        if self.is_lost() {
+            return Err("Vulkan device lost");
+        }
+        Ok(())
     }
 
     fn event_signaled_value(&self, event: &<RtPlatform as Platform>::Event) -> u64 {
