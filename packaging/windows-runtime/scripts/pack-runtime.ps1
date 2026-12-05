@@ -101,7 +101,9 @@ function Write-Utf8([string]$path, [string]$text) {
 function New-TarZst([string]$parent, [string]$name, [string]$archive) {
     $tar = Join-Path $TempRoot "$name.tar"
     Invoke-Native 'tar.exe' @('-cf', $tar, '-C', $parent, $name)
-    Invoke-Native $zstd @('-T0', "-$ZstdLevel", '-q', '-f', $tar, '-o', $archive)
+    # --long=27 (128 MiB window) deduplicates shared QEMU code across x86_64 and aarch64
+    # binaries while staying within default zstd CLI and Go decoder window limits.
+    Invoke-Native $zstd @('-T0', '--long=27', "-$ZstdLevel", '-q', '-f', $tar, '-o', $archive)
     Remove-Item -LiteralPath $tar -Force
 }
 
