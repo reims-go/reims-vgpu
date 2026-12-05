@@ -106,14 +106,17 @@ jobs:
           msystem: CLANG64
           update: true
           install: >-
-            git zstd tar mingw-w64-clang-x86_64-toolchain
+            git curl diffutils make zstd tar mingw-w64-clang-x86_64-toolchain
             mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-meson
             mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-pkgconf
             mingw-w64-clang-x86_64-glib2 mingw-w64-clang-x86_64-pixman
             mingw-w64-clang-x86_64-gtk3 mingw-w64-clang-x86_64-libslirp
-            mingw-w64-clang-x86_64-libusb mingw-w64-clang-x86_64-libva
+            mingw-w64-clang-x86_64-libusb mingw-w64-clang-x86_64-usbredir
+            mingw-w64-clang-x86_64-gnutls mingw-w64-clang-x86_64-dtc
+            mingw-w64-clang-x86_64-libva mingw-w64-clang-x86_64-zstd
             mingw-w64-clang-x86_64-mesa mingw-w64-clang-x86_64-vulkan-loader
             mingw-w64-clang-x86_64-python mingw-w64-clang-x86_64-python-pip
+            mingw-w64-clang-x86_64-ccache mingw-w64-clang-x86_64-sccache
 
       - name: Check out the runtime forks and apply dependency patches
         if: steps.plan.outputs.skip != 'true'
@@ -179,14 +182,57 @@ jobs:
           "XDG_DATA_HOME=$(Join-Path $env:RUNNER_TEMP 'xdg-data')" >> $env:GITHUB_ENV
           "XDG_CACHE_HOME=$(Join-Path $env:RUNNER_TEMP 'xdg-cache')" >> $env:GITHUB_ENV
 
+      - name: Identify the Windows build toolchain
+        if: steps.plan.outputs.skip != 'true'
+        id: toolchain
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cd "$(cygpath -u "$UPSTREAM_DIR")"
+          fingerprint="$({ LC_ALL=C pacman -Q; cat rust-toolchain.toml; } | sha256sum)"
+          echo "fingerprint=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
+          echo "Build toolchain: ${fingerprint%% *}"
+
+      - name: Cache compiler objects and Cargo downloads
+        if: steps.plan.outputs.skip != 'true'
+        uses: actions/cache@v5
+        with:
+          path: |
+            ${{ runner.temp }}/compiler-cache/ccache
+            ${{ runner.temp }}/compiler-cache/sccache
+            ${{ runner.temp }}/cargo/registry/index
+            ${{ runner.temp }}/cargo/registry/cache
+            ${{ runner.temp }}/cargo/git/db
+          key: runtime-build-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-${{ needs.resolve.outputs.commit }}-${{ github.sha }}
+          restore-keys: |
+            runtime-build-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-
+
       - name: Build upstream runtime in MSYS2 CLANG64
         if: steps.plan.outputs.skip != 'true'
         shell: msys2 {0}
         env:
           REIMS_INSTALL_SKIP_HOST_CHECKS: "1"
+          CCACHE_MAXSIZE: 750M
+          CCACHE_COMPILERCHECK: content
+          SCCACHE_CACHE_SIZE: 1G
+          SCCACHE_ALLOW_INCREMENTAL: "1"
         run: |
           set -euo pipefail
           cd "$(cygpath -u "$UPSTREAM_DIR")"
+          # Native Ninja searches its own directory for the installer's bare
+          # clang/clang++ names before PATH. Put the cache shims beside its CI copy.
+          temp_dir="$(cygpath -u "$RUNNER_TEMP")"
+          tools_dir="$temp_dir/compiler-tools"
+          mkdir -p "$tools_dir"
+          cp "$MINGW_PREFIX/bin/ninja.exe" "$MINGW_PREFIX/lib/ccache/bin/"clang{,++}.exe "$tools_dir/"
+          export PATH="$tools_dir:$PATH"
+          export CCACHE_PATH="$(cygpath -m "$MINGW_PREFIX/bin")"
+          export CCACHE_DIR="$(cygpath -m "$temp_dir")/compiler-cache/ccache"
+          export SCCACHE_DIR="$(cygpath -m "$temp_dir")/compiler-cache/sccache"
+          export RUSTC_WRAPPER="$(cygpath -m "$MINGW_PREFIX/bin/sccache.exe")"
+          ccache --zero-stats
+          sccache --start-server
+          trap 'ccache --show-stats --verbose; sccache --stop-server' EXIT
           # Upstream's own non-interactive CLANG64 build script.
           bash scripts/install-ctl.sh --yes
           util_repo="$(cygpath -u "$REIMS_UTIL_DIR")"
@@ -242,6 +288,7 @@ jobs:
           path: |
             ${{ runner.temp }}/releases/reims-runtime-*.tar.zst
             ${{ runner.temp }}/releases/SHA256SUMS.txt
+          compression-level: 0
           retention-days: 14
 
       - name: Publish alpha prerelease (never stable)
