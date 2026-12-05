@@ -2,7 +2,7 @@ name: Merge upstream updates
 
 on:
   schedule:
-    - cron: '37 */4 * * *'
+    - cron: '37 2 * * *'
   workflow_dispatch:
 
 permissions:
@@ -16,9 +16,7 @@ jobs:
   sync:
     if: github.repository == 'reims-go/reims-vgpu'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    outputs:
-      runtime_commit: ${{ steps.merge.outputs.runtime_commit }}
+    timeout-minutes: 10
     steps:
       - name: Merge upstream into the maintenance branch
         id: merge
@@ -91,22 +89,4 @@ jobs:
           echo "::add-mask::$auth"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             push origin "$merged:refs/heads/$TARGET_BRANCH"
-          printf 'runtime_commit=%s\n' "$merged" >> "$GITHUB_OUTPUT"
           summary "Merged upstream commit $source into $TARGET_BRANCH at $merged."
-
-  alpha:
-    # Pushes made by GITHUB_TOKEN do not start push-triggered workflows.
-    needs: sync
-    if: needs.sync.outputs.runtime_commit != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      actions: write
-    steps:
-      - name: Queue Alpha for the merged commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUNTIME_COMMIT: ${{ needs.sync.outputs.runtime_commit }}
-        run: |
-          gh workflow run runtime-preview.yml --repo "$GITHUB_REPOSITORY" --ref master \
-            -f upstream_commit="$RUNTIME_COMMIT" -f publish=true -f supersede=true

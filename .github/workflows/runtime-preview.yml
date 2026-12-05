@@ -62,7 +62,7 @@ jobs:
       group: build-runtime
       cancel-in-progress: ${{ github.event_name == 'push' || inputs.supersede }}
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 90
     permissions:
       contents: write
     steps:
@@ -190,8 +190,10 @@ jobs:
           set -euo pipefail
           cd "$(cygpath -u "$UPSTREAM_DIR")"
           fingerprint="$({ LC_ALL=C pacman -Q; cat rust-toolchain.toml; } | sha256sum)"
+          week="$(date -u +%G-W%V)"
           echo "fingerprint=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
-          echo "Build toolchain: ${fingerprint%% *}"
+          echo "week=$week" >> "$GITHUB_OUTPUT"
+          echo "Build toolchain: ${fingerprint%% *} (cache bucket: $week)"
 
       - name: Cache compiler objects and Cargo downloads
         if: steps.plan.outputs.skip != 'true'
@@ -203,18 +205,18 @@ jobs:
             ${{ runner.temp }}/cargo/registry/index
             ${{ runner.temp }}/cargo/registry/cache
             ${{ runner.temp }}/cargo/git/db
-          key: runtime-build-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-${{ needs.resolve.outputs.commit }}-${{ github.sha }}
+          key: runtime-build-v2-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-${{ steps.toolchain.outputs.week }}
           restore-keys: |
-            runtime-build-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-
+            runtime-build-v2-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-
 
       - name: Build upstream runtime in MSYS2 CLANG64
         if: steps.plan.outputs.skip != 'true'
         shell: msys2 {0}
         env:
           REIMS_INSTALL_SKIP_HOST_CHECKS: "1"
-          CCACHE_MAXSIZE: 750M
+          CCACHE_MAXSIZE: 400M
           CCACHE_COMPILERCHECK: content
-          SCCACHE_CACHE_SIZE: 1G
+          SCCACHE_CACHE_SIZE: 500M
           SCCACHE_ALLOW_INCREMENTAL: "1"
         run: |
           set -euo pipefail
@@ -280,8 +282,8 @@ jobs:
             -Zstd (Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'usr\bin\zstd.exe') `
             -AppliedPatches @($env:APPLIED_PATCHES -split ',' | Where-Object { $_ })
 
-      - name: Upload alpha artifacts
-        if: steps.plan.outputs.skip != 'true'
+      - name: Upload alpha artifacts (non-release debug runs only)
+        if: steps.plan.outputs.skip != 'true' && !(github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish)
         uses: actions/upload-artifact@v4
         with:
           name: reims-runtime-win-x64-${{ env.RELEASE_ID }}-alpha
@@ -289,7 +291,7 @@ jobs:
             ${{ runner.temp }}/releases/reims-runtime-*.tar.zst
             ${{ runner.temp }}/releases/SHA256SUMS.txt
           compression-level: 0
-          retention-days: 14
+          retention-days: 3
 
       - name: Publish alpha prerelease (never stable)
         if: steps.plan.outputs.skip != 'true' && (github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish)
