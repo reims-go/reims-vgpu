@@ -37,6 +37,7 @@ $ErrorActionPreference = 'Stop'
 $localDb = Join-Path $Msys2 'var\lib\pacman\local'
 $bash    = Join-Path $Msys2 'usr\bin\bash.exe'
 $zstd    = Resolve-Zstd -Msys2 $Msys2
+$tarExe  = Join-Path $env:SystemRoot 'System32/tar.exe'
 
 function Write-Utf8([string]$path, [string]$text) {
     [IO.File]::WriteAllText($path, $text.Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
@@ -150,7 +151,7 @@ $($rows -join "`n")
 "@
 
 $tar = Join-Path $TempRoot "$name.tar"
-& tar.exe -cf $tar -C $stage $name
+& $tarExe -cf $tar -C $stage $name
 if ($LASTEXITCODE -ne 0) { throw 'tar failed' }
 $archive = Join-Path $OutDir "$name.tar.zst"
 & $zstd -T0 -3 -q -f $tar -o $archive   # contents are already compressed

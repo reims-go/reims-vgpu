@@ -68,6 +68,8 @@ $ErrorActionPreference = 'Stop'
 $repoRoot   = Split-Path -Parent $PSScriptRoot
 $patchesDir = Join-Path $repoRoot 'patches'
 $CargoBin   = Join-Path $CargoHome 'bin'
+# Windows' own bsdtar does not interpret drive letters as a remote host.
+$tarExe     = Join-Path $env:SystemRoot 'System32/tar.exe'
 
 function Invoke-Native([string]$exe, [string[]]$argv) {
     & $exe @argv
@@ -105,7 +107,7 @@ function Write-Utf8([string]$path, [string]$text) {
 
 function New-TarZst([string]$parent, [string]$name, [string]$archive) {
     $tar = Join-Path $TempRoot "$name.tar"
-    Invoke-Native 'tar.exe' @('-cf', $tar, '-C', $parent, $name)
+    Invoke-Native $tarExe @('-cf', $tar, '-C', $parent, $name)
     # --long=27 (128 MiB window) deduplicates shared QEMU code across x86_64 and aarch64
     # binaries while staying within default zstd CLI and Go decoder window limits.
     Invoke-Native $zstd @('-T0', '--long=27', "-$ZstdLevel", '-q', '-f', $tar, '-o', $archive)
@@ -254,7 +256,7 @@ foreach ($targetName in $byTarget.Keys) {
         Write-Utf8 (Join-Path $verifyDir '.gitattributes') '* text eol=lf`n'
         $tar = Join-Path $TempRoot ("patch-verify-" + [guid]::NewGuid() + '.tar')
         Invoke-Native 'git' @('-C', $repo, 'archive', '--format=tar', '-o', $tar, $headRev)
-        Invoke-Native 'tar.exe' @('-xf', $tar, '-C', $verifyDir)
+        Invoke-Native $tarExe @('-xf', $tar, '-C', $verifyDir)
         Remove-Item -LiteralPath $tar -Force
         # bsdtar expands the upstream LF bytes, but Windows text tools used
         # during extraction must not decide the comparison's line endings.
@@ -462,7 +464,7 @@ function Export-GitTree([string]$repo, [string]$rev, [string]$dest) {
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
     $tar = Join-Path $TempRoot ("git-export-" + [guid]::NewGuid() + '.tar')
     Invoke-Native 'git' @('-C', $repo, 'archive', '--format=tar', '-o', $tar, $rev)
-    Invoke-Native 'tar.exe' @('-xf', $tar, '-C', $dest)
+    Invoke-Native $tarExe @('-xf', $tar, '-C', $dest)
     Remove-Item -LiteralPath $tar -Force
 }
 Export-GitTree $ReimsRepo $fullCommit (Join-Path $srcDir "reims-vgpu-$commit")
