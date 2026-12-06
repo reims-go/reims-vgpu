@@ -54,6 +54,7 @@ $outDir = Join-Path $BuildRoot 'releases'
 $env:PATH = "$env:REIMS_RUNTIME_RUSTUP_BIN;$env:PATH"
 $env:CARGO_HOME = $cargoHome
 $env:CARGO_INSTALL_ROOT = $cargoHome
+$env:CARGO_TARGET_DIR = (Join-Path $BuildRoot 't').Replace([char]92, [char]47)
 $env:RUSTUP_HOME = $env:REIMS_RUNTIME_RUSTUP_HOME
 $env:XDG_DATA_HOME = $dataHome
 $env:XDG_CACHE_HOME = $cacheHome
