@@ -45,10 +45,10 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             runtime="$GITHUB_SHA"
           fi
-          wire2_commit=89ea5866ac5eefafd96266f0293161cb7048e8ea
+          wire2_commit=2eb50111d174e2d4a4ada23dc01bdfe90eb11bd3
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/master &&
                 "${REQUESTED_COMMIT:-}" == "$wire2_commit" ]]; then
-            tag=refs/tags/compat/wire2-rollback-1
+            tag=refs/tags/compat/wire2-rollback-2
             if ! tagged_commit="$(git ls-remote --exit-code "$source_url" "$tag" "$tag^{}" |
               awk -v tag="$tag" '$2 == tag { direct = $1 } $2 == tag "^{}" { peeled = $1 }
                                  END { print (peeled ? peeled : direct) }')" ||

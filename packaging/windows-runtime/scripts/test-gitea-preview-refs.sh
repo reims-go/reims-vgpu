@@ -15,8 +15,8 @@ PY
 
 tip=1111111111111111111111111111111111111111
 master=2222222222222222222222222222222222222222
-wire2=89ea5866ac5eefafd96266f0293161cb7048e8ea
-tag=refs/tags/compat/wire2-rollback-1
+wire2=2eb50111d174e2d4a4ada23dc01bdfe90eb11bd3
+tag=refs/tags/compat/wire2-rollback-2
 runtime_ref=refs/heads/intel-vm-suspend
 master_ref=refs/heads/master
 export GITHUB_REPOSITORY=reims-go/reims-vgpu GITHUB_SERVER_URL=https://example.test
@@ -27,7 +27,7 @@ git() {
     case $4 in
         refs/heads/intel-vm-suspend) printf '%s\t%s\n' "$tip" "$4" ;;
         refs/heads/master) printf '%s\t%s\n' "$master" "$4" ;;
-        refs/tags/compat/wire2-rollback-1)
+        refs/tags/compat/wire2-rollback-2)
             [[ -n "$direct" ]] || return 2
             printf '%s\t%s\n' "$direct" "$4"
             if [[ -n "$peeled" && ${5:-} == "$4^{}" ]]; then
@@ -59,6 +59,7 @@ check workflow_dispatch "$master_ref"  "$master" ""          ""        ""       
 check workflow_dispatch "$master_ref"  "$master" "$tip"      ""        ""       "$tip"
 check workflow_dispatch "$master_ref"  "$master" "$wire2"    "$wire2"  ""       "$wire2"
 check workflow_dispatch "$master_ref"  "$master" "$wire2"    "$master" "$wire2" "$wire2"
+check workflow_dispatch "$master_ref" "$master" "89ea5866ac5eefafd96266f0293161cb7048e8ea" "$wire2" "" reject
 check workflow_dispatch "$master_ref"  "$master" "$wire2"    ""        ""       reject
 check workflow_dispatch "$master_ref"  "$master" "$wire2"    "$tip"    ""       reject
 check workflow_dispatch "$master_ref"  "$master" "$wire2"    "$master" "$tip"   reject

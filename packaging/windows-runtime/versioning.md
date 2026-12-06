@@ -4,9 +4,11 @@
 
 ## wire 2 回退测试包
 
-从 wire 3 回退到 wire 2 时，先用原运行时恢复任何挂起状态并正常关闭客体。在 Gitea 的 `master` 上手动运行 `Windows Runtime Preview (Gitea)`，将 `runtime_commit` 设为 `89ea5866ac5eefafd96266f0293161cb7048e8ea`。构建会校验源码标签 `compat/wire2-rollback-1` 指向该提交，并生成独立挂起兼容编号 `89ea586` 的测试包。
+从 wire 3 回退到 wire 2 时，先用原运行时恢复任何挂起状态并正常关闭客体。在 Gitea 的 `master` 上手动运行 `Windows Runtime Preview (Gitea)`，将 `runtime_commit` 设为 `2eb50111d174e2d4a4ada23dc01bdfe90eb11bd3`。构建会校验源码标签 `compat/wire2-rollback-2` 指向该提交，并生成独立挂起兼容编号 `2eb5011` 的测试包。
 
-解开工作流产物的 ZIP，在 Reims-Go 导入其中的 `reims-runtime-win-x64-89ea586.tar.zst`，再冷启动虚拟机。
+该包在重新生成 OpenCore 时保留 VM 已配置的 FileVault 预启动键盘、指针驱动及其输入设置。
+
+解开工作流产物的 ZIP，在 Reims-Go 导入其中的 `reims-runtime-win-x64-2eb5011.tar.zst`，再冷启动虚拟机。
 
 ## 编号规则
 
