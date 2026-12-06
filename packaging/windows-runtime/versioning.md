@@ -8,6 +8,10 @@ Windows 统一运行时的默认图形栈使用当前维护线。旧版兼容组
 
 需要重建组件时，在 Gitea 的 `master` 上手动运行 `Windows Runtime Preview (Gitea)`，将 `runtime_commit` 设置为上述完整提交。工作流验证源码标签 `build/wire2-graphics-compat-1`，输出用于统一打包的运行时、对应源码和校验文件。
 
+统一包只生成一份 Windows 安装归档。标准模式使用主线 QEMU 与客体驱动；旧版图形兼容模式使用同一安装目录内 `compat/wire2` 的匹配组件，两者分别验证挂起兼容编号。切换模式前应在原模式恢复已挂起的虚拟机，并从 macOS 正常关机。
+
+可复用的构建输入存放在组织的 `windows-wire2-components` 通用包中，按完整源码提交区分版本。主线的 `reims-go-runtime.json` 固定该组件的运行时、源码、MSYS2 源码及内部清单的 SHA-256。离线打包可用 `pack-runtime.ps1 -Wire2ComponentDirectory <目录>` 指向相同文件。最终发布的对应源码包中，`compat/wire2/` 保存该组件的两份源码归档。
+
 ## 编号规则
 
 | 变更判定 | 发布编号 | 旧挂起文件 |

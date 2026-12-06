@@ -253,6 +253,7 @@ jobs:
         if: steps.plan.outputs.skip != 'true'
         env:
           INCLUDE_FULL_SOURCES: ${{ inputs.include_sources }}
+          INCLUDE_MSYS2_SOURCES: ${{ github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish || inputs.include_sources }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -276,13 +277,14 @@ jobs:
             -SuspendCompatID $env:SUSPEND_COMPAT_ID `
             -PackagingCommit $env:GITHUB_SHA `
             -Patches $applied `
-            -SkipMsys2Sources:(-not $full) `
+            -SkipMsys2Sources:($env:INCLUDE_MSYS2_SOURCES -ne 'true') `
             -SkipSymbols:(-not $full)
 
       - name: Alpha entry gate
         if: steps.plan.outputs.skip != 'true'
         env:
           INCLUDE_FULL_SOURCES: ${{ inputs.include_sources }}
+          INCLUDE_MSYS2_SOURCES: ${{ github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish || inputs.include_sources }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -291,9 +293,10 @@ jobs:
             -OutDir (Join-Path $env:RUNNER_TEMP 'releases') `
             -Commit $env:RELEASE_ID -RequireSlim -RequiredCapability vm-suspend `
             -RequiredSuspendCompatID $env:SUSPEND_COMPAT_ID -RequiredPackagingCommit $env:GITHUB_SHA `
+            -RuntimeFeaturesFile (Join-Path $env:UPSTREAM_DIR 'reims-go-runtime.json') `
             -Zstd (Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'usr\bin\zstd.exe') `
             -AppliedPatches @($env:APPLIED_PATCHES -split ',' | Where-Object { $_ }) `
-            -SkipMsys2Sources:(-not $full) `
+            -SkipMsys2Sources:($env:INCLUDE_MSYS2_SOURCES -ne 'true') `
             -SkipSymbols:(-not $full)
 
       - name: Upload alpha artifacts (non-release debug runs only)

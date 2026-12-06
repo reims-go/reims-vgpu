@@ -35,6 +35,8 @@
 param(
     [string]$ReimsRepo        = 'D:\DevTools\reims-vgpu',
     [string]$RuntimeSourceUrl = '',
+    # Local copy of the pinned build inputs, for offline packaging.
+    [string]$Wire2ComponentDirectory = '',
     [string]$UtilRepo         = '',
     [string]$Metal2VulkanRepo = '',
     [string]$CargoHome        = 'D:\DevTools\cargo',
@@ -151,9 +153,15 @@ $qemuOrigin = git -C $ReimsRepo config --file .gitmodules --get submodule.vendor
 $reimsSource = Get-RepositorySource $reimsOrigin 'steelbrain/reims-vgpu' $RuntimeSourceUrl
 $qemuSource = Get-RepositorySource $qemuOrigin 'steelbrain/qemu-reims-vgpu'
 $capabilities = @()
+$wire2Pin = $null
 $runtimeFeatures = Join-Path $ReimsRepo 'reims-go-runtime.json'
 if (Test-Path -LiteralPath $runtimeFeatures) {
-    $capabilities = @((Get-Content -Raw -LiteralPath $runtimeFeatures | ConvertFrom-Json).capabilities)
+    $features = Get-Content -Raw -LiteralPath $runtimeFeatures | ConvertFrom-Json
+    $capabilities = @($features.capabilities)
+    $wire2Pin = $features.wire2_component
+    if (($capabilities -contains 'bundled-wire2-rollback-v1') -ne [bool]$wire2Pin) {
+        throw 'The bundled wire-2 capability requires pinned build inputs'
+    }
 }
 
 $pins = & (Join-Path $PSScriptRoot 'read-runtime-dependencies.ps1') -RuntimeRepo $ReimsRepo
@@ -560,8 +568,25 @@ packages listed in ``MSYS2-PACKAGES.txt``, with links to their sources.
 $utilBuildSteps
 "@
 
+$zstd = Resolve-Zstd -Msys2 $Msys2
+if ($wire2Pin) {
+    $wire2 = & (Join-Path $PSScriptRoot 'stage-wire2-component.ps1') -Pin $wire2Pin `
+        -BundleDir $bundleDir -SourceDir $srcDir -TempRoot $TempRoot -Zstd $zstd -ComponentDirectory $Wire2ComponentDirectory
+    Add-Content -LiteralPath "$srcDir\README.md" -Encoding utf8 -Value @"
+
+## Bundled wire-2 compatibility profile
+
+The binaries in ``compat/wire2/`` were built from runtime ``$($wire2.full_commit)`` and
+metal2vulkan ``$($wire2.metal2vulkan_commit)``. Their corresponding source (including
+the applied patches) and their MSYS2 sources are in ``$($wire2.source_package)``
+and ``$($wire2.msys2_source_package)``. Both graphics profiles include the OpenGL
+texture array-size query fix. Each profile has its own QEMU and guest drivers.
+"@
+}
+
 # ── 5. Manifest (schema 2) ───────────────────────────────────
 $hashes = [ordered]@{}
+if ($wire2Pin) { $hashes['compat/wire2/manifest.json'] = $wire2Pin.sha256.manifest }
 foreach ($rel in $keyFiles) {
     $fp = Join-Path $bundleDir ($rel -replace '/', '\')
     $hashes[$rel] = Get-Sha256 $fp
@@ -591,6 +616,10 @@ $manifest = [ordered]@{
     raw_bytes          = [int64]((Get-ChildItem -LiteralPath $bundleDir -Recurse -File | Measure-Object Length -Sum).Sum)  # Add the manifest's own size after writing it below.
     sha256             = $hashes
 }
+if ($wire2Pin) {
+    $manifest['compatibility'] = [ordered]@{ wire2 = $wire2 }
+    $manifest.dll_count += (Get-ChildItem -LiteralPath (Join-Path $bundleDir 'compat/wire2/qemu/bin') -File -Filter '*.dll').Count
+}
 if (-not $SkipSymbols) { $manifest['symbols_package'] = "$symbolsName.tar.zst" }
 if ($SuspendCompatID) { $manifest['suspend_compat_id'] = $SuspendCompatID }
 if ($PackagingCommit) { $manifest['packaging_commit'] = $PackagingCommit }
@@ -599,7 +628,6 @@ $manifest.raw_bytes += (Get-Item -LiteralPath "$bundleDir\manifest.json").Length
 Write-Utf8 "$bundleDir\manifest.json" ($manifest | ConvertTo-Json -Depth 5)
 
 # ── 6. Archives and sums ─────────────────────────────────────
-$zstd = Resolve-Zstd -Msys2 $Msys2
 Write-Host '==> Compressing runtime'
 $runtimeArchive = Join-Path $OutDir "$bundleName.tar.zst"
 New-TarZst $stageRoot $bundleName $runtimeArchive

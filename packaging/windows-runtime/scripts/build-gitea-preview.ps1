@@ -107,6 +107,7 @@ function Invoke-PreviewPackaging([string]$InputRoot) {
         RequiredCapability = 'vm-suspend'
         RequiredSuspendCompatID = $id
         RequiredPackagingCommit = $PackagingCommit
+        RuntimeFeaturesFile = (Join-Path $InputRoot 'runtime/reims-go-runtime.json')
         Zstd = $zstd
         AppliedPatches = $patches
         SkipSymbols = $true

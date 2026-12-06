@@ -29,6 +29,7 @@ param(
     [string]$RequiredCapability = '',
     [string]$RequiredSuspendCompatID = '',
     [string]$RequiredPackagingCommit = '',
+    [string]$RuntimeFeaturesFile = '',
     [switch]$RequireSlim,
     [switch]$SkipMsys2Sources,
     [switch]$SkipSymbols,
@@ -136,38 +137,97 @@ try {
         Write-Host 'PASS  stripped executable hashes and video driver files (light alpha)'
     }
 
-    # 4. QEMU runs from the bundle alone and has the reims device.
-    $qemuBin = Join-Path $root 'qemu\bin'
-    $psi = [Diagnostics.ProcessStartInfo]::new((Join-Path $qemuBin 'qemu-system-x86_64.exe'), '-device help')
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.WorkingDirectory = $qemuBin
-    $psi.Environment['PATH'] = "$qemuBin;$env:SystemRoot\System32;$env:SystemRoot"
-    $proc = [Diagnostics.Process]::Start($psi)
-    $errTask = $proc.StandardError.ReadToEndAsync()
-    $out = $proc.StandardOutput.ReadToEnd()
-    if (-not $proc.WaitForExit(120000)) { $proc.Kill(); throw 'qemu -device help timed out' }
-    $err = $errTask.Result
-    if ($proc.ExitCode -ne 0) { throw "qemu -device help exited $($proc.ExitCode): $err" }
-    if ($out -notmatch 'reims-graphics-pci') { throw "qemu -device help does not list reims-graphics-pci`n$out`n$err" }
-    Write-Host 'PASS  qemu-system-x86_64 -device help lists reims-graphics-pci (no MSYS2 on PATH)'
-    if ($names.symbols -or $RequireSlim) {
-        $oldPath = $env:PATH
-        $img = Join-Path $qemuBin 'qemu-img.exe'
-        try {
-            $env:PATH = $psi.Environment['PATH']
-            foreach ($exe in 'reims-ctl.exe','reims-util.exe') {
-                & (Join-Path $root "bin/$exe") --version
-                if ($LASTEXITCODE) { throw "$exe --version failed ($LASTEXITCODE)" }
+    $profiles = @($root)
+    if ($RuntimeFeaturesFile) {
+        $features = Get-Content -Raw -LiteralPath $RuntimeFeaturesFile | ConvertFrom-Json
+        if (($m.capabilities -contains 'bundled-wire2-rollback-v1') -ne [bool]$features.wire2_component) {
+            throw 'The compatibility profile does not match the source revision'
+        }
+        if ($features.wire2_component) {
+            if ($features.wire2_component.full_commit -cne $m.compatibility.wire2.full_commit) {
+                throw 'The bundled compatibility source commit does not match its pin'
             }
-            $disk = Join-Path $work 'test.qcow2'
-            & $img create -f qcow2 $disk 32M
-            if ($LASTEXITCODE) { throw "qemu-img create failed ($LASTEXITCODE)" }
-            $info = & $img info --output=json $disk
-            if ($LASTEXITCODE -or (($info -join "`n" | ConvertFrom-Json).'virtual-size' -ne 32MB)) { throw 'qemu-img info failed' }
-        } finally { $env:PATH = $oldPath }
-        Write-Host 'PASS  CLI versions and qcow2 creation / inspection (no MSYS2 on PATH)'
+            foreach ($key in 'manifest','runtime','source','msys2_source') {
+                if ($features.wire2_component.sha256.$key -cne $m.compatibility.wire2.sha256.$key) {
+                    throw "Incorrect bundled wire-2 pin: $key"
+                }
+            }
+        }
+    }
+    if ($m.capabilities -contains 'bundled-wire2-rollback-v1') {
+        $compat = $m.compatibility.wire2
+        $nested = Join-Path $root 'compat/wire2'
+        $nestedManifest = Join-Path $nested 'manifest.json'
+        $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $nestedManifest).Hash.ToLowerInvariant()
+        if ($digest -cne $m.sha256.'compat/wire2/manifest.json' -or $digest -cne $compat.sha256.manifest) {
+            throw 'Bundled wire-2 manifest mismatch'
+        }
+        $cm = Get-Content -Raw -LiteralPath $nestedManifest | ConvertFrom-Json
+        if ($cm.full_commit -cnotmatch '^[0-9a-f]{40}$' -or $cm.full_commit -cne $compat.full_commit -or
+            $cm.commit -cne $cm.full_commit.Substring(0, 7) -or $cm.suspend_compat_id -cne $cm.commit -or
+            $cm.suspend_compat_id -ceq $m.suspend_compat_id) { throw 'Invalid compatibility family' }
+        foreach ($field in 'vendor_qemu_commit','metal2vulkan_commit','util_commit','packaging_commit') {
+            if ($cm.$field -cnotmatch '^[0-9a-f]{40}$' -or $cm.$field -cne $compat.$field) {
+                throw "Bundled wire-2 provenance mismatch for $field"
+            }
+        }
+        foreach ($rel in 'bin/reims-ctl.exe','bin/reims-util.exe','qemu/bin/qemu-system-x86_64.exe','qemu/bin/qemu-img.exe','qemu/bin/reims-vgpu-compile.exe') {
+            if ((Get-FileHash -LiteralPath (Join-Path $nested $rel) -Algorithm SHA256).Hash -ne $cm.sha256.$rel) {
+                throw "Bundled wire-2 executable mismatch: $rel"
+            }
+        }
+        $srcTar = Join-Path $work 'sources.tar'
+        & $Zstd -d -q -f (Join-Path $OutDir $names.source) -o $srcTar
+        if ($LASTEXITCODE) { throw 'Cannot decompress the corresponding sources' }
+        foreach ($kind in 'source','msys2_source') {
+            $suffix = if ($kind -eq 'source') { 'src' } else { 'msys2-src' }
+            $rel = "compat/wire2/reims-runtime-$suffix-$($cm.commit).tar.zst"
+            if ($rel -cne $compat."${kind}_package") { throw "Invalid wire-2 $kind path" }
+            $member = "reims-runtime-src-$Commit/$rel"
+            & (Join-Path $env:SystemRoot 'System32/tar.exe') -xf $srcTar -C $work $member
+            if ($LASTEXITCODE -or (Get-FileHash -LiteralPath (Join-Path $work $member) -Algorithm SHA256).Hash -ne $compat.sha256.$kind) {
+                throw "Missing or mismatched wire-2 corresponding source: $rel"
+            }
+        }
+        $profiles += $nested
+        Write-Host "PASS  wire-2 component $($cm.commit), independent compatibility family, matched sources and executable hashes"
+    }
+
+    # 4. Each supplied profile runs without MSYS2 and has the reims device.
+    foreach ($profileRoot in $profiles) {
+        $qemuBin = Join-Path $profileRoot 'qemu\bin'
+        $psi = [Diagnostics.ProcessStartInfo]::new((Join-Path $qemuBin 'qemu-system-x86_64.exe'), '-device help')
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.WorkingDirectory = $qemuBin
+        $psi.Environment['PATH'] = "$qemuBin;$env:SystemRoot\System32;$env:SystemRoot"
+        $proc = [Diagnostics.Process]::Start($psi)
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $out = $proc.StandardOutput.ReadToEnd()
+        if (-not $proc.WaitForExit(120000)) { $proc.Kill(); throw 'qemu -device help timed out' }
+        $err = $errTask.Result
+        if ($proc.ExitCode -ne 0) { throw "qemu -device help exited $($proc.ExitCode): $err" }
+        if ($out -notmatch 'reims-graphics-pci') { throw "qemu -device help does not list reims-graphics-pci`n$out`n$err" }
+        Write-Host 'PASS  qemu-system-x86_64 -device help lists reims-graphics-pci (no MSYS2 on PATH)'
+        if ($names.symbols -or $RequireSlim) {
+            $oldPath = $env:PATH
+            $img = Join-Path $qemuBin 'qemu-img.exe'
+            try {
+                $env:PATH = $psi.Environment['PATH']
+                foreach ($exe in 'reims-ctl.exe','reims-util.exe') {
+                    & (Join-Path $profileRoot "bin/$exe") --version
+                    if ($LASTEXITCODE) { throw "$exe --version failed ($LASTEXITCODE)" }
+                }
+                $disk = Join-Path $work 'test.qcow2'
+                & $img create -f qcow2 $disk 32M
+                if ($LASTEXITCODE) { throw "qemu-img create failed ($LASTEXITCODE)" }
+                $info = & $img info --output=json $disk
+                if ($LASTEXITCODE -or (($info -join "`n" | ConvertFrom-Json).'virtual-size' -ne 32MB)) { throw 'qemu-img info failed' }
+                Remove-Item -LiteralPath $disk -Force
+            } finally { $env:PATH = $oldPath }
+            Write-Host 'PASS  CLI versions and qcow2 creation / inspection (no MSYS2 on PATH)'
+        }
     }
 } finally {
     Remove-Item -Recurse -Force -LiteralPath $work -ErrorAction SilentlyContinue
