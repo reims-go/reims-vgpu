@@ -1,0 +1,114 @@
+name: Windows Runtime Preview (Gitea)
+
+on:
+  push:
+    branches: [intel-vm-suspend]
+    paths-ignore:
+      - ".gitea/workflows/**"
+  workflow_dispatch:
+    inputs:
+      runtime_commit:
+        description: "Full Windows runtime commit (empty uses the current maintenance branch tip)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitea-windows-runtime-preview
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+jobs:
+  resolve:
+    runs-on: reims-linux-x64
+    timeout-minutes: 5
+    outputs:
+      runtime: ${{ steps.refs.outputs.runtime }}
+      packaging: ${{ steps.refs.outputs.packaging }}
+    steps:
+      - name: Resolve the exact Gitea inputs
+        id: refs
+        shell: bash
+        env:
+          REQUESTED_COMMIT: ${{ inputs.runtime_commit }}
+        run: |
+          set -euo pipefail
+          source_url="${GITHUB_SERVER_URL%/}/$GITHUB_REPOSITORY.git"
+          runtime_ref=refs/heads/intel-vm-suspend
+          runtime_tip="$(git ls-remote --exit-code "$source_url" "$runtime_ref" | cut -f1)"
+          runtime="${REQUESTED_COMMIT:-$runtime_tip}"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            runtime="$GITHUB_SHA"
+          fi
+          if [[ "$runtime" != "$runtime_tip" ]]; then
+            echo "The current Windows runtime tip is $runtime_tip; this run requested $runtime."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == "$runtime_ref" ]]; then
+            packaging="$(git ls-remote --exit-code "$source_url" refs/heads/master | cut -f1)"
+          else
+            packaging="$GITHUB_SHA"
+          fi
+          [[ "$runtime" =~ ^[0-9a-f]{40}$ && "$packaging" =~ ^[0-9a-f]{40}$ ]]
+          printf 'runtime=%s\npackaging=%s\n' "$runtime" "$packaging" >> "$GITHUB_OUTPUT"
+          printf 'Runtime %s\nPackaging %s\n' "$runtime" "$packaging"
+
+  build:
+    needs: resolve
+    runs-on: reims-runtime-windows-x64
+    timeout-minutes: 120
+    env:
+      RUNTIME_COMMIT: ${{ needs.resolve.outputs.runtime }}
+      PACKAGING_COMMIT: ${{ needs.resolve.outputs.packaging }}
+      BUILD_ROOT: ${{ runner.temp }}/reims-runtime-preview
+    steps:
+      - name: Check out the verified packaging commit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (Test-Path -LiteralPath $env:BUILD_ROOT) { throw 'Runtime build directory already exists' }
+          New-Item -ItemType Directory -Path $env:BUILD_ROOT | Out-Null
+          $checkout = Join-Path $env:BUILD_ROOT 'packaging'
+          git init --quiet $checkout
+          git -C $checkout -c core.autocrlf=false fetch --quiet --depth=1 "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git" $env:PACKAGING_COMMIT
+          git -C $checkout -c core.autocrlf=false checkout --quiet --detach FETCH_HEAD
+          if ((git -C $checkout rev-parse HEAD) -cne $env:PACKAGING_COMMIT) { throw 'Unexpected packaging checkout commit' }
+
+      - name: Build and verify the Windows runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = Join-Path $env:BUILD_ROOT 'packaging/packaging/windows-runtime/scripts/build-gitea-preview.ps1'
+          $options = @{
+            BuildRoot = $env:BUILD_ROOT
+            ServerUrl = $env:GITHUB_SERVER_URL
+            Repository = $env:GITHUB_REPOSITORY
+            RuntimeCommit = $env:RUNTIME_COMMIT
+            PackagingCommit = $env:PACKAGING_COMMIT
+          }
+          & $build @options
+
+      - name: Upload the verified preview and matching sources
+        uses: builtin:upload-artifact
+        with:
+          name: windows-runtime-${{ needs.resolve.outputs.runtime }}-alpha
+          path: ${{ runner.temp }}/reims-runtime-preview/releases/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Remove the build checkout
+        if: always()
+        shell: pwsh
+        run: |
+          $tempRoot = (Resolve-Path -LiteralPath $env:RUNNER_TEMP).ProviderPath
+          $buildRoot = Join-Path $tempRoot 'reims-runtime-preview'
+          if (Test-Path -LiteralPath $buildRoot) {
+            $resolved = (Resolve-Path -LiteralPath $buildRoot).ProviderPath
+            if (!(Split-Path -Parent $resolved).Equals($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
+              throw 'Unexpected runtime build directory'
+            }
+            Remove-Item -Recurse -Force -LiteralPath $resolved
+          }
