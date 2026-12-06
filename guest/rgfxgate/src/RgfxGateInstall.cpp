@@ -371,6 +371,8 @@ static void renameIdentity(vnode_t vp, vnode_t olddvp, const char *oldleaf, vnod
 // swap (both ends must exist), the two are exchanged atomically
 // (VFS_RENAME_SWAP): a reader of `to` always sees one whole tree, never a
 // half-swapped one. Without swap, `from` replaces `to`, which need not exist.
+// Look up the directory entries themselves: a symlink is exchanged as a link,
+// even if dangling, and its target stays where it is.
 // Each renamed vnode then takes its new name and parent (renameIdentity), as
 // after vn_rename: the installed bundle's vnodes would otherwise keep the
 // staging name, reims-graphics.bundle.new.
@@ -378,10 +380,10 @@ static void renameIdentity(vnode_t vp, vnode_t olddvp, const char *oldleaf, vnod
 bool rgfxRenameNode(const char *from, const char *to, bool swap,
                     vfs_context_t ctx) {
 	vnode_t fvp = nullptr;
-	if (vnode_lookup(from, 0, &fvp, ctx) != 0)
+	if (vnode_lookup(from, VNODE_LOOKUP_NOFOLLOW, &fvp, ctx) != 0)
 		return false; // nothing to rename
 	vnode_t tvp = nullptr;
-	if (vnode_lookup(to, 0, &tvp, ctx) != 0)
+	if (vnode_lookup(to, VNODE_LOOKUP_NOFOLLOW, &tvp, ctx) != 0)
 		tvp = nullptr; // target absent: a plain rename into a free name
 	bool ok = false;
 	if (!(swap && tvp == nullptr)) {
@@ -559,13 +561,14 @@ static bool installBundle(vfs_context_t ctx) {
 		tagTree(stageRoot, ctx);
 	if (ok) {
 		vnode_t live = nullptr;
-		bool haveLive = vnode_lookup(kBundlePath, 0, &live, ctx) == 0;
+		// A newer runtime may have placed its bundle behind a symlink.
+		bool haveLive = vnode_lookup(kBundlePath, VNODE_LOOKUP_NOFOLLOW, &live, ctx) == 0;
 		if (haveLive)
 			vnode_put(live);
 		ok = rgfxRenameNode(stageRoot, kBundlePath, haveLive, ctx);
 	}
-	// On a swap the old tree is now at stageRoot; on a move it is gone; on a
-	// failure the staged tree is still there. One sweep clears whichever remains.
+	// On a swap the old tree or link is now at stageRoot; on a move it is gone;
+	// on a failure the staged tree is still there. The sweep never follows links.
 	removeTree(stageRoot, ctx);
 	// The container carries the class on every install (it may be freshly made).
 	tagRootless(kContainerPath, ctx);

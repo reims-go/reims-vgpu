@@ -235,6 +235,24 @@ void testLinksAreNotFollowed() {
 	assert(exists("outside/kept/file"));
 }
 
+void testSwappedBundleLinkLeavesItsTarget() {
+	PosixFs fs;
+	const char *bundle = "t7/reims-graphics.bundle";
+	const std::string stage = std::string(bundle) + ".new";
+	const char *placed = "t7-cache/reims-graphics.bundle";
+	const char *oldMarker = "t7-cache/reims-graphics.bundle/Contents/Resources/wire-version-3";
+	mkdirs(std::string(placed) + "/Contents/Resources");
+	touch(oldMarker);
+	mkdirs(stage + "/Contents/Resources");
+	touch(stage + "/Contents/Resources/wire-version-2");
+	assert(symlink(at(placed).c_str(), at(bundle).c_str()) == 0);
+	assert(renamex_np(at(stage).c_str(), at(bundle).c_str(), RENAME_SWAP) == 0);
+	assert(removeTree(stage, fs));
+	assert(!exists(stage));
+	assert(exists(std::string(bundle) + "/Contents/Resources/wire-version-2"));
+	assert(exists(oldMarker));
+}
+
 // A tree deeper than the walk descends stops it, and the walk says so; what
 // lies outside the tree is untouched.
 void testTooDeep() {
@@ -296,6 +314,7 @@ int main() {
 	testLeftoverOfAnOlderBuild();
 	testShapes();
 	testLinksAreNotFollowed();
+	testSwappedBundleLinkLeavesItsTarget();
 	testTooDeep();
 	testStuck();
 	testPathTooLong();
