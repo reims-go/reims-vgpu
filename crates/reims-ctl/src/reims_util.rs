@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 
 pub const REPO: &str = "https://github.com/reims-go/reims-util";
 /// The commit [`install`] installs.
-pub const REV: &str = "573d4a5ffacfc31430ff7372727fce287fef89e1";
+pub const REV: &str = "c363a029b1a9bce696184b3247e6465aa11321bc";
 
 /// The reims-util binary: `REIMS_CTL_UTIL`, else the one beside reims-ctl, where both are
 /// installed, else the first on PATH.
@@ -342,7 +342,7 @@ pub fn opencore(
         args.extend(["--model", m]);
     }
     args.extend(kexts.iter().map(String::as_str));
-    make_opencore(image, &args, progress)
+    make_opencore(image, &args, None, progress)
 }
 
 /// Makes an OpenCore image at `image` presenting the Mac `id`, for a VM that has its OVMF: no
@@ -353,6 +353,7 @@ pub fn opencore_as(
     id: &Identity,
     show_picker: bool,
     kexts: &[String],
+    preboot_input: Option<&Path>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
     let mut args = identity_args(id);
@@ -361,7 +362,7 @@ pub fn opencore_as(
         args.push("--show-picker");
     }
     args.extend(kexts.iter().map(String::as_str));
-    make_opencore(image, &args, progress)
+    make_opencore(image, &args, preboot_input, progress)
 }
 
 /// Makes an OpenCore image at `image` presenting the Mac `id`, with `OVMF_CODE.fd` and
@@ -375,7 +376,7 @@ pub fn opencore_presenting(
 ) -> Result<()> {
     let mut args = identity_args(id);
     args.extend(kexts.iter().map(String::as_str));
-    make_opencore(image, &args, progress)
+    make_opencore(image, &args, None, progress)
 }
 
 /// The arguments that make reims-util's image present the Mac `id`.
@@ -386,9 +387,17 @@ fn identity_args(id: &Identity) -> Vec<&str> {
     ]
 }
 
-fn make_opencore(image: &Path, args: &[&str], progress: &mut dyn FnMut(&str)) -> Result<()> {
+fn make_opencore(
+    image: &Path,
+    args: &[&str],
+    preboot_input: Option<&Path>,
+    progress: &mut dyn FnMut(&str),
+) -> Result<()> {
     let mut all: Vec<&OsStr> = vec!["opencore".as_ref(), "-o".as_ref(), image.as_os_str()];
     all.extend(args.iter().map(OsStr::new));
+    if let Some(dir) = preboot_input {
+        all.extend([OsStr::new("--preboot-input"), dir.as_os_str()]);
+    }
     let r = run(&all, progress)?;
     if let Ok(o) = serde_json::from_value::<OpencoreResult>(r) {
         progress(&format!(
