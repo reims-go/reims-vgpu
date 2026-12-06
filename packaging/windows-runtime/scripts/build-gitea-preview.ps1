@@ -113,11 +113,26 @@ $env:REIMS_PREVIEW_RUNTIME_REPO = $runtimeRepo
 $env:REIMS_PREVIEW_TARGET_DIR = Join-Path $BuildRoot 't'
 $env:REIMS_PREVIEW_UTIL_REPO = $utilRepo
 $env:REIMS_PREVIEW_UTIL_PATCHED = if (git -C $utilRepo status --porcelain) { '1' } else { '0' }
+$env:REIMS_PREVIEW_METAL_CACHE = Join-Path (Split-Path -Parent $env:REIMS_RUNTIME_RUSTUP_HOME) 'source-cache/metal2vulkan.git'
+$env:REIMS_PREVIEW_METAL_URL = $pins.Metal.Url
+$env:REIMS_PREVIEW_METAL_REV = $pins.Metal.Rev
 $build = @'
 set -euo pipefail
 cd "$(cygpath -u "$REIMS_PREVIEW_RUNTIME_REPO")"
 # The installer adds the dist pkg-config path to a colon-separated MSYS2 list.
 export CARGO_TARGET_DIR="$(cygpath -u "$REIMS_PREVIEW_TARGET_DIR")"
+# The installer and Cargo use MSYS Git, whose file URLs use a POSIX drive path.
+if cache="$(cygpath -u "$REIMS_PREVIEW_METAL_CACHE")" && [[ -d "$cache" ]]; then
+    cache_url="file://$cache"
+    if [[ "$(git --git-dir="$cache" cat-file -t "$REIMS_PREVIEW_METAL_REV" 2>/dev/null)" == commit ]] &&
+        git ls-remote --exit-code "$cache_url" HEAD >/dev/null 2>&1; then
+        index="${GIT_CONFIG_COUNT:-0}"
+        export "GIT_CONFIG_KEY_$index=url.$cache_url.insteadOf"
+        export "GIT_CONFIG_VALUE_$index=$REIMS_PREVIEW_METAL_URL"
+        export GIT_CONFIG_COUNT=$((index + 1))
+        printf 'Using the runner Git cache for Metal2Vulkan %s\n' "$REIMS_PREVIEW_METAL_REV"
+    fi
+fi
 bash scripts/install-ctl.sh --yes
 if [[ "$REIMS_PREVIEW_UTIL_PATCHED" == 1 ]]; then
     toolchain="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
@@ -125,29 +140,7 @@ if [[ "$REIMS_PREVIEW_UTIL_PATCHED" == 1 ]]; then
         --locked --force --root "$CARGO_HOME" --path "$(cygpath -u "$REIMS_PREVIEW_UTIL_REPO")"
 fi
 '@
-$gitConfigCount = $env:GIT_CONFIG_COUNT
-$metalCache = Join-Path (Split-Path -Parent $env:REIMS_RUNTIME_RUSTUP_HOME) 'source-cache/metal2vulkan.git'
-try {
-    if (Test-Path -LiteralPath $metalCache -PathType Container) {
-        $cachedType = & {
-            $PSNativeCommandUseErrorActionPreference = $false
-            git "--git-dir=$metalCache" cat-file -t $pins.Metal.Rev 2>$null
-        }
-        if ($cachedType -ceq 'commit') {
-            $cacheUrl = ([uri]::new((Resolve-Path -LiteralPath $metalCache).ProviderPath)).AbsoluteUri
-            # Match the full dependency URL so this overrides the organization mirror.
-            [Environment]::SetEnvironmentVariable("GIT_CONFIG_KEY_$gitConfigCount", "url.$cacheUrl.insteadOf")
-            [Environment]::SetEnvironmentVariable("GIT_CONFIG_VALUE_$gitConfigCount", $pins.Metal.Url)
-            $env:GIT_CONFIG_COUNT = [string]([int]$gitConfigCount + 1)
-            Write-Host "Using the runner Git cache for Metal2Vulkan $($pins.Metal.Rev)"
-        }
-    }
-    & $bash --login -c $build
-} finally {
-    [Environment]::SetEnvironmentVariable("GIT_CONFIG_KEY_$gitConfigCount", $null)
-    [Environment]::SetEnvironmentVariable("GIT_CONFIG_VALUE_$gitConfigCount", $null)
-    $env:GIT_CONFIG_COUNT = $gitConfigCount
-}
+& $bash --login -c $build
 
 # A preview starts a new suspend compatibility family until exact restore
 # compatibility is verified with the project's normal approval process.
