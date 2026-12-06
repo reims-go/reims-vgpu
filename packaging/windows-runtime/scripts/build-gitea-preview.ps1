@@ -39,7 +39,8 @@ if (-not $env:REIMS_RUNTIME_RUSTUP_HOME -or
 
 $msys2 = $env:REIMS_RUNTIME_MSYS2
 $bash = Get-PathBelow $msys2 'usr/bin/bash.exe'
-$zstd = Get-PathBelow $msys2 'usr/bin/zstd.exe'
+. (Join-Path $PSScriptRoot 'runtime-zstd.ps1')
+$zstd = Resolve-Zstd -Msys2 $msys2
 $null = Get-PathBelow $msys2 'clang64/bin/clang.exe'
 $null = Get-PathBelow $env:REIMS_RUNTIME_RUSTUP_BIN 'rustup.exe'
 $null = Get-PathBelow $env:REIMS_RUNTIME_RUSTUP_BIN 'cargo.exe'
