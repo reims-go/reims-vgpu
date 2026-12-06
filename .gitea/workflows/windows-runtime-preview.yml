@@ -91,7 +91,7 @@ jobs:
           & $build @options
 
       - name: Upload the verified preview and matching sources
-        uses: builtin:upload-artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-runtime-${{ needs.resolve.outputs.runtime }}-alpha
           path: ${{ runner.temp }}/reims-runtime-preview/releases/*
