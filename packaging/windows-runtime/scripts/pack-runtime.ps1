@@ -105,9 +105,10 @@ function Write-Utf8([string]$path, [string]$text) {
     [IO.File]::WriteAllText($path, $text.Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
 }
 
-function New-TarZst([string]$parent, [string]$name, [string]$archive) {
+function New-TarZst([string]$parent, [string]$name, [string]$archive, [string[]]$sourceTars = @()) {
     $tar = Join-Path $TempRoot "$name.tar"
-    Invoke-Native $tarExe @('-cf', $tar, '-C', $parent, $name)
+    $members = @($sourceTars | ForEach-Object { "@$_" })
+    Invoke-Native $tarExe (@('-cf', $tar, '-C', $parent, $name) + $members)
     # --long=27 (128 MiB window) deduplicates shared QEMU code across x86_64 and aarch64
     # binaries while staying within default zstd CLI and Go decoder window limits.
     Invoke-Native $zstd @('-T0', '--long=27', "-$ZstdLevel", '-q', '-f', $tar, '-o', $archive)
@@ -460,22 +461,32 @@ Write-Utf8 "$bundleDir\MSYS2-PACKAGES.txt" $msysText
 
 # ── 4. Source bundle ─────────────────────────────────────────
 Write-Host "==> Staging $srcName"
-function Export-GitTree([string]$repo, [string]$rev, [string]$dest) {
-    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+# Add Git tar members directly so source links and modes survive without Windows
+# needing permission to create symlinks while staging the archive.
+function Export-SourceTar([string]$repo, [string]$rev, [string]$directory) {
     $tar = Join-Path $TempRoot ("git-export-" + [guid]::NewGuid() + '.tar')
-    Invoke-Native 'git' @('-C', $repo, 'archive', '--format=tar', '-o', $tar, $rev)
-    Invoke-Native $tarExe @('-xf', $tar, '-C', $dest)
-    Remove-Item -LiteralPath $tar -Force
+    Invoke-Native 'git' @('-C', $repo, 'archive', '--format=tar', "--prefix=$srcName/$directory/", '-o', $tar, $rev)
+    return $tar
 }
-Export-GitTree $ReimsRepo $fullCommit (Join-Path $srcDir "reims-vgpu-$commit")
-Export-GitTree $qemuRepo $qemuCommit (Join-Path $srcDir "reims-vgpu-$commit\vendor\qemu")
-# QEMU's meson wraps downloaded for this build (dtc, keycodemapdb, ...): part of what was built.
-Get-ChildItem -LiteralPath (Join-Path $qemuRepo 'subprojects') -Directory |
-    Where-Object { $_.Name -ne 'packagecache' -and -not (Test-Path -LiteralPath (Join-Path $srcDir "reims-vgpu-$commit\vendor\qemu\subprojects\$($_.Name)")) } |
-    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $srcDir "reims-vgpu-$commit\vendor\qemu\subprojects\") -Recurse -Force }
 
-Export-GitTree $utilTree $utilCommit (Join-Path $srcDir "reims-util-$($utilCommit.Substring(0, 7))")
-Export-GitTree $m2vTree  $m2vCommit  (Join-Path $srcDir "metal2vulkan-$($m2vCommit.Substring(0, 7))")
+$sourceTars = @(
+    Export-SourceTar $ReimsRepo $fullCommit "reims-vgpu-$commit"
+    Export-SourceTar $qemuRepo $qemuCommit "reims-vgpu-$commit/vendor/qemu"
+    Export-SourceTar $utilTree $utilCommit "reims-util-$($utilCommit.Substring(0, 7))"
+    Export-SourceTar $m2vTree $m2vCommit "metal2vulkan-$($m2vCommit.Substring(0, 7))"
+)
+# QEMU's meson wraps downloaded for this build (dtc, keycodemapdb, ...): part of what was built.
+$committedSubprojects = @(Invoke-Native 'git' @('-C', $qemuRepo, 'ls-tree', '--name-only', "${qemuCommit}:subprojects"))
+$wraps = @(Get-ChildItem -LiteralPath (Join-Path $qemuRepo 'subprojects') -Directory |
+    Where-Object { $_.Name -ne 'packagecache' -and $committedSubprojects -notcontains $_.Name })
+if ($wraps.Count) {
+    $wrapStage = Join-Path $srcDir "reims-vgpu-$commit/vendor/qemu/subprojects"
+    New-Item -ItemType Directory -Force -Path $wrapStage | Out-Null
+    foreach ($wrap in $wraps) {
+        Copy-Item -LiteralPath $wrap.FullName -Destination $wrapStage -Recurse -Force
+    }
+}
+
 foreach ($extra in @(
     @{ Name = 'reims-util'; Tree = $utilTree },
     @{ Name = 'metal2vulkan'; Tree = $m2vTree }
@@ -608,7 +619,10 @@ $runtimeArchive = Join-Path $OutDir "$bundleName.tar.zst"
 New-TarZst $stageRoot $bundleName $runtimeArchive
 Write-Host '==> Compressing sources'
 $srcArchive = Join-Path $OutDir "$srcName.tar.zst"
-New-TarZst $stageRoot $srcName $srcArchive
+New-TarZst $stageRoot $srcName $srcArchive $sourceTars
+foreach ($tar in $sourceTars) {
+    Remove-Item -LiteralPath $tar -Force
+}
 
 $rtHash  = Get-Sha256 $runtimeArchive
 $srcHash = Get-Sha256 $srcArchive
