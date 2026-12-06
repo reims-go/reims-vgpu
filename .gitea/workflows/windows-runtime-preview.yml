@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       runtime_commit:
-        description: "Full Windows runtime commit (empty uses the current maintenance branch tip)"
+        description: "Full maintenance tip or the documented wire-2 rollback commit (empty uses the tip)"
         required: false
         type: string
       resume_from:
@@ -45,7 +45,18 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             runtime="$GITHUB_SHA"
           fi
-          if [[ "$runtime" != "$runtime_tip" ]]; then
+          wire2_commit=89ea5866ac5eefafd96266f0293161cb7048e8ea
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/master &&
+                "${REQUESTED_COMMIT:-}" == "$wire2_commit" ]]; then
+            tag=refs/tags/compat/wire2-rollback-1
+            if ! tagged_commit="$(git ls-remote --exit-code "$source_url" "$tag" "$tag^{}" |
+              awk -v tag="$tag" '$2 == tag { direct = $1 } $2 == tag "^{}" { peeled = $1 }
+                                 END { print (peeled ? peeled : direct) }')" ||
+               [[ "$tagged_commit" != "$wire2_commit" ]]; then
+              echo "$tag must point to $wire2_commit for a wire-2 rollback preview." >&2
+              exit 1
+            fi
+          elif [[ "$runtime" != "$runtime_tip" ]]; then
             echo "The current Windows runtime tip is $runtime_tip; this run requested $runtime."
             exit 1
           fi

@@ -2,6 +2,12 @@
 
 本规范用于 Windows 便携运行时的 Alpha 发布。主编号表示挂起兼容边界，`-pN` 表示同一主编号下的发布修订。
 
+## wire 2 回退测试包
+
+从 wire 3 回退到 wire 2 时，先用原运行时恢复任何挂起状态并正常关闭客体。在 Gitea 的 `master` 上手动运行 `Windows Runtime Preview (Gitea)`，将 `runtime_commit` 设为 `89ea5866ac5eefafd96266f0293161cb7048e8ea`。构建会校验源码标签 `compat/wire2-rollback-1` 指向该提交，并生成独立挂起兼容编号 `89ea586` 的测试包。
+
+解开工作流产物的 ZIP，在 Reims-Go 导入其中的 `reims-runtime-win-x64-89ea586.tar.zst`，再冷启动虚拟机。
+
 ## 编号规则
 
 | 变更判定 | 发布编号 | 旧挂起文件 |

@@ -29,7 +29,7 @@ function Checkout-Commit([string]$Directory, [string]$Url, [string]$Commit) {
     }
 }
 
-if ($ServerUrl.Scheme -ne 'https' -or $ServerUrl.UserInfo) {
+if ($ServerUrl.Scheme -ne 'https' -or $ServerUrl.UserInfo -or $ServerUrl.Query -or $ServerUrl.Fragment) {
     throw 'The preview build requires the HTTPS URL of the Gitea instance'
 }
 if (-not $env:REIMS_RUNTIME_RUSTUP_HOME -or
@@ -81,6 +81,7 @@ function Invoke-PreviewPackaging([string]$InputRoot) {
     $id = $RuntimeCommit.Substring(0, 7)
     $packageOptions = @{
         ReimsRepo = (Join-Path $InputRoot 'runtime')
+        RuntimeSourceUrl = "$server/$Repository"
         UtilRepo = (Join-Path $InputRoot 'reims-util')
         Metal2VulkanRepo = (Join-Path $InputRoot 'metal2vulkan')
         CargoHome = (Join-Path $InputRoot 'cargo')

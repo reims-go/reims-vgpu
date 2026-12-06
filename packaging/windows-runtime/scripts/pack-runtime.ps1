@@ -34,6 +34,7 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$ReimsRepo        = 'D:\DevTools\reims-vgpu',
+    [string]$RuntimeSourceUrl = '',
     [string]$UtilRepo         = '',
     [string]$Metal2VulkanRepo = '',
     [string]$CargoHome        = 'D:\DevTools\cargo',
@@ -116,7 +117,14 @@ function New-TarZst([string]$parent, [string]$name, [string]$archive, [string[]]
 }
 
 # ── 1. Inputs and provenance ─────────────────────────────────
-function Get-GitHubSource([string]$Url, [string]$Fallback) {
+function Get-RepositorySource([string]$Url, [string]$Fallback, [string]$RuntimeSourceUrl) {
+    if ($RuntimeSourceUrl) {
+        if ($RuntimeSourceUrl -cnotmatch '\Ahttps://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~-]+)*/reims-go/reims-vgpu\z' -or
+            $Url -cne "$RuntimeSourceUrl.git") {
+            throw 'The public runtime source URL does not match the checkout origin'
+        }
+        return $RuntimeSourceUrl
+    }
     if ($Url -match '^(?:https://(?:[^/@]+@)?github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?$') {
         return "https://github.com/$($Matches[1])"
     }
@@ -140,8 +148,8 @@ $qemuRepo    = Join-Path $ReimsRepo 'vendor\qemu'
 $qemuCommit  = (git -C $qemuRepo rev-parse HEAD).Trim()
 $reimsOrigin = git -C $ReimsRepo config --get remote.origin.url 2>$null
 $qemuOrigin = git -C $ReimsRepo config --file .gitmodules --get submodule.vendor/qemu.url
-$reimsSource = Get-GitHubSource $reimsOrigin 'steelbrain/reims-vgpu'
-$qemuSource = Get-GitHubSource $qemuOrigin 'steelbrain/qemu-reims-vgpu'
+$reimsSource = Get-RepositorySource $reimsOrigin 'steelbrain/reims-vgpu' $RuntimeSourceUrl
+$qemuSource = Get-RepositorySource $qemuOrigin 'steelbrain/qemu-reims-vgpu'
 $capabilities = @()
 $runtimeFeatures = Join-Path $ReimsRepo 'reims-go-runtime.json'
 if (Test-Path -LiteralPath $runtimeFeatures) {
