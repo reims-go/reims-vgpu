@@ -133,5 +133,12 @@ jobs:
                 $resolved -cne $expected) {
               throw 'Unexpected resolved runtime build directory'
             }
+            if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and '${{ job.status }}' -eq 'failure') {
+              $packageStage = Join-Path $resolved ("pack-" + $env:RUNTIME_COMMIT.Substring(0, 7))
+              if ((Test-Path -LiteralPath $packageStage) -or (Test-Path -LiteralPath (Join-Path $resolved 'releases'))) {
+                Write-Host "Keeping the failed packaging checkout at $resolved for recovery."
+                return
+              }
+            }
             Remove-Item -Recurse -Force -LiteralPath $resolved
           }
