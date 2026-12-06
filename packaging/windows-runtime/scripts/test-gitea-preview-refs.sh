@@ -15,8 +15,8 @@ PY
 
 tip=1111111111111111111111111111111111111111
 master=2222222222222222222222222222222222222222
-wire2=2eb50111d174e2d4a4ada23dc01bdfe90eb11bd3
-tag=refs/tags/compat/wire2-rollback-2
+wire2=d9c9bbb7e87844d1a1981440c10e453c6eda56a9
+tag=refs/tags/build/wire2-graphics-compat-1
 runtime_ref=refs/heads/intel-vm-suspend
 master_ref=refs/heads/master
 export GITHUB_REPOSITORY=reims-go/reims-vgpu GITHUB_SERVER_URL=https://example.test
@@ -27,7 +27,7 @@ git() {
     case $4 in
         refs/heads/intel-vm-suspend) printf '%s\t%s\n' "$tip" "$4" ;;
         refs/heads/master) printf '%s\t%s\n' "$master" "$4" ;;
-        refs/tags/compat/wire2-rollback-2)
+        refs/tags/build/wire2-graphics-compat-1)
             [[ -n "$direct" ]] || return 2
             printf '%s\t%s\n' "$direct" "$4"
             if [[ -n "$peeled" && ${5:-} == "$4^{}" ]]; then

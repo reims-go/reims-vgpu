@@ -19,7 +19,7 @@ Alpha 编号与挂起兼容判定见 [Alpha 运行时编号与挂起兼容性规
 
 队列的第三列可填写完整的 Reims vGPU 提交号，将补丁限定在该运行时。省略第三列时，所有运行时都会检查该补丁。
 
-wire-2 兼容运行时 `2eb50111` 固定 QEMU `e6d7cb7`。其构建补丁使 Meson 在宿主拒绝创建符号链接时将现有文件和目录复制到 `qemu-bundle`。常规运行时使用的 QEMU 已包含该修复。停止构建该兼容版本后即可移除此队列项。[上游提交及回归测试](https://github.com/steelbrain/qemu-reims-vgpu/commit/828402520c5a817383b48bd76418bd9e50859ce5)
+wire-2 兼容运行时 `d9c9bbb7` 固定 QEMU `e6d7cb7`。其构建补丁使 Meson 在宿主拒绝创建符号链接时将现有文件和目录复制到 `qemu-bundle`。常规运行时使用的 QEMU 已包含该修复。停止构建该兼容版本后即可移除此队列项。[上游提交及回归测试](https://github.com/steelbrain/qemu-reims-vgpu/commit/828402520c5a817383b48bd76418bd9e50859ce5)
 
 ---
 

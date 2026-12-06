@@ -2,13 +2,11 @@
 
 本规范用于 Windows 便携运行时的 Alpha 发布。主编号表示挂起兼容边界，`-pN` 表示同一主编号下的发布修订。
 
-## wire 2 回退测试包
+## wire 2 兼容组件
 
-从 wire 3 回退到 wire 2 时，先用原运行时恢复任何挂起状态并正常关闭客体。在 Gitea 的 `master` 上手动运行 `Windows Runtime Preview (Gitea)`，将 `runtime_commit` 设为 `2eb50111d174e2d4a4ada23dc01bdfe90eb11bd3`。构建会校验源码标签 `compat/wire2-rollback-2` 指向该提交，并生成独立挂起兼容编号 `2eb5011` 的测试包。
+Windows 统一运行时的默认图形栈使用当前维护线。旧版兼容组件固定到 `d9c9bbb7e87844d1a1981440c10e453c6eda56a9`，保留旧版显卡协议、驱动回退修复与 FileVault 预启动输入，并回移 OpenGL 数组纹理查询的 LOD 修复。
 
-该包在重新生成 OpenCore 时保留 VM 已配置的 FileVault 预启动键盘、指针驱动及其输入设置。
-
-解开工作流产物的 ZIP，在 Reims-Go 导入其中的 `reims-runtime-win-x64-2eb5011.tar.zst`，再冷启动虚拟机。
+需要重建组件时，在 Gitea 的 `master` 上手动运行 `Windows Runtime Preview (Gitea)`，将 `runtime_commit` 设置为上述完整提交。工作流验证源码标签 `build/wire2-graphics-compat-1`，输出用于统一打包的运行时、对应源码和校验文件。
 
 ## 编号规则
 
