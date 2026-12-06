@@ -37,19 +37,6 @@ $repositories = @{
     'metal2vulkan' = $Metal2VulkanRepo
 }
 
-function Read-PatchSeries {
-    $series = Join-Path $patchesDir 'series.txt'
-    foreach ($line in Get-Content -LiteralPath $series) {
-        $t = $line.Trim()
-        if (-not $t -or $t.StartsWith('#')) { continue }
-        $parts = $t -split '\s+'
-        if ($parts.Count -ne 2 -or -not $repositories.ContainsKey($parts[0])) {
-            throw "Bad line in patches/series.txt: '$line'"
-        }
-        [pscustomobject]@{ Target = $parts[0]; Name = $parts[1] }
-    }
-}
-
 $result = [ordered]@{ applied = @(); merged = @(); conflict = $null }
 function Save-Result {
     if ($ResultFile) {
@@ -57,7 +44,9 @@ function Save-Result {
     }
 }
 
-$series = @(Read-PatchSeries)
+$runtimeCommit = (& git -C $ReimsRepo rev-parse --verify HEAD)
+if ($LASTEXITCODE -ne 0) { throw "Cannot identify runtime checkout at $ReimsRepo" }
+$series = @(& (Join-Path $PSScriptRoot 'read-runtime-patch-series.ps1') -SeriesPath (Join-Path $patchesDir 'series.txt') -RuntimeCommit $runtimeCommit)
 if (-not $UtilRepo -and $series.Target -contains 'reims-util') {
     throw 'Pass -UtilRepo with a checkout at the reims-util revision pinned by reims-ctl.'
 }

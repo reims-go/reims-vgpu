@@ -192,13 +192,7 @@ $repositories = @{
     'reims-util'   = $utilTree
     'metal2vulkan' = $m2vTree
 }
-$series = @(foreach ($line in Get-Content -LiteralPath (Join-Path $patchesDir 'series.txt')) {
-    $t = $line.Trim()
-    if (-not $t -or $t.StartsWith('#')) { continue }
-    $parts = $t -split '\s+'
-    if ($parts.Count -ne 2 -or -not $repositories.ContainsKey($parts[0])) { throw "Bad line in patches/series.txt: '$line'" }
-    [pscustomobject]@{ Target = $parts[0]; Name = $parts[1] }
-})
+$series = @(& (Join-Path $PSScriptRoot 'read-runtime-patch-series.ps1') -SeriesPath (Join-Path $patchesDir 'series.txt') -RuntimeCommit $fullCommit)
 # PowerShell -File passes "a,b" as one string: accept both forms.
 $Patches = @($Patches | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 foreach ($n in $Patches) {
@@ -246,10 +240,8 @@ foreach ($targetName in $byTarget.Keys) {
     # object count between the upstream clone and the single-commit verify repo.
     $diffArgs = @('-C', $repo, '-c', 'core.autocrlf=false', 'diff', '--full-index')
     if ($paths.Count) { $diffArgs += '--'; $diffArgs += $paths }
-    # The mode on an "index" line is the file's, not the change's: the verify tree is extracted by
-    # tar on Windows, which keeps no executable bit, so a changed executable (a prebuilt kext) reads
-    # 100644 there and 100755 here. A change of mode has its own "old mode"/"new mode" lines, which
-    # stay compared.
+    # Ignore the file mode suffix on index lines across host filesystems. Real
+    # mode changes (old mode/new mode) stay part of the comparison.
     $indexMode = '(?m)^(index [0-9a-f]+\.\.[0-9a-f]+) [0-7]{6}$'
     $treeDiff = ((& git @diffArgs | Out-String).Replace("`r`n", "`n") -replace $indexMode, '$1').TrimEnd()
 
@@ -262,27 +254,13 @@ foreach ($targetName in $byTarget.Keys) {
         Invoke-Native 'git' @('-C', $verifyDir, 'config', 'core.autocrlf', 'false')
         Invoke-Native 'git' @('-C', $verifyDir, 'config', 'core.eol', 'lf')
         Invoke-Native 'git' @('-C', $verifyDir, 'config', 'core.filemode', 'false')
-        Write-Utf8 (Join-Path $verifyDir '.gitattributes') '* text eol=lf`n'
-        $tar = Join-Path $TempRoot ("patch-verify-" + [guid]::NewGuid() + '.tar')
-        Invoke-Native 'git' @('-C', $repo, 'archive', '--format=tar', '-o', $tar, $headRev)
-        Invoke-Native $tarExe @('-xf', $tar, '-C', $verifyDir)
-        Remove-Item -LiteralPath $tar -Force
-        # bsdtar expands the upstream LF bytes, but Windows text tools used
-        # during extraction must not decide the comparison's line endings.
-        foreach ($file in Get-ChildItem -LiteralPath $verifyDir -Recurse -File) {
-            if ($file.LinkType) { continue }
-            $bytes = [IO.File]::ReadAllBytes($file.FullName)
-            $text = [Text.Encoding]::UTF8.GetString($bytes)
-            if ($text.Contains([char]0)) { continue }
-            $lf = $text.Replace("`r`n", "`n")
-            if ($lf -cne $text) {
-                [IO.File]::WriteAllText($file.FullName, $lf, [Text.UTF8Encoding]::new($false))
-            }
-        }
-        Invoke-Native 'git' @('-C', $verifyDir, '-c', 'user.name=verify', '-c', 'user.email=verify@local', 'add', '-A')
-        Invoke-Native 'git' @('-C', $verifyDir, '-c', 'user.name=verify', '-c', 'user.email=verify@local', 'commit', '-q', '-m', 'base')
-        Invoke-Native 'git' @('-C', $verifyDir, 'add', '--renormalize', '.')
-        Invoke-Native 'git' @('-C', $verifyDir, '-c', 'user.name=verify', '-c', 'user.email=verify@local', 'commit', '-q', '--allow-empty', '-m', 'normalize-lf')
+        Invoke-Native 'git' @('-C', $verifyDir, 'config', 'core.symlinks', 'false')
+        # Read the pinned Git tree directly. Windows can check out symlinks as
+        # their target text without the privilege a tar extraction would need.
+        $objects = (& git -C $repo rev-parse --path-format=absolute --git-path objects).Trim()
+        if ($LASTEXITCODE -ne 0 -or !$objects) { throw "Cannot locate Git objects for $repo" }
+        Write-Utf8 (Join-Path $verifyDir '.git/objects/info/alternates') ($objects + [char]10)
+        Invoke-Native 'git' @('-C', $verifyDir, 'read-tree', '--reset', '-u', $headRev)
         foreach ($ps in $group) {
             $pf = Join-Path $patchesDir $ps.Name
             # .patch files may be checked out with CRLF on Windows. Keep the
