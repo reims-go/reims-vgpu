@@ -54,7 +54,6 @@ $outDir = Join-Path $BuildRoot 'releases'
 $env:PATH = "$env:REIMS_RUNTIME_RUSTUP_BIN;$env:PATH"
 $env:CARGO_HOME = $cargoHome
 $env:CARGO_INSTALL_ROOT = $cargoHome
-$env:CARGO_TARGET_DIR = (Join-Path $BuildRoot 't').Replace([char]92, [char]47)
 $env:RUSTUP_HOME = $env:REIMS_RUNTIME_RUSTUP_HOME
 $env:XDG_DATA_HOME = $dataHome
 $env:XDG_CACHE_HOME = $cacheHome
@@ -111,11 +110,14 @@ $env:MSYSTEM = 'CLANG64'
 $env:CHERE_INVOKING = '1'
 $env:MSYS2_PATH_TYPE = 'inherit'
 $env:REIMS_PREVIEW_RUNTIME_REPO = $runtimeRepo
+$env:REIMS_PREVIEW_TARGET_DIR = Join-Path $BuildRoot 't'
 $env:REIMS_PREVIEW_UTIL_REPO = $utilRepo
 $env:REIMS_PREVIEW_UTIL_PATCHED = if (git -C $utilRepo status --porcelain) { '1' } else { '0' }
 $build = @'
 set -euo pipefail
 cd "$(cygpath -u "$REIMS_PREVIEW_RUNTIME_REPO")"
+# The installer adds the dist pkg-config path to a colon-separated MSYS2 list.
+export CARGO_TARGET_DIR="$(cygpath -u "$REIMS_PREVIEW_TARGET_DIR")"
 bash scripts/install-ctl.sh --yes
 if [[ "$REIMS_PREVIEW_UTIL_PATCHED" == 1 ]]; then
     toolchain="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
