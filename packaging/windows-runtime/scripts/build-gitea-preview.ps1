@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][uri]$ServerUrl,
     [Parameter(Mandatory)][ValidatePattern('^reims-go/reims-vgpu$')][string]$Repository,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$RuntimeCommit,
-    [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$PackagingCommit
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$PackagingCommit,
+    [ValidatePattern('^[1-9][0-9]*-[1-9][0-9]*$')][string]$ResumeFrom
 )
 
 $ErrorActionPreference = 'Stop'
@@ -71,6 +72,67 @@ $gitConfigIndex++
 [Environment]::SetEnvironmentVariable("GIT_CONFIG_VALUE_$gitConfigIndex", 'false')
 $env:GIT_CONFIG_COUNT = [string]($gitConfigIndex + 1)
 
+function Invoke-PreviewPackaging([string]$InputRoot) {
+    $patchResult = Join-Path $InputRoot 'patches.json'
+    $patches = @((Get-Content -Raw -LiteralPath $patchResult | ConvertFrom-Json).applied)
+    # A preview starts a new suspend compatibility family until exact restore
+    # compatibility is verified with the project's normal approval process.
+    $id = $RuntimeCommit.Substring(0, 7)
+    $packageOptions = @{
+        ReimsRepo = (Join-Path $InputRoot 'runtime')
+        UtilRepo = (Join-Path $InputRoot 'reims-util')
+        Metal2VulkanRepo = (Join-Path $InputRoot 'metal2vulkan')
+        CargoHome = (Join-Path $InputRoot 'cargo')
+        QemuDir = (Join-Path $InputRoot 'data/reims-ctl/qemu/current')
+        Msys2 = $msys2
+        OutDir = $outDir
+        TempRoot = $BuildRoot
+        Channel = 'alpha'
+        ReleaseId = $id
+        SuspendCompatID = $id
+        PackagingCommit = $PackagingCommit
+        Patches = $patches
+        SkipSymbols = $true
+    }
+    # The existing pack and gate scripts check their native subprocess statuses.
+    $PSNativeCommandUseErrorActionPreference = $false
+    & (Join-Path $PSScriptRoot 'pack-runtime.ps1') @packageOptions
+
+    $gateOptions = @{
+        OutDir = $outDir
+        Commit = $id
+        RequireSlim = $true
+        RequiredCapability = 'vm-suspend'
+        RequiredSuspendCompatID = $id
+        RequiredPackagingCommit = $PackagingCommit
+        Zstd = $zstd
+        AppliedPatches = $patches
+        SkipSymbols = $true
+    }
+    & (Join-Path $PSScriptRoot 'check-runtime-alpha.ps1') @gateOptions
+}
+
+if ($ResumeFrom) {
+    $volume = [IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $BuildRoot).ProviderPath)
+    $previous = Join-Path $volume "rr$ResumeFrom"
+    $item = Get-Item -LiteralPath $previous -Force
+    if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $item.FullName -cne $previous -or $previous -ceq $BuildRoot) {
+        throw 'The retained Windows build directory is invalid'
+    }
+    if ((git -C (Join-Path $previous 'runtime') rev-parse HEAD) -cne $RuntimeCommit) {
+        throw 'The retained checkout was built from a different runtime commit'
+    }
+    $patchTree = 'HEAD:packaging/windows-runtime/patches'
+    if ((git -C (Join-Path $previous 'packaging') rev-parse $patchTree) -cne
+        (git -C $PSScriptRoot rev-parse $patchTree)) {
+        throw 'The retained checkout used a different patch queue'
+    }
+    Write-Host "Resuming packaging of $RuntimeCommit from $previous"
+    Invoke-PreviewPackaging $previous
+    return
+}
+
 Checkout-Commit $runtimeRepo "$server/$Repository.git" $RuntimeCommit
 git -C $runtimeRepo cat-file -e 'HEAD:reims-go-runtime.json'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -93,7 +155,6 @@ $patchArguments = @(
 )
 # The patch driver probes applicability via Git's deliberate exit status.
 & pwsh @patchArguments
-$patches = @((Get-Content -Raw -LiteralPath $patchResult | ConvertFrom-Json).applied)
 New-Item -ItemType Directory -Path $cargoHome | Out-Null
 
 if (git -C $metalRepo status --porcelain) {
@@ -142,38 +203,4 @@ fi
 '@
 & $bash --login -c $build
 
-# A preview starts a new suspend compatibility family until exact restore
-# compatibility is verified with the project's normal approval process.
-$id = $RuntimeCommit.Substring(0, 7)
-$packageOptions = @{
-    ReimsRepo = $runtimeRepo
-    UtilRepo = $utilRepo
-    Metal2VulkanRepo = $metalRepo
-    CargoHome = $cargoHome
-    QemuDir = (Join-Path $dataHome 'reims-ctl/qemu/current')
-    Msys2 = $msys2
-    OutDir = $outDir
-    TempRoot = $BuildRoot
-    Channel = 'alpha'
-    ReleaseId = $id
-    SuspendCompatID = $id
-    PackagingCommit = $PackagingCommit
-    Patches = $patches
-    SkipSymbols = $true
-}
-# The existing pack and gate scripts check their native subprocess statuses.
-$PSNativeCommandUseErrorActionPreference = $false
-& (Join-Path $PSScriptRoot 'pack-runtime.ps1') @packageOptions
-
-$gateOptions = @{
-    OutDir = $outDir
-    Commit = $id
-    RequireSlim = $true
-    RequiredCapability = 'vm-suspend'
-    RequiredSuspendCompatID = $id
-    RequiredPackagingCommit = $PackagingCommit
-    Zstd = $zstd
-    AppliedPatches = $patches
-    SkipSymbols = $true
-}
-& (Join-Path $PSScriptRoot 'check-runtime-alpha.ps1') @gateOptions
+Invoke-PreviewPackaging $BuildRoot

@@ -11,6 +11,10 @@ on:
         description: "Full Windows runtime commit (empty uses the current maintenance branch tip)"
         required: false
         type: string
+      resume_from:
+        description: "Retained Windows build run and attempt, for example 44-1"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -61,6 +65,7 @@ jobs:
     env:
       RUNTIME_COMMIT: ${{ needs.resolve.outputs.runtime }}
       PACKAGING_COMMIT: ${{ needs.resolve.outputs.packaging }}
+      RESUME_FROM: ${{ inputs.resume_from }}
     steps:
       - name: Allocate a short Windows build directory
         id: paths
@@ -101,6 +106,7 @@ jobs:
             RuntimeCommit = $env:RUNTIME_COMMIT
             PackagingCommit = $env:PACKAGING_COMMIT
           }
+          if ($env:RESUME_FROM) { $options.ResumeFrom = $env:RESUME_FROM }
           & $build @options
 
       - name: Upload the verified preview and matching sources
