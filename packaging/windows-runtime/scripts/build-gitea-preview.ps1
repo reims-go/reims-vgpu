@@ -125,7 +125,29 @@ if [[ "$REIMS_PREVIEW_UTIL_PATCHED" == 1 ]]; then
         --locked --force --root "$CARGO_HOME" --path "$(cygpath -u "$REIMS_PREVIEW_UTIL_REPO")"
 fi
 '@
-& $bash --login -c $build
+$gitConfigCount = $env:GIT_CONFIG_COUNT
+$metalCache = Join-Path (Split-Path -Parent $env:REIMS_RUNTIME_RUSTUP_HOME) 'source-cache/metal2vulkan.git'
+try {
+    if (Test-Path -LiteralPath $metalCache -PathType Container) {
+        $cachedType = & {
+            $PSNativeCommandUseErrorActionPreference = $false
+            git "--git-dir=$metalCache" cat-file -t $pins.Metal.Rev 2>$null
+        }
+        if ($cachedType -ceq 'commit') {
+            $cacheUrl = ([uri]::new((Resolve-Path -LiteralPath $metalCache).ProviderPath)).AbsoluteUri
+            # Match the full dependency URL so this overrides the organization mirror.
+            [Environment]::SetEnvironmentVariable("GIT_CONFIG_KEY_$gitConfigCount", "url.$cacheUrl.insteadOf")
+            [Environment]::SetEnvironmentVariable("GIT_CONFIG_VALUE_$gitConfigCount", $pins.Metal.Url)
+            $env:GIT_CONFIG_COUNT = [string]([int]$gitConfigCount + 1)
+            Write-Host "Using the runner Git cache for Metal2Vulkan $($pins.Metal.Rev)"
+        }
+    }
+    & $bash --login -c $build
+} finally {
+    [Environment]::SetEnvironmentVariable("GIT_CONFIG_KEY_$gitConfigCount", $null)
+    [Environment]::SetEnvironmentVariable("GIT_CONFIG_VALUE_$gitConfigCount", $null)
+    $env:GIT_CONFIG_COUNT = $gitConfigCount
+}
 
 # A preview starts a new suspend compatibility family until exact restore
 # compatibility is verified with the project's normal approval process.
