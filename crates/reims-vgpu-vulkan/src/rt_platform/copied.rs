@@ -2979,11 +2979,16 @@ mod tests {
         assert_eq!(counted(bytes_code), before + whole, "whole at its commit");
 
         let in_flight = InFlightDrops::new(&uses);
-        let third = || std::iter::once(2..3);
-        assert_eq!(copied.copy_in_use(third(), false).0, whole, "in flight");
+        let reads = Ranges::Known(std::iter::once(2 * CHUNK..3 * CHUNK).collect());
+        let third = || {
+            copied
+                .copy_in_use(reads.chunks(&Ranges::EMPTY, len), false, &reads)
+                .0
+        };
+        assert_eq!(third(), whole, "in flight");
         drop(in_flight);
-        assert_eq!(copied.copy_in_use(third(), false).0, whole, "after");
-        assert_eq!(copied.copy_in_use(third(), false).0, chunk, "its chunk");
+        assert_eq!(third(), whole, "after");
+        assert_eq!(third(), chunk, "its chunk");
     }
 
     /// A use that writes a buffer's bytes of a copy of unchanging pages, and reaches no other
