@@ -1049,13 +1049,8 @@ impl Kept {
             Use::Blitted => false,
             Use::Rendered | Use::BlittedInto => true,
         };
-        if matches!(how, Use::Blitted) {
-            if let Some(copied) = texture.copied() {
-                self.4.unknown_blit(copied, false);
-            }
-        } else {
-            self.4.add(texture.copied(), writes);
-        }
+        self.4
+            .texture_use(texture, writes, matches!(how, Use::Blitted));
     }
 
     /// Fails the command buffer with `Internal` (1), unless it was failed already: a dispatch of

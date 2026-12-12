@@ -353,7 +353,14 @@ older reims-ctl made does after an update of reims-ctl; an \
 image with none of them, as one of your own may be, stays as it is, which reims-ctl start warns \
 of: make it again here. A change of graphics with reims-ctl set or the interface's edit form makes it \
 again where the VM is stopped, and a start on VMware SVGA makes one without the drivers where the \
-image holds them. The new image presents the same Mac (its model, \
+image holds them. A start's renewal and a change of graphics keep a raw image of your own that \
+loads all of the drivers, in their order, with each of their files, replacing only those files, \
+so its other kexts, drivers and settings stay. An image they make new instead, raw or qcow2, is \
+kept: one in the VM's directory there as opencore.old.img or opencore.old.qcow2, in place of the \
+one an earlier renewal left there, and one elsewhere where it is. Another file at that name, or \
+the one left there changed since, stops them, and they say to move it. This command makes a new \
+image whatever the old one holds, and keeps no old one in the VM's directory. The new image \
+presents the same Mac (its model, \
 serial number, MLB, UUID and ROM, read from the old image's config.plist), so macOS sees no new \
 machine, and the VM keeps its OVMF variables, which hold its boot entries. Its boot selection, \
 OpenCore's picker, is carried over unless --boot-selection gives it; hidden, OpenCore boots \
@@ -2031,8 +2038,15 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
         let name = vm.name().to_string();
         let running = runtime::running(&vm);
         if !running {
-            match opencore::renew(&mut vm, None, &mut |p| println!("{name}: {p}")) {
+            match opencore::renew_keeping(&mut vm, None, &mut |p| println!("{name}: {p}")) {
                 Ok(s) => println!("{s}"),
+                // Where it would lose the old image: update-opencore would make it new keeping
+                // no old one.
+                Err(e) if e.is::<opencore::KeepsImage>() => eprintln!(
+                    "warning: {name}: its OpenCore image is made for other graphics, and a new one \
+                     isn't made: {e:#}; reims-ctl set {name} --graphics {} then makes it",
+                    a.graphics.as_deref().unwrap_or_default()
+                ),
                 Err(e) => {
                     let first =
                         reims_util::before_update_opencore(reims_util::stale_note().as_deref());

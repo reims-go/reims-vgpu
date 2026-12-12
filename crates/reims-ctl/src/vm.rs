@@ -20,13 +20,36 @@ pub const CONFIG_FILE: &str = "vm.toml";
 
 /// The settings an older reims-ctl wrote that this one reads past, and leaves out of a VM's next
 /// save ([`Vm::save`]): apple-gfx's video acceleration, HiDPI and refresh rate, and an x86-64
-/// VM's installer kind and SMC key, which settings held before 2026-10-12.
-pub(crate) const RETIRED: [&str; 5] = [
+/// VM's installer kind and SMC key, which settings held before 2026-10-12; and a VM's own QEMU,
+/// an x86-64 VM's own accelerator, CPU and option ROM, and the keeping of its OpenCore image as
+/// it was, which settings held from 2026-12-11 ([`RETIRED_PER_VM`]).
+pub(crate) const RETIRED: [&str; 10] = [
     "video_acceleration",
     "display.hidpi",
     "display.refresh",
     "q35.installer_kind",
     "q35.osk",
+    RETIRED_PER_VM[0],
+    RETIRED_PER_VM[1],
+    RETIRED_PER_VM[2],
+    RETIRED_PER_VM[3],
+    RETIRED_PER_VM[4],
+];
+
+/// The settings of a VM's own QEMU, accelerator, CPU, option ROM and OpenCore image that a
+/// reims-ctl of 2026-12-11 wrote: no VM chooses these. Each VM runs the QEMU, accelerator, CPU
+/// and ROM reims-ctl gives it, and a start keeps a raw OpenCore image of the user's own that
+/// loads the guest's kexts, replacing only their files, and keeps an image it makes new: one in
+/// the VM's directory there as [`crate::opencore::OLD_IMAGE`] or [`crate::opencore::OLD_QCOW2`],
+/// by its format, and one elsewhere where it is ([`crate::opencore::renew_keeping`]). A
+/// VM whose settings name any of them is told once, at the first run of a reims-ctl without
+/// them ([`crate::migrate`], migration 7).
+pub(crate) const RETIRED_PER_VM: [&str; 5] = [
+    "qemu",
+    "q35.accel",
+    "q35.cpu",
+    "q35.graphics_rom",
+    "q35.keep_opencore",
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1007,6 +1030,13 @@ pub struct Q35 {
     pub opencore: PathBuf,
     #[serde(default)]
     pub opencore_format: ImageFormat,
+    /// The SHA-256, in lowercase hex, of the image a renewal kept in the VM's directory when it
+    /// made the VM's image new, as [`crate::opencore::OLD_IMAGE`] or
+    /// [`crate::opencore::OLD_QCOW2`] by its format: the one file the next such renewal replaces,
+    /// or removes where it keeps an image of the other format, while its bytes are these
+    /// ([`crate::opencore::renew_keeping`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencore_kept: Option<String>,
     /// OVMF's code and variables (copies in the VM's directory).
     pub firmware_code: PathBuf,
     pub firmware_vars: PathBuf,
@@ -2286,6 +2316,7 @@ pub(crate) mod tests {
             q35: Some(Q35 {
                 opencore: "opencore.qcow2".into(),
                 opencore_format: ImageFormat::Qcow2,
+                opencore_kept: None,
                 firmware_code: "OVMF_CODE.fd".into(),
                 firmware_vars: "OVMF_VARS.fd".into(),
                 installer: Some("/isos/BaseSystem.img".into()),

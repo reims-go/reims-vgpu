@@ -167,11 +167,13 @@
 //! each completion of a
 //! command buffer whose uses of it can write it, before its completed handlers run or a waiter
 //! returns, the bytes the GPU changed in the copy are written into the pages where the CPU did not
-//! change them since, a byte both changed keeping the CPU's. A blit syncs only the byte ranges it
-//! reads or writes, rounded out to 4 KiB chunks, up to 16 ranges a copy and command buffer; every
-//! other use syncs the whole of the copy (`super::copied`, "By the bytes a blit reaches"). A
-//! Managed buffer's `didModifyRange:` over a copy, on a GPU where rt keeps a device copy, copies
-//! the range in as it is named (`super::copied`, "Named to a device copy"). The import's
+//! change them since, a byte both changed keeping the CPU's. A command buffer syncs the bytes its
+//! uses reach alone, rounded out to 4 KiB chunks, up to 16 ranges a copy: a blit's, a buffer's
+//! and a texture's over a buffer; a heap, a texture over a heap or over a buffer that went, a
+//! range past 16 and an escaped copy sync the whole of the copy (`super::copied`, "By the bytes
+//! each use reaches"). A Managed buffer's `didModifyRange:` over a copy, on a GPU where rt keeps a
+//! device copy, copies the range in as it is named (`super::copied`, "Named to a device copy").
+//! The import's
 //! deallocator runs as the copy goes, after the objects over it and every command buffer that
 //! used it are gone (`super::copied`, "Released"); rt frees the block once no buffer over it and
 //! no command buffer that used it remains. Counted
@@ -2908,8 +2910,10 @@ impl RtObj<RtBuffer> {
     /// bytes per row apart, its chroma plane from `planes[1]`'s, read by the surface's range and
     /// matrix `conversion` (rt's `Buffer::new_ycbcr_texture`). Of `RGB10A8_2P_XR10`, its colour
     /// words from `planes[0]` and its alpha bytes from `planes[1]`, `conversion` unread
-    /// ([`ycbcr_conversion`]). It lies over the first plane's bytes ([`Self::lies_under`]). Nil
-    /// where rt refuses it, counted under rt's kind.
+    /// ([`ycbcr_conversion`]). It lies over the first plane's bytes ([`Self::lies_under`]),
+    /// noted as over both planes (`RtTexture::set_two_plane`), so a command buffer's use of it
+    /// syncs every byte of the buffer in a copy (`super::copied`). Nil where rt refuses it,
+    /// counted under rt's kind.
     fn ycbcr_texture(
         &self,
         sel: &'static str,
@@ -2920,7 +2924,11 @@ impl RtObj<RtBuffer> {
         let over = |made: &rt::Buffer, d: &rt::TextureDescriptor, index: Option<u32>| {
             made.new_ycbcr_texture(d, index, planes, conversion)
         };
-        self.texture_made(sel, descriptor, planes[0], texture::STORAGE_BITS, over)
+        let texture = self.texture_made(sel, descriptor, planes[0], texture::STORAGE_BITS, over);
+        if let Some(tex) = &texture {
+            tex.set_two_plane();
+        }
+        texture
     }
 
     /// The texture `over` makes of the buffer's rt buffer, rt's descriptor and its index, lying
@@ -7382,5 +7390,98 @@ mod tests {
                 set.len()
             );
         }
+    }
+
+    /// On the GPU the test holds: a buffer pinned over 256 bytes of the second page of a copy of
+    /// two pages, their pointer refused, synchronized (`super::copied`'s `Used::buffer`), syncs
+    /// the 4 KiB chunk of its own bytes alone, compared once at the commit and once at the
+    /// completion, and leaves the bytes of the first page as they are in the copy and in the
+    /// pages; the pages are freed once the copy's release ran.
+    #[test]
+    fn a_pinned_sub_buffer_syncs_only_its_own_chunks_on_vulkan() {
+        use crate::core::num::ToUsize as _;
+        use crate::core::platform::blit::ResourceRef;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let queue = device.new_command_queue().expect("a command queue");
+        let page = device.facts().page_size;
+        let layout = Layout::from_size_align((2 * page).to_usize(), page.to_usize())
+            .expect("a two-page layout");
+        // SAFETY: the layout's size is not 0.
+        let memory = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!memory.is_null());
+        // SAFETY: the test's own memory, freed below once the copy's release ran.
+        unsafe { memory.write_bytes(0x11, (2 * page).to_usize()) };
+        let pages = HostPtr::from_ptr(memory);
+        let released = Arc::new(AtomicBool::new(false));
+        let release = Arc::clone(&released);
+        POINTER_REFUSED.set(true);
+        let known = import_known(
+            &device,
+            "sub-buffer scope test",
+            pages,
+            2 * page,
+            PagesAccess::Writable,
+            move || release.store(true, Ordering::Release),
+        );
+        POINTER_REFUSED.set(false);
+        let (block, _, at) = known.expect("an import known to the device");
+        let copy = block.contents.expect("rt's mapping of the copy");
+        let copy = HostPtr::from_ptr(copy.as_ptr());
+        let desc = BufferDesc {
+            length: 256,
+            pin_block: Some(block.id.get()),
+            ..pinned(at + page, 0, None)
+        };
+        let sub = device
+            .new_buffer(desc)
+            .expect("never a raise")
+            .expect("a sub-buffer pinned on page 1");
+        // Write into page 0 (outside `sub`) and page 1 (inside `sub`) on both CPU and copy.
+        // SAFETY: both offsets lie within the two-page allocations; no command buffer is in flight.
+        unsafe {
+            pages.as_ptr::<u8>().write_bytes(0x22, 64);
+            pages
+                .wrapping_add(page)
+                .as_ptr::<u8>()
+                .write_bytes(0x44, 64);
+            copy.wrapping_add(128).as_ptr::<u8>().write_bytes(0x33, 64);
+            copy.wrapping_add(page + 128)
+                .as_ptr::<u8>()
+                .write_bytes(0x55, 64);
+        }
+        // The bytes the syncs of copies whose GPU writes reach their pages went through.
+        let compared = super::super::copied::BYTES_CODES[0];
+        let before = counted(compared);
+        blit_and_wait(
+            &queue,
+            vec![BlitCmd::SynchronizeResource {
+                resource: Some(ResourceRef::Buffer(&sub)),
+            }],
+        );
+        assert_eq!(counted(compared), before + 2 * 4096, "one chunk, twice");
+        assert_eq!(read(copy, 64), [0x11; 64], "page 0 not copied in");
+        assert_eq!(
+            read(pages.wrapping_add(128), 64),
+            [0x11; 64],
+            "page 0 not merged back"
+        );
+        assert_eq!(
+            read(copy.wrapping_add(page), 64),
+            [0x44; 64],
+            "page 1 copied in"
+        );
+        assert_eq!(
+            read(pages.wrapping_add(page + 128), 64),
+            [0x55; 64],
+            "page 1 merged back"
+        );
+        drop(sub);
+        drop(device.known_blocks().forget(block.id));
+        let ran = || released.load(Ordering::Acquire);
+        assert!(waits_for(ran), "the copy's release ran");
+        // SAFETY: the copy's release ran: nothing reads or writes the pages since.
+        unsafe { std::alloc::dealloc(memory, layout) };
     }
 }
