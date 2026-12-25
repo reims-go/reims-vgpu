@@ -1,13 +1,13 @@
 # 运行时源码与依赖补丁
 
-便携运行时由本仓库的 [Preview CI](../../../.github/workflows/runtime-preview.yml) 构建，使用以下源码分支。
+便携运行时由自建 Gitea 的 [Windows Runtime Preview (Gitea)](../../../.gitea/workflows/windows-runtime-preview.yml) 构建，使用以下 Gitea 规范源码分支。
 
-| 组件 | 源码 | 维护范围 |
+| 组件 | 源码（Gitea 主站） | 维护范围 |
 | :--- | :--- | :--- |
-| Reims vGPU | [`reims-go/reims-vgpu`](https://github.com/reims-go/reims-vgpu/tree/intel-vm-suspend) | GPU 挂起重放、窗口和 CLI 兼容性修复 |
-| QEMU | [`reims-go/qemu-reims-vgpu`](https://github.com/reims-go/qemu-reims-vgpu/tree/intel-vm-suspend) | Windows WHPX、文件迁移和设备状态保存恢复 |
-| metal2vulkan | [`reims-go/metal2vulkan`](https://github.com/reims-go/metal2vulkan/tree/development) | Vulkan 渲染、附件反馈和 GPU 地址重放 |
-| reims-util | [`reims-go/reims-util`](https://github.com/reims-go/reims-util/tree/development) | OpenCore 和 macOS 安装介质，包括并发离线下载 |
+| Reims vGPU | [`reims-go/reims-vgpu`](https://git.lzgzxs.xyz/reims-go/reims-vgpu/src/branch/intel-vm-suspend)（分发镜像：[`reims-go/reims-vgpu`](https://github.com/reims-go/reims-vgpu)） | GPU 挂起重放、窗口和 CLI 兼容性修复 |
+| QEMU | [`reims-go/qemu-reims-vgpu`](https://git.lzgzxs.xyz/reims-go/qemu-reims-vgpu/src/branch/intel-vm-suspend) | Windows WHPX、文件迁移和设备状态保存恢复 |
+| metal2vulkan | [`reims-go/metal2vulkan`](https://git.lzgzxs.xyz/reims-go/metal2vulkan/src/branch/development) | Vulkan 渲染、附件反馈和 GPU 地址重放 |
+| reims-util | [`reims-go/reims-util`](https://git.lzgzxs.xyz/reims-go/reims-util/src/branch/development) | OpenCore 和 macOS 安装介质，包括并发离线下载 |
 
 Reims vGPU 用 `vendor/qemu` 固定 QEMU 提交，用 `Cargo.toml` 和 `Cargo.lock` 固定 metal2vulkan，用 `crates/reims-ctl/src/reims_util.rs` 固定 reims-util。CI 根据这些固定值检出依赖，在运行时清单和对应源码包中记录四个组件的仓库及实际提交。
 
@@ -44,5 +44,5 @@ wire-2 兼容运行时 `d9c9bbb7` 固定 QEMU `e6d7cb7`。其构建补丁使 Mes
 每日构建会跳过已合入的等价补丁，并在日志中报告。确认后按以下步骤清理。
 
 1. 删除 `patches/` 下对应的 `.patch` 文件，并同步更新 [`series.txt`](series.txt) 与本文件。
-2. 等待下一次定时构建，或在 Reims vGPU fork 手动触发 [Preview 工作流](https://github.com/reims-go/reims-vgpu/actions/workflows/runtime-preview.yml)。
+2. 在自建 Gitea 手动触发 [Windows Runtime Preview (Gitea)](https://git.lzgzxs.xyz/reims-go/reims-vgpu/actions)，校验通过后由独立发布器推送到 [`reims-go/reims-vgpu`](https://github.com/reims-go/reims-vgpu/releases)。
 3. 在真实宿主运行 [`smoke-runtime.ps1`](../scripts/smoke-runtime.ps1) 完成冒烟并人工确认后，将对应 Release 升级为 `stable`。

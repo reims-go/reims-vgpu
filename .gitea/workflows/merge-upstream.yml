@@ -1,0 +1,102 @@
+name: Merge upstream updates (Gitea)
+
+on:
+  schedule:
+    - cron: '37 2 * * *'
+  workflow_dispatch:
+    inputs:
+      sync_github:
+        description: 'Fast-forward sync updated maintenance branch to GitHub mirror'
+        type: boolean
+        default: false
+
+concurrency:
+  group: gitea-reims-vgpu-merge-upstream-intel-vm-suspend
+  cancel-in-progress: false
+
+env:
+  GITHUB_MIRROR_REPO: reims-go/reims-vgpu
+
+jobs:
+  sync:
+    runs-on: reims-linux-x64
+    timeout-minutes: 15
+    steps:
+      - name: Merge upstream into Gitea maintenance branch
+        shell: bash
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_SYNC_TOKEN || github.token }}
+          GH_SYNC_TOKEN: ${{ secrets.GITHUB_REIMS_VGPU_SYNC_TOKEN }}
+          SYNC_GITHUB: ${{ inputs.sync_github == true }}
+          TARGET_BRANCH: intel-vm-suspend
+          UPSTREAM_REPO: https://github.com/steelbrain/reims-vgpu.git
+          UPSTREAM_BRANCH: master
+          GIT_AUTHOR_NAME: YXC0915
+          GIT_AUTHOR_EMAIL: 62410385+yxc0915@users.noreply.github.com
+          GIT_COMMITTER_NAME: 'gitea-actions[bot]'
+          GIT_COMMITTER_EMAIL: 'bot@git.lzgzxs.xyz'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+
+          summary() {
+            printf '%s\n' "$1" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+
+          origin_url="${GITHUB_SERVER_URL%/}/${GITHUB_REPOSITORY}.git"
+          target_tip=$(git ls-remote --exit-code "$origin_url" "refs/heads/$TARGET_BRANCH" | awk '{print $1}')
+          upstream_tip=$(git ls-remote --exit-code "$UPSTREAM_REPO" "refs/heads/$UPSTREAM_BRANCH" | awk '{print $1}')
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          git init --bare --quiet "$work/sync.git"
+          cd "$work/sync.git"
+          git remote add origin "$origin_url"
+          git remote add upstream "$UPSTREAM_REPO"
+          git fetch --no-tags --refmap= origin "refs/heads/$TARGET_BRANCH:refs/remotes/origin/target"
+          git fetch --no-tags --refmap= upstream "refs/heads/$UPSTREAM_BRANCH:refs/remotes/upstream/source"
+
+          target=$(git rev-parse refs/remotes/origin/target)
+          source=$(git rev-parse refs/remotes/upstream/source)
+          merged="$target"
+          updated=false
+
+          if git merge-base --is-ancestor "$source" "$target"; then
+            summary "$TARGET_BRANCH ($target) already contains upstream commit $source."
+          elif git merge-base --is-ancestor "$target" "$source"; then
+            merged=$source
+            updated=true
+          elif tree=$(git merge-tree --write-tree "$target" "$source"); then
+            merged=$(git commit-tree "$tree" -p "$target" -p "$source" \
+              -m "Merge steelbrain/reims-vgpu:$UPSTREAM_BRANCH into $TARGET_BRANCH")
+            updated=true
+          else
+            result=$?
+            printf '%s\n' "$tree" | sed 's/^/  /'
+            if [[ "$result" != 1 ]]; then
+              exit "$result"
+            fi
+            echo "::warning::Upstream merge has conflicts. Maintenance branch was not updated."
+            summary "Skipped merging $source into $TARGET_BRANCH at $target due to conflicts."
+            exit 0
+          fi
+
+          if [[ "$updated" == true ]]; then
+            auth=$(printf 'x-access-token:%s' "$GITEA_TOKEN" | base64 -w0)
+            echo "::add-mask::$auth"
+            git -c "http.${GITHUB_SERVER_URL%/}/.extraheader=AUTHORIZATION: basic $auth" \
+              push origin "$merged:refs/heads/$TARGET_BRANCH"
+            summary "Merged upstream commit $source into Gitea $TARGET_BRANCH at $merged."
+          fi
+
+          if [[ "$SYNC_GITHUB" == true ]] && [[ -n "$GH_SYNC_TOKEN" ]]; then
+            gh_url="https://github.com/${GITHUB_MIRROR_REPO}.git"
+            gh_tip=$(git ls-remote "$gh_url" "refs/heads/$TARGET_BRANCH" | awk '{print $1}')
+            if [[ "$gh_tip" != "$merged" ]]; then
+              gh_auth=$(printf 'x-access-token:%s' "$GH_SYNC_TOKEN" | base64 -w0)
+              echo "::add-mask::$gh_auth"
+              git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $gh_auth" \
+                push "$gh_url" "$merged:refs/heads/$TARGET_BRANCH"
+              summary "Fast-forward synced $TARGET_BRANCH ($merged) to github.com/${GITHUB_MIRROR_REPO}."
+            fi
+          fi
