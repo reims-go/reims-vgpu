@@ -100,7 +100,7 @@ use crate::grab::ProgramKey;
 use crate::grab::{self, Grab};
 use crate::input::Guest;
 pub(crate) use crate::input::{At, ToHost};
-use crate::keys::{CAPS_LOCK, KeyEvent, Modifiers, USAGE_CAPS_LOCK};
+use crate::keys::{CAPS_LOCK, KeyEvent, KeyState, Modifiers, USAGE_CAPS_LOCK};
 use crate::scroll::POINTS_PER_LINE;
 
 /// What the window does after an event.
@@ -205,6 +205,109 @@ fn fixed(points: f64) -> i32 {
     }
 }
 
+/// An additional release shortcut, using USB key positions like SDL's keyboard path.
+#[derive(Debug)]
+pub(crate) struct ReleaseShortcut {
+    modifiers: Modifiers,
+    keys: Vec<u16>,
+    name: String,
+}
+
+impl ReleaseShortcut {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let parts = value.split('+').map(str::trim).map(str::to_ascii_uppercase);
+        let mut modifiers = Modifiers::default();
+        let mut keys = Vec::new();
+        let mut key_names = Vec::new();
+        for part in parts {
+            let held = match part.as_str() {
+                "CTRL" => &mut modifiers.control,
+                "ALT" => &mut modifiers.option,
+                "SHIFT" => &mut modifiers.shift,
+                "WIN" | "SUPER" => &mut modifiers.command,
+                _ => {
+                    let key = Self::parse_key(&part)?;
+                    if keys.len() == 3 || keys.contains(&key) {
+                        return None;
+                    }
+                    keys.push(key);
+                    key_names.push(part);
+                    continue;
+                }
+            };
+            if std::mem::replace(held, true) {
+                return None;
+            }
+        }
+        if modifiers == Modifiers::default() || keys.is_empty() {
+            return None;
+        }
+        let mut name = String::new();
+        for (held, label) in [
+            (modifiers.control, "Ctrl+"),
+            (modifiers.option, "Alt+"),
+            (modifiers.shift, "Shift+"),
+            (
+                modifiers.command,
+                if cfg!(windows) { "Win+" } else { "Super+" },
+            ),
+        ] {
+            if held {
+                name.push_str(label);
+            }
+        }
+        name.push_str(&key_names.join("+"));
+        Some(Self {
+            modifiers,
+            keys,
+            name,
+        })
+    }
+
+    fn parse_key(key_name: &str) -> Option<u16> {
+        let key = match key_name.as_bytes() {
+            [letter @ b'A'..=b'Z'] => u16::from(*letter - b'A') + 0x04,
+            [digit @ b'1'..=b'9'] => u16::from(*digit - b'1') + 0x1e,
+            [b'0'] => 0x27,
+            _ => {
+                let number = key_name.strip_prefix('F')?.parse::<u16>().ok()?;
+                if !matches!(
+                    key_name,
+                    "F1" | "F2"
+                        | "F3"
+                        | "F4"
+                        | "F5"
+                        | "F6"
+                        | "F7"
+                        | "F8"
+                        | "F9"
+                        | "F10"
+                        | "F11"
+                        | "F12"
+                ) {
+                    return None;
+                }
+                0x3a + number - 1
+            }
+        };
+        Some(key)
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether `usage` going down completes the shortcut, `keys` the keys already down.
+    fn pressed(&self, usage: u16, keys: &KeyState) -> bool {
+        self.keys.contains(&usage)
+            && self
+                .keys
+                .iter()
+                .all(|&key| key == usage || keys.is_held(key))
+            && self.modifiers == keys.held_modifiers()
+    }
+}
+
 /// One window's input decisions (the module doc).
 #[derive(Default)]
 pub(crate) struct Input {
@@ -212,6 +315,9 @@ pub(crate) struct Input {
     guest: Guest,
     /// Whether the window holds the keyboard grab.
     grab: Grab,
+    release_shortcut: Option<ReleaseShortcut>,
+    release_on_leave: bool,
+    left: bool,
     /// The keys held as the release chord last let the keyboard grab go, in the order they went
     /// down, until the window's line of the grab's letting go takes them ([`Self::take_chord`]).
     chord: Vec<u16>,
@@ -265,6 +371,60 @@ impl Input {
     pub(crate) fn staying_away_after_drops(mut self, on: bool) -> Input {
         self.guest = self.guest.staying_away_after_drops(on);
         self
+    }
+
+    /// Apply the launcher's SDL settings before the first focus event.
+    pub(crate) fn configured(mut self, settings: &crate::env::Settings) -> Input {
+        let shortcut = settings
+            .release_keys
+            .as_deref()
+            .and_then(ReleaseShortcut::parse);
+        if shortcut.is_none() && settings.release_keys.is_some() {
+            log::warn!("invalid input release shortcut, keeping the default chord");
+        }
+        if settings.capture_disabled {
+            self.grab.disable();
+        }
+        self.with_release_shortcut(shortcut)
+            .with_release_on_leave(settings.release_on_leave)
+    }
+
+    /// Sets an additional shortcut for releasing the input.
+    pub(crate) fn with_release_shortcut(self, release_shortcut: Option<ReleaseShortcut>) -> Input {
+        Input {
+            release_shortcut,
+            ..self
+        }
+    }
+
+    /// Releases the input when the mouse leaves the window. Nothing then locks the pointer, so it
+    /// can always leave.
+    pub(crate) fn with_release_on_leave(self, release_on_leave: bool) -> Input {
+        Input {
+            release_on_leave,
+            ..self
+        }
+    }
+
+    /// The mouse left the window: where the setting asks, every key and button held is lifted and
+    /// the shell has its keys until the mouse comes back or the window next gains the keyboard.
+    pub(crate) fn mouse_left(&mut self) -> Reaction {
+        if !self.release_on_leave || !self.focused || self.is_elsewhere() || !self.holds_keyboard()
+        {
+            return Reaction::default();
+        }
+        self.guest.let_go();
+        self.left = true;
+        self.release()
+    }
+
+    /// The mouse came back to the window: the grab its leaving released is held again.
+    pub(crate) fn mouse_entered(&mut self) -> Reaction {
+        let left = std::mem::take(&mut self.left);
+        Reaction {
+            held_changed: left && self.focused && self.grab.focus_gained(),
+            ..Reaction::default()
+        }
     }
 
     /// Whether a drag has gone past the image's edge.
@@ -340,12 +500,20 @@ impl Input {
     /// What the title ends with: the release chord while the window has the keyboard and holds
     /// its grab, or a game's lock holds the pointer, in the host's OS's names for its keys
     /// ([`grab::held_suffix`]); nothing otherwise.
-    pub(crate) fn title_suffix(&self) -> &'static str {
-        grab::held_suffix(
+    pub(crate) fn title_suffix(&self) -> std::borrow::Cow<'static, str> {
+        let suffix = grab::held_suffix(
             HOST_OS,
             self.focused && self.holds_keyboard(),
             self.guest.game.is_on(),
-        )
+        );
+        if !suffix.is_empty()
+            && let Some(shortcut) = &self.release_shortcut
+        {
+            return suffix
+                .replace(grab::chord_name(HOST_OS), shortcut.name())
+                .into();
+        }
+        suffix.into()
     }
 
     /// What to send, taken.
@@ -556,6 +724,17 @@ impl Input {
                 ..Reaction::default()
             };
         }
+        if !repeat
+            && (self.holds_keyboard() || self.guest.game.is_on())
+            && self
+                .release_shortcut
+                .as_ref()
+                .is_some_and(|chord| chord.pressed(usage, &self.guest.keys))
+        {
+            self.chord = self.guest.keys.held().to_vec();
+            self.chord.push(usage);
+            return self.release();
+        }
         if let Some(event) = self.guest.keys.key_down(usage, repeat) {
             if usage == USAGE_CAPS_LOCK {
                 CAPS_LOCK.pressed();
@@ -603,6 +782,7 @@ impl Input {
     /// ([`Grab::focus_gained`]), and the title names the chord where it does.
     pub(crate) fn focus_gained(&mut self) -> Reaction {
         self.focused = true;
+        self.left = false;
         #[cfg(any(target_os = "windows", test))]
         self.program_keys.clear();
         let regrab = self.grab.focus_gained();
@@ -725,6 +905,86 @@ mod tests {
             guest: Some((200, 100)),
             cursor: None,
         }
+    }
+
+    /// The person's own shortcut releases the grab as the chord does, its last key kept from the
+    /// guest and the rest lifted there; the title names it.
+    #[test]
+    fn a_custom_shortcut_releases_the_grab_and_keeps_its_last_key() {
+        let mut input =
+            focused().with_release_shortcut(ReleaseShortcut::parse(" shift + ctrl + f12 "));
+        assert!(input.title_suffix().contains("press Ctrl+Shift+F12 to"));
+        input.key(0xE0, true, false);
+        input.key(0xE1, true, false);
+        assert!(input.key(0x45, true, false).held_changed);
+        assert!(!input.holds_keyboard());
+        assert_eq!(input.title_suffix(), "");
+        assert_eq!(
+            input.take(),
+            vec![
+                ToHost::Key(KeyEvent::down(0xE0)),
+                ToHost::Key(KeyEvent::down(0xE1)),
+                ToHost::Key(KeyEvent::up(0xE1)),
+                ToHost::Key(KeyEvent::up(0xE0)),
+            ]
+        );
+        // Released, the shortcut is the guest's keys.
+        input.key(0xE0, true, false);
+        input.key(0xE1, true, false);
+        assert!(!input.key(0x45, true, false).held_changed);
+        assert_eq!(input.take().len(), 3);
+        input.focus_gained();
+        assert!(input.holds_keyboard());
+    }
+
+    #[test]
+    fn a_custom_shortcut_can_hold_two_regular_keys() {
+        let mut input = focused().with_release_shortcut(ReleaseShortcut::parse("Ctrl+A+Z"));
+        assert!(!input.key(0xE0, true, false).held_changed);
+        assert!(!input.key(0x04, true, false).held_changed);
+        assert!(input.key(0x1D, true, false).held_changed);
+    }
+
+    #[test]
+    fn an_invalid_shortcut_keeps_the_default() {
+        for value in [
+            "",
+            "F12",
+            "Ctrl+Shift",
+            "Ctrl+Ctrl+F12",
+            "Ctrl+F13",
+            "Ctrl+F01",
+        ] {
+            assert!(ReleaseShortcut::parse(value).is_none(), "{value:?}");
+        }
+    }
+
+    /// With the setting on, the mouse leaving the window lifts what is held and releases the grab
+    /// until it comes back; the release chord's own release outlasts a visit elsewhere.
+    #[test]
+    fn the_mouse_leaving_releases_the_grab_until_it_returns_when_enabled() {
+        for enabled in [false, true] {
+            let mut input = focused().with_release_on_leave(enabled);
+            input.button_down(BUTTON_LEFT, &at((10.0, 10.0)));
+            input.key(0x04, true, false);
+            input.take();
+            assert_eq!(input.mouse_left().held_changed, enabled);
+            assert_eq!(input.holds_keyboard(), !enabled);
+            let sent = input.take();
+            assert_eq!(sent.contains(&ToHost::Key(KeyEvent::up(0x04))), enabled);
+            assert_eq!(
+                sent.iter()
+                    .any(|event| matches!(event, ToHost::Pointer(PointerAt { buttons: 0, .. }))),
+                enabled
+            );
+            assert_eq!(input.mouse_entered().held_changed, enabled);
+            assert!(input.holds_keyboard());
+        }
+        let mut input = focused().with_release_on_leave(true);
+        input.release();
+        assert!(!input.mouse_left().held_changed);
+        assert!(!input.mouse_entered().held_changed);
+        assert!(!input.holds_keyboard());
     }
 
     /// An input whose window has the keyboard.

@@ -502,7 +502,11 @@ impl Shell {
                 // SDL's cursor is the process's: another window may have hidden it.
                 self.over_image = false;
                 self.refresh_cursor();
-                false
+                if kind == SDL_EVENT_WINDOW_MOUSE_LEAVE.0 {
+                    self.input.mouse_left().held_changed
+                } else {
+                    self.input.mouse_entered().held_changed
+                }
             }
             _ => os::input_event(self, kind, event),
         };

@@ -313,7 +313,10 @@ pub(in crate::native) fn open_for(
     window.surface().set_target(Target(sdl));
     window.surface().set_visible(true);
     log::debug!("window {:?} on screen {}", window.title(), display.0);
-    let callbacks = window.callbacks();
+    let settings = crate::env::settings();
+    let callbacks = window
+        .callbacks()
+        .filter(|_| !settings.capture_disabled && !settings.release_on_leave);
     Some(Opened {
         sdl,
         asked: size,
@@ -323,6 +326,7 @@ pub(in crate::native) fn open_for(
                 .and_then(|callbacks| callbacks.beyond.clone()),
             callbacks.and_then(|callbacks| callbacks.motion),
         )
+        .configured(settings)
         .staying_away_after_drops(!warps),
         state: State {
             #[cfg(target_os = "linux")]

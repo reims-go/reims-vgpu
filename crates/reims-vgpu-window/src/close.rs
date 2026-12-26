@@ -4,6 +4,8 @@
 //! shutdown request with the power-off action, which the guest is not asked about). So the window
 //! asks first, in a question of the host OS's own over the window ([`QUESTION`], [`DETAIL`]), with
 //! two answers: [`CANCEL`], the default, keeps the VM running, and [`TURN_OFF`] tells the host.
+//! A Windows VM started by Reims-Go can hand the question to its client
+//! instead. The client then handles the chosen action.
 //!
 //! **When it asks** ([`Asks::request`]): only where the host would hear of the close, while the
 //! window lives (the display's release takes the host's callbacks back) and the host gave a close
@@ -400,6 +402,9 @@ pub(crate) enum Answer {
     Cancel,
     /// No question could show: nothing happens, as for Cancel, and the OS's side logs why.
     Unshown,
+    /// Reims-Go's dialog handles the close.
+    #[cfg(target_os = "windows")]
+    Delegated,
 }
 
 /// The process's questions: whether one is open, and whether the person has chosen Turn Off.
@@ -479,6 +484,8 @@ pub(crate) fn answered(answer: Answer) -> Step {
         }
         (Answer::Cancel, Step::Resume) => "the person chose Resume: the host runs the VM again",
         (Answer::Cancel, _) => "the close is cancelled, or its window ended: the host is not told",
+        #[cfg(target_os = "windows")]
+        (Answer::Delegated, _) => "Reims-Go handles the close request",
         (Answer::Unshown, _) => "no question showed: the host is not told, and the VM runs on",
     };
     log::info!("{said}");
@@ -519,6 +526,14 @@ mod tests {
             Step::Nothing
         );
         assert_eq!(unshown.request(true, Topic::TurnOff), Step::Ask);
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                unshown.answered(Answer::Delegated, Topic::TurnOff),
+                Step::Nothing
+            );
+            assert_eq!(unshown.request(true, Topic::TurnOff), Step::Ask);
+        }
     }
 
     /// While the VM is being saved nothing tells the host: a close says so, a Turn Off asked

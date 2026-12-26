@@ -143,8 +143,12 @@ pub(crate) fn drop_target_remove(sdl: *mut SDL_Window) {
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::io::Write;
+use std::net::{SocketAddr, TcpStream};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::time::Duration;
 
 use sdl3_sys::everything::{
     MSG, SDL_DisplayID, SDL_GetDisplayProperties, SDL_GetPointerProperty, SDL_GetWindowFlags,
@@ -189,6 +193,242 @@ use crate::sdl::units::{self, Edge, Units};
 
 /// The OS whose names the title gives the release chord's keys: Ctrl+Alt+Win (the module doc).
 pub(super) const HOST_OS: HostOs = HostOs::Windows;
+
+/// Asks the Reims-Go desktop instance that started this VM to show its
+/// close dialog. A failed handoff leaves the system dialog available.
+pub(super) fn request_client_close() -> bool {
+    let Some(executable) = std::env::var_os("REIMS_GO_VM_CLOSE_EXE") else {
+        return false;
+    };
+    let Ok(name) = std::env::var("REIMS_GO_VM_CLOSE_NAME") else {
+        return false;
+    };
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    if name.is_empty() || executable.is_empty() {
+        return false;
+    }
+    match std::process::Command::new(executable)
+        .arg(format!("--close-vm={name}"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+    {
+        Ok(status) if status.success() => return true,
+        Ok(status) => log::warn!("Reims-Go close request exited with {status}"),
+        Err(error) => log::warn!("could not ask Reims-Go to close the VM: {error}"),
+    }
+    false
+}
+
+/// WM_CHAR.
+const WM_CHAR: u32 = 0x0102;
+/// WM_UNICHAR.
+const WM_UNICHAR: u32 = 0x0109;
+/// WM_IME_CHAR.
+const WM_IME_CHAR: u32 = 0x0286;
+/// UNICODE_NOCHAR.
+const UNICODE_NOCHAR: usize = 0xFFFF;
+/// VK_PROCESSKEY (host IME intercepted key).
+const VK_PROCESSKEY: u16 = 0x00E5;
+/// VK_PACKET (SendInput with KEYEVENTF_UNICODE).
+const VK_PACKET: u16 = 0x00E7;
+
+/// Non-blocking channel carrying UTF-16 code units from the SDL UI thread to the HTTP forwarder.
+static UNICODE_TX: OnceLock<SyncSender<u16>> = OnceLock::new();
+
+thread_local! {
+    /// Whether the most recent WM_KEYDOWN was unmapped (VK_PACKET or VK_PROCESSKEY).
+    static LAST_KEY_UNMAPPED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Reads the loopback HTTP endpoint set by the Reims-Go input bridge.
+fn parse_loopback_input_url(raw: &str) -> Option<(SocketAddr, String)> {
+    let rest = raw.trim().strip_prefix("http://127.0.0.1:")?;
+    let (port_str, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/v1/host-text"),
+    };
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 || path.contains(['\r', '\n', ' ']) {
+        return None;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    Some((addr, path.to_owned()))
+}
+
+/// Enables text forwarding on SDL's UI thread when REIMS_GO_INPUT_URL and
+/// REIMS_GO_INPUT_TOKEN are set, forwarding non-keyboard WM_CHAR / WM_UNICHAR /
+/// WM_IME_CHAR text (remote IMEs, dictation, host IME commits) to the local host bridge.
+fn start_unicode_forwarder() {
+    let Ok(url) = std::env::var("REIMS_GO_INPUT_URL") else {
+        return;
+    };
+    let Ok(token) = std::env::var("REIMS_GO_INPUT_TOKEN") else {
+        return;
+    };
+    if token.is_empty() || token.contains(['\r', '\n']) {
+        return;
+    }
+    let Some((addr, path)) = parse_loopback_input_url(&url) else {
+        log::warn!(target: "reims_vgpu_window", "ignoring non-loopback REIMS_GO_INPUT_URL");
+        return;
+    };
+    let (tx, rx) = mpsc::sync_channel::<u16>(512);
+    if UNICODE_TX.get().is_some() {
+        return;
+    }
+    match std::thread::Builder::new()
+        .name("reims-vgpu.ime".into())
+        .spawn(move || forward_unicode_loop(rx, addr, path, token))
+    {
+        Ok(_) => {
+            if UNICODE_TX.set(tx).is_err() {
+                log::warn!("Unicode bridge already started");
+            }
+        }
+        Err(error) => log::warn!("could not start Unicode bridge: {error}"),
+    }
+}
+
+/// Enqueues a UTF-16 code unit without blocking the Win32 message loop.
+fn enqueue_utf16(unit: u16) {
+    if unit != 0
+        && let Some(tx) = UNICODE_TX.get()
+    {
+        if let Err(error) = tx.try_send(unit) {
+            log::warn!("could not queue Unicode input: {error}");
+        }
+    }
+}
+
+/// Forwards non-physical WM_CHAR / WM_UNICHAR / WM_IME_CHAR events to the local
+/// input bridge while leaving physical keyboard events to SDL.
+fn forward_unicode_message(msg: &WinMsg) -> bool {
+    match msg.message {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = (msg.wParam & 0xFFFF) as u16;
+            LAST_KEY_UNMAPPED.set(vk == VK_PACKET || vk == VK_PROCESSKEY);
+            true
+        }
+        WM_CHAR => {
+            let unit = (msg.wParam & 0xFFFF) as u16;
+            let scan_code = (msg.lParam.cast_unsigned() >> 16) & 0xFF;
+            // Any WM_CHAR carrying a hardware scan code came from TranslateMessage on
+            // a physical WM_KEYDOWN that SDL already forwarded as a USB HID key.
+            // Never compare msg.time against WM_KEYDOWN.time: TranslateMessage stamps
+            // WM_CHAR with the current GetTickCount(), not the keydown's time.
+            let non_physical =
+                scan_code == 0 && (LAST_KEY_UNMAPPED.get() || unit >= 0x80 || msg.lParam == 0);
+            if non_physical && (unit >= 0x20 || unit == 0x0D || unit == 0x09) {
+                enqueue_utf16(unit);
+                return false;
+            }
+            true
+        }
+        WM_IME_CHAR => {
+            let unit = (msg.wParam & 0xFFFF) as u16;
+            if unit >= 0x20 || unit == 0x0D || unit == 0x09 {
+                enqueue_utf16(unit);
+                return false;
+            }
+            true
+        }
+        WM_UNICHAR => {
+            if msg.wParam != UNICODE_NOCHAR
+                && let Ok(code) = u32::try_from(msg.wParam)
+                && let Some(ch) = char::from_u32(code)
+                && (ch >= ' ' || ch == '\r' || ch == '\t')
+            {
+                let mut pair = [0u16; 2];
+                for &mut u in ch.encode_utf16(&mut pair) {
+                    enqueue_utf16(u);
+                }
+                return false;
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Decodes UTF-16 code units, coalesces bursts, and POSTs UTF-8 text to the loopback bridge.
+fn forward_unicode_loop(rx: mpsc::Receiver<u16>, addr: SocketAddr, path: String, token: String) {
+    let mut units: Vec<u16> = Vec::with_capacity(64);
+    loop {
+        let first = match rx.recv() {
+            Ok(u) => u,
+            Err(_) => return,
+        };
+        units.clear();
+        units.push(first);
+        if first != 0x0D {
+            while units.len() < 128
+                || (units.len() == 128 && (0xd800..=0xdbff).contains(&units[127]))
+            {
+                match rx.recv_timeout(Duration::from_millis(35)) {
+                    Ok(u) => {
+                        units.push(u);
+                        if u == 0x0D {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+        let text: String = char::decode_utf16(units.iter().copied())
+            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .map(|c| if c == '\r' { '\n' } else { c })
+            .collect();
+        if !text.is_empty() {
+            if let Err(error) = post_loopback_text(addr, &path, &token, &text) {
+                log::warn!("could not forward Unicode input: {error}");
+            }
+        }
+    }
+}
+
+/// Sends a minimal HTTP/1.1 POST with UTF-8 text to the local host bridge.
+fn post_loopback_text(
+    addr: SocketAddr,
+    path: &str,
+    token: &str,
+    text: &str,
+) -> std::io::Result<()> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
+    stream.set_write_timeout(Some(Duration::from_millis(500)))?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        text.len()
+    );
+    stream.write_all(req.as_bytes())?;
+    stream.write_all(text.as_bytes())
+}
+
+#[cfg(test)]
+#[test]
+fn unicode_bridge_leaves_physical_keys_to_sdl() {
+    // SAFETY: a MSG is plain data. The handler reads only the three fields set below.
+    let mut msg: WinMsg = unsafe { std::mem::zeroed() };
+    let mut pass = |message, value, flags| {
+        msg.message = message;
+        msg.wParam = value;
+        msg.lParam = flags;
+        forward_unicode_message(&msg)
+    };
+    assert!(pass(WM_KEYDOWN, 65, 1));
+    assert!(pass(WM_CHAR, 65, 0x1e0001));
+    assert!(pass(WM_CHAR, 65, 1));
+    for key in [VK_PROCESSKEY, VK_PACKET] {
+        assert!(pass(WM_KEYDOWN, usize::from(key), 1));
+        assert!(!pass(WM_CHAR, 65, 1));
+        assert!(pass(WM_CHAR, 65, 0x1e0001));
+    }
+    assert!(!pass(WM_IME_CHAR, 0x4e2d, 1));
+    assert!(!pass(WM_UNICHAR, 0x1f600, 0));
+    assert!(pass(WM_UNICHAR, UNICODE_NOCHAR, 0));
+}
 
 /// The GPU the compositor composites SDL's window on: none known on Windows (the module doc).
 ///
@@ -416,6 +656,7 @@ unsafe fn has_input_context(hwnd: HWND) -> bool {
 /// Sets SDL's hook of the UI thread's window messages (the module doc, "Modal loops"), as SDL's
 /// video starts on it.
 pub(super) fn hook_messages() {
+    start_unicode_forwarder();
     // SAFETY: SDL's video runs on this thread; the hook is a function, with no data of its own.
     unsafe { SDL_SetWindowsMessageHook(Some(message_hook), null_mut()) };
 }
@@ -424,7 +665,7 @@ pub(super) fn hook_messages() {
 /// on the UI thread: each message SDL takes from the thread's queue, and each a window gets as a
 /// modal loop starts and while it runs. A loop's start has the window's input lift what it holds,
 /// a drag of a window that keeps a shape is made whole steps of it ([`shape_drag`]), and a key a
-/// program made is told; SDL handles every message as it would without the hook.
+/// program made is told; only text handed to Reims-Go is consumed here.
 unsafe extern "C" fn message_hook(_userdata: *mut c_void, msg: *mut MSG) -> bool {
     // SAFETY: SDL hands a Win32 MSG, which sdl3-sys leaves opaque without a windows-sys feature
     // of its own (it has none for this windows-sys): windows-sys's is the same C struct.
@@ -443,7 +684,7 @@ unsafe extern "C" fn message_hook(_userdata: *mut c_void, msg: *mut MSG) -> bool
     {
         super::sdl_thread::sdl::program_key(msg.hwnd, key);
     }
-    true
+    UNICODE_TX.get().is_none() || forward_unicode_message(msg)
 }
 
 /// Where Windows says the message this thread handles came from; `None` where the call fails.

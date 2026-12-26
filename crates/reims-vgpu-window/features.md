@@ -1549,7 +1549,11 @@ runtime's own device. The switches above apply, and `resolution=` too.
   shortcuts back until the window next gains the keyboard, Alt+F4 then
   closing the window on Windows; the title names the chord while the grab
   holds the window's keyboard or a game's lock holds the pointer. The
-  window's end lets the grab go. A VM or a picture that stands, for whatever
+  window's end lets the grab go. REIMS_VGPU_WINDOW_RELEASE_KEYS or the
+  capture plugin can add a chord such as Ctrl+Shift+F12. Its final key
+  stays on the host. Release on leave lifts held keys and buttons until
+  re-entry. REIMS_VGPU_WINDOW_CAPTURE=0 leaves the keyboard and pointer free.
+  A VM or a picture that stands, for whatever
   the title says of it (its GPU lost, no room on the host's disk, a save, a
   hypervisor that gave up on it, a restart that waits for the GPU, a window
   with no surface), lets it go too, and a game's lock with it, until it goes
@@ -1634,7 +1638,9 @@ runtime's own device. The switches above apply, and `resolution=` too.
   own X11 dialog. zenity's question is a window of another process, which
   the window does not own, so the display's end (the guest's own
   shutdown, the host's stop) ends it, as Cancel, and QEMU's own death
-  ends it too: none stays on the screen after the VM. On Windows the
+  ends it too: none stays on the screen after the VM. On Windows a normal
+  close can go to Reims-Go for confirmation. A successful handoff leaves
+  the VM running for the client to handle. If unavailable, Windows shows the
   system's message box, which the window owns, its OK named Turn Off,
   left of Cancel; the display's end ends it as Cancel too. Turn Off asks
   the host to end the VM; Cancel, or the question dismissed, leaves the

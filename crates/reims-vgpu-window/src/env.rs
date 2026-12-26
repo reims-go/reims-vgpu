@@ -43,11 +43,24 @@ const OLD_HOST_DROP_URL_VAR: &str = "REIMS_VGPU_WINDOW_HOST_DROP_URL";
 /// The drag-out exchange's variable.
 pub const DRAG_OUT_DIR_VAR: &str = "REIMS_VGPU_WINDOW_DRAG_OUT_DIR";
 
+/// The extra release shortcut for Windows and Linux SDL windows.
+pub const RELEASE_KEYS_VAR: &str = "REIMS_VGPU_WINDOW_RELEASE_KEYS";
+/// The same shortcut supplied through the Reims-Go capture shortcut plugin.
+const PLUGIN_RELEASE_KEYS_VAR: &str = "REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_KEYS";
+/// The plugin's switch for releasing input when the mouse leaves the window.
+const PLUGIN_RELEASE_ON_LEAVE_VAR: &str = "REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_RELEASE_ON_LEAVE";
+
 /// What the variables say.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     /// Borderless windows that fill their screens.
     pub borderless: bool,
+    /// Disable the SDL keyboard grab and pointer locks.
+    pub capture_disabled: bool,
+    /// Additional SDL release chord.
+    pub release_keys: Option<String>,
+    /// Release the SDL keyboard when the pointer leaves.
+    pub release_on_leave: bool,
     /// The host screen of each display, by port; empty when unset.
     pub screens: Vec<usize>,
     /// The one refresh rate each display offers, in thousandths of a hertz; `None` when unset.
@@ -185,6 +198,15 @@ pub fn settings() -> &'static Settings {
             );
         }
         Settings {
+            capture_disabled: var("REIMS_VGPU_WINDOW_CAPTURE").is_some_and(|value| {
+                ["0", "false", "no", "off"]
+                    .iter()
+                    .any(|off| value.trim().eq_ignore_ascii_case(off))
+            }),
+            release_keys: var(RELEASE_KEYS_VAR).or_else(|| var(PLUGIN_RELEASE_KEYS_VAR)),
+            release_on_leave: var(PLUGIN_RELEASE_ON_LEAVE_VAR)
+                .as_deref()
+                .is_some_and(parse_switch),
             drag_out_dir,
             refresh_mhz: parse_refresh_rate(var(REFRESH_RATE_VAR).as_deref()),
             host_drag_token: host_drag_token(drag_token.as_deref()),

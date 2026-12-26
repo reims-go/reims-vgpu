@@ -220,6 +220,8 @@ pub fn pointer_outside_image(dragging: bool) -> bool {
 pub struct Grab {
     /// The release chord gave the shell its keys, until the window next gains the keyboard.
     released: bool,
+    /// The launcher left the host in charge of the keyboard.
+    disabled: bool,
     /// The VM or its picture stands ([`Grab::stands`]).
     stands: bool,
 }
@@ -234,7 +236,7 @@ impl Grab {
     /// release chord, and not while the VM or its picture stands (the module doc). The OS holds it
     /// only while the window has the keyboard.
     pub fn holds_keyboard(&self, host: HostOs) -> bool {
-        host.grabs_the_keyboard() && !self.released && !self.stands
+        !self.disabled && host.grabs_the_keyboard() && !self.released && !self.stands
     }
 
     /// The VM or its picture stands (`stands`), or goes on: the grab is let go meanwhile, and a
@@ -255,6 +257,12 @@ impl Grab {
     /// releases the grab ([`Grab::release`]) and ends the lock.
     pub fn release_chord(&self, held: Modifiers, host: HostOs, locked: bool) -> bool {
         held.control && held.option && held.command && (self.holds_keyboard(host) || locked)
+    }
+
+    /// Leave the host shortcuts available across focus changes.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pub(crate) fn disable(&mut self) {
+        self.disabled = true;
     }
 
     /// The release chord: the shell has its keys until the window next gains the keyboard.

@@ -164,7 +164,13 @@ pub(super) fn ask(id: u64, parent: *mut SDL_Window, ids: Vec<u64>, unshown: fn(u
         #[cfg(target_os = "linux")]
         let answer = zenity(OsStr::new("zenity"), id);
         #[cfg(target_os = "windows")]
-        let answer = super::super::windows::ask_in_a_message_box(owner, id);
+        let answer = if crate::close::topic() == crate::close::Topic::TurnOff
+            && super::super::windows::request_client_close()
+        {
+            Some(Answer::Delegated)
+        } else {
+            super::super::windows::ask_in_a_message_box(owner, id)
+        };
         let ended = DIALOGS.lock().done(id);
         super::ui::post(move || match (ended, answer) {
             (true, _) => super::sdl::finish(id, &ids, Answer::Cancel),
