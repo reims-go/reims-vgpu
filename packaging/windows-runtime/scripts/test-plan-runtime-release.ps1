@@ -105,6 +105,11 @@ try {
     $unverified = Write-Commit $source 'docs/build.md' 'unverified change'
     $unverifiedBase = Test-Git $source @('rev-parse', '--short=7', $unverified)
     Assert-Version (Plan $unverified $pack) $unverifiedBase $unverifiedBase
+    # Even a compatibility approval cannot preserve a family across the stage-one inputs.
+    Add-Published $unverifiedBase $unverified $pack $unverifiedBase
+    $stage = Write-Commit $source 'reims-go-runtime.json' '{"capabilities":["display-fixed-mode"]}' (Approval "runtime-$unverifiedBase" $pack)
+    $stageBase = Test-Git $source @('rev-parse', '--short=7', $stage)
+    Assert-Version (Plan $stage $pack) $stageBase $stageBase
     Write-Host 'PASS Alpha family selection, exact-source deduplication, and suspend input guards'
 } finally {
     if (Test-Path -LiteralPath $fixture) {

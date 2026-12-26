@@ -22,10 +22,20 @@ param(
     [string]$ArchivePath,
     [string]$Sha256File = '',
     [string]$TempRoot = 'D:\Build\Temp',
-    [string]$ReportOut = ''
+    [string]$ReportOut = '',
+    # PowerShell 7. Inspect a running VM without changing its state.
+    [string]$LiveConfigDir = '',
+    [string]$LiveVm = ''
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ([bool]$LiveVm -ne [bool]$LiveConfigDir) {
+    throw 'Supply -LiveVm and -LiveConfigDir together'
+}
+if ($LiveVm -and $PSVersionTable.PSVersion.Major -lt 7) {
+    throw 'Live QMP inspection needs PowerShell 7'
+}
 
 if (-not (Test-Path -LiteralPath $ArchivePath)) {
     throw "Archive not found: $ArchivePath"
@@ -125,6 +135,8 @@ try {
         'XDG_CACHE_HOME'  = (Join-Path $dataDir 'cache')
         'TEMP'            = (Join-Path $dataDir 'tmp')
         'TMP'             = (Join-Path $dataDir 'tmp')
+        'REIMS_CTL_CONFIG_DIR' = (Join-Path $dataDir 'config')
+        'REIMS_CTL_DATA_DIR' = (Join-Path $dataDir 'data')
         'REIMS_CTL_QEMU'  = (Join-Path $rootDir 'qemu')
         'PATH'            = "$($env:SystemRoot)\System32;$($env:SystemRoot)"
     }
@@ -133,7 +145,12 @@ try {
     function Invoke-CleanCtl([string[]]$ctlArgs) {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = (Join-Path $rootDir 'bin\reims-ctl.exe')
-        $psi.Arguments = ($ctlArgs -join ' ')
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
+            foreach ($arg in $ctlArgs) { $psi.ArgumentList.Add($arg) }
+        } else {
+            # Only the fixed doctor and list arguments reach Windows PowerShell.
+            $psi.Arguments = ($ctlArgs -join ' ')
+        }
         $psi.UseShellExecute = $false
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
@@ -142,17 +159,64 @@ try {
             $psi.EnvironmentVariables[$k] = $cleanEnv[$k]
         }
         $proc = [System.Diagnostics.Process]::Start($psi)
-        $stdout = $proc.StandardOutput.ReadToEnd()
-        $stderr = $proc.StandardError.ReadToEnd()
-        $proc.WaitForExit()
-        return @{ Code = $proc.ExitCode; Stdout = $stdout; Stderr = $stderr }
+        try {
+            $stdout = $proc.StandardOutput.ReadToEndAsync()
+            $stderr = $proc.StandardError.ReadToEndAsync()
+            if (!$proc.WaitForExit(120000)) { $proc.Kill(); throw 'reims-ctl timed out' }
+            return @{ Code = $proc.ExitCode; Stdout = $stdout.Result; Stderr = $stderr.Result }
+        } finally { $proc.Dispose() }
     }
 
     $doctorRes = Invoke-CleanCtl @('doctor')
     Write-Host "[4/5] Running reims-ctl list --json..."
+    $cleanEnv['REIMS_CTL_INSPECT_ONLY'] = '1'
     $listRes = Invoke-CleanCtl @('list', '--json')
     if ($listRes.Code -ne 0) {
         throw "reims-ctl list --json failed ($($listRes.Code)): $($listRes.Stderr)"
+    }
+
+    $liveStatus = 'skipped (no running VM requested)'
+    if ($LiveVm) {
+        if ($manifest.capabilities -contains 'vm-suspend' -or $manifest.capabilities -contains 'win32-native-aio') {
+            throw 'Live inspection requires a stage-one runtime'
+        }
+        # Only the inspection commands see the live registry and the user's socket directory.
+        $cleanEnv['REIMS_CTL_CONFIG_DIR'] = (Resolve-Path -LiteralPath $LiveConfigDir).Path
+        $cleanEnv.Remove('TMP')
+        $cleanEnv.Remove('TEMP')
+        $liveList = Invoke-CleanCtl @('list', '--json')
+        if ($liveList.Code) { throw "Live list failed: $($liveList.Stderr)" }
+        $match = @($liveList.Stdout | ConvertFrom-Json | Where-Object { $_.name -ceq $LiveVm })
+        if ($match.Count -ne 1 -or !$match[0].pid) { throw 'Expected one running VM in the live registry' }
+        $shown = Invoke-CleanCtl @('show', '--', $LiveVm)
+        if ($shown.Code -or $shown.Stdout -notmatch '(?m)^[ \t]+qmp socket[ \t]+([^\r\n]+)') {
+            throw "Live show did not report a QMP socket: $($shown.Stderr)"
+        }
+        $endpoint = $Matches[1].Trim()
+        $vmPid = [int]$match[0].pid
+        $process = Get-CimInstance Win32_Process -Filter "ProcessId=$vmPid"
+        if (!$process.CommandLine -or !$process.ExecutablePath -or
+            (Get-FileHash -LiteralPath $process.ExecutablePath).Hash -ne (Get-FileHash -LiteralPath (Join-Path $rootDir 'qemu/bin/qemu-system-x86_64.exe')).Hash) {
+            throw 'The running VM does not use the QEMU binary under test'
+        }
+        if ($process.CommandLine -match '\baio=native\b') { throw 'The running QEMU uses native AIO' }
+        # Read the greeting only. Do not negotiate capabilities or send any commands.
+        $socket = [Net.Sockets.Socket]::new('Unix', 'Stream', 'Unspecified')
+        try {
+            $connect = $socket.ConnectAsync([Net.Sockets.UnixDomainSocketEndPoint]::new($endpoint))
+            if (!$connect.Wait(5000)) { throw 'QMP connect timed out' }
+            $stream = [Net.Sockets.NetworkStream]::new($socket)
+            try {
+                $reader = [IO.StreamReader]::new($stream)
+                try {
+                    $line = $reader.ReadLineAsync()
+                    if (!$line.Wait(5000) -or !($line.Result | ConvertFrom-Json).QMP.version) {
+                        throw 'Missing QMP greeting'
+                    }
+                } finally { $reader.Dispose() }
+            } finally { $stream.Dispose() }
+        } finally { $socket.Dispose() }
+        $liveStatus = 'PASS (read-only show, QMP greeting, matching executable, no native AIO)'
     }
 
     Write-Host "[5/5] Generating smoke report..."
@@ -168,6 +232,7 @@ try {
         "- **Patches**: $(if ($patchList.Count -gt 0) { $patchList -join ', ' } else { 'none (pure upstream)' })",
         "- **Source package declared**: $($manifest.source_package)",
         "- **reims-ctl list --json**: PASS (exit $($listRes.Code))",
+        "- **Live VM**: $liveStatus",
         "- **reims-ctl doctor exit code**: $($doctorRes.Code)",
         "",
         "## reims-ctl doctor output",
