@@ -214,7 +214,7 @@ function Invoke-PreviewPackaging([string]$InputRoot) {
         OutDir = $outDir
         Commit = $id
         RequireSlim = $true
-        RequiredCapability = 'vm-suspend'
+        RequiredRuntimeCommit = $RuntimeCommit
         RequiredSuspendCompatID = $id
         RequiredPackagingCommit = $PackagingCommit
         RuntimeFeaturesFile = (Join-Path $InputRoot 'runtime/reims-go-runtime.json')

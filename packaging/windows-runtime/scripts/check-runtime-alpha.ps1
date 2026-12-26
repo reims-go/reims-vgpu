@@ -12,7 +12,7 @@
          package, and exactly the patches in -AppliedPatches.
       4. The runtime's own qemu-system-x86_64.exe, run with a PATH holding only
          the runtime and Windows (no MSYS2), lists reims-graphics-pci in
-         "-device help".
+         "-device help". Mainline builds also need usb-redir and usb-host.
 
     This is not the stable gate: promotion to stable still needs the real-host
     smoke test (scripts/smoke-runtime.ps1) and a person's approval.
@@ -26,7 +26,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Zstd,
     [string[]]$AppliedPatches = @(),
-    [string]$RequiredCapability = '',
+    [ValidatePattern('^[0-9a-f]{40}$')][string]$RequiredRuntimeCommit,
     [string]$RequiredSuspendCompatID = '',
     [string]$RequiredPackagingCommit = '',
     [string]$RuntimeFeaturesFile = '',
@@ -92,7 +92,15 @@ try {
     if ($m.commit -ne $Commit) { throw "manifest commit is $($m.commit), expected $Commit" }
     if ($m.channel -ne $ExpectChannel) { throw "manifest channel is $($m.channel), expected $ExpectChannel" }
     if ($m.source_package -ne $names.source) { throw "manifest source_package is $($m.source_package), expected $($names.source)" }
-    if ($RequiredCapability -and $RequiredCapability -notin $m.capabilities) { throw "manifest lacks capability $RequiredCapability" }
+    . (Join-Path $PSScriptRoot 'runtime-capabilities.ps1')
+    if ($ExpectChannel -eq 'alpha' -and !$RuntimeFeaturesFile) {
+        throw 'Alpha checks require -RuntimeFeaturesFile from the runtime checkout'
+    }
+    if ($RuntimeFeaturesFile) {
+        $features = Get-Content -Raw -LiteralPath $RuntimeFeaturesFile | ConvertFrom-Json
+        Assert-RuntimeCapabilities $m $features $RequiredRuntimeCommit
+        Write-Host 'PASS  source and manifest capabilities agree'
+    }
     if ($RequiredSuspendCompatID -and ($m.suspend_compat_id -cne $RequiredSuspendCompatID -or
         $Commit -cnotmatch ('^' + [regex]::Escape($RequiredSuspendCompatID) + '(?:-p[1-9][0-9]*)?$'))) {
         throw "manifest suspend_compat_id is $($m.suspend_compat_id), expected $RequiredSuspendCompatID for $Commit"
@@ -138,22 +146,6 @@ try {
     }
 
     $profiles = @($root)
-    if ($RuntimeFeaturesFile) {
-        $features = Get-Content -Raw -LiteralPath $RuntimeFeaturesFile | ConvertFrom-Json
-        if (($m.capabilities -contains 'bundled-wire2-rollback-v1') -ne [bool]$features.wire2_component) {
-            throw 'The compatibility profile does not match the source revision'
-        }
-        if ($features.wire2_component) {
-            if ($features.wire2_component.full_commit -cne $m.compatibility.wire2.full_commit) {
-                throw 'The bundled compatibility source commit does not match its pin'
-            }
-            foreach ($key in 'manifest','runtime','source','msys2_source') {
-                if ($features.wire2_component.sha256.$key -cne $m.compatibility.wire2.sha256.$key) {
-                    throw "Incorrect bundled wire-2 pin: $key"
-                }
-            }
-        }
-    }
     if ($m.capabilities -contains 'bundled-wire2-rollback-v1') {
         $compat = $m.compatibility.wire2
         $nested = Join-Path $root 'compat/wire2'
@@ -208,8 +200,9 @@ try {
         if (-not $proc.WaitForExit(120000)) { $proc.Kill(); throw 'qemu -device help timed out' }
         $err = $errTask.Result
         if ($proc.ExitCode -ne 0) { throw "qemu -device help exited $($proc.ExitCode): $err" }
-        if ($out -notmatch 'reims-graphics-pci') { throw "qemu -device help does not list reims-graphics-pci`n$out`n$err" }
-        Write-Host 'PASS  qemu-system-x86_64 -device help lists reims-graphics-pci (no MSYS2 on PATH)'
+        $mainline = $profileRoot -ceq $root -and $RequiredRuntimeCommit -cne $Wire2Commit -and $ExpectChannel -eq 'alpha'
+        Assert-RuntimeDevices $out $mainline
+        Write-Host 'PASS  required QEMU devices listed without MSYS2 on PATH'
         if ($names.symbols -or $RequireSlim) {
             $oldPath = $env:PATH
             $img = Join-Path $qemuBin 'qemu-img.exe'

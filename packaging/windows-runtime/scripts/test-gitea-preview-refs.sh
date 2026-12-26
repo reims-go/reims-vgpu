@@ -67,4 +67,8 @@ check workflow_dispatch "$master_ref"  "$master" "$master"   "$wire2"  ""       
 check workflow_dispatch "$master_ref"  "$master" "$tag"      "$wire2"  ""       reject
 check workflow_dispatch "$runtime_ref" "$tip"    "$wire2"    "$wire2"  ""       reject
 check push              "$runtime_ref" "$wire2"  "$wire2"    "$wire2"  ""       reject
+# A stale push cannot build the historical family, and a short SHA cannot select its exception.
+check push "$runtime_ref" "$master" "" "$wire2" "" reject
+check workflow_dispatch "$master_ref" "$master" "${wire2:0:7}" "$wire2" "" reject
+check workflow_dispatch "$master_ref" "$master" "$tip" "$master" "$wire2" "$tip"
 echo 'Gitea runtime preview ref checks passed'

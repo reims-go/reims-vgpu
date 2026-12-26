@@ -25,6 +25,17 @@ if ($metal[0].Url -cne $metal[1].Url -or $metal[0].Rev -cne $metal[1].Rev) {
     throw 'metal2vulkan and metal2vulkan-runtime must use the same repository and commit'
 }
 
+# Build from the pinned checkout without rewriting the source archive's lock.
+$lock = Get-Content -Raw -LiteralPath (Join-Path $RuntimeRepo 'Cargo.lock')
+$packages = $lock -split '(?m)^\[\[package\]\]\s*$'
+$source = "git+$($metal[0].Url)?rev=$($metal[0].Rev)#$($metal[0].Rev)"
+foreach ($name in 'metal2vulkan', 'metal2vulkan-air', 'metal2vulkan-runtime') {
+    $entries = @($packages | Where-Object { $_ -cmatch ('(?m)^name = "' + [regex]::Escape($name) + '"\r?$') })
+    if ($entries.Count -ne 1 -or $entries[0] -cnotmatch ('(?m)^source = "' + [regex]::Escape($source) + '"\r?$')) {
+        throw "$name Cargo.lock source does not match the Cargo.toml pin"
+    }
+}
+
 [pscustomobject]@{
     Util = [pscustomobject]@{ Url = $utilUrl; Rev = $utilRev }
     Metal = $metal[0]
