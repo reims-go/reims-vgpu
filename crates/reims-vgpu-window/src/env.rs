@@ -55,6 +55,8 @@ const PLUGIN_RELEASE_ON_LEAVE_VAR: &str = "REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_R
 pub struct Settings {
     /// Borderless windows that fill their screens.
     pub borderless: bool,
+    /// Keep the guest resolution independent of the SDL or AppKit drawable.
+    pub fixed_mode: bool,
     /// Disable the SDL keyboard grab and pointer locks.
     pub capture_disabled: bool,
     /// Additional SDL release chord.
@@ -198,6 +200,9 @@ pub fn settings() -> &'static Settings {
             );
         }
         Settings {
+            fixed_mode: var("REIMS_VGPU_WINDOW_FIXED_MODE")
+                .as_deref()
+                .is_some_and(parse_switch),
             capture_disabled: var("REIMS_VGPU_WINDOW_CAPTURE").is_some_and(|value| {
                 ["0", "false", "no", "off"]
                     .iter()
