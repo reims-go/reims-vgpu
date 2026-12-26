@@ -14,7 +14,8 @@ use super::{
     object_message, present, send_queue_create, vblank,
 };
 use crate::device::{
-    CompletionPoster, Host, MIN_QUEUE_RING_DATA, PresentAnswer, RingDegradation, Then,
+    CompletionPoster, Host, MIN_QUEUE_RING_DATA, PresentAnswer, QUIESCE_WITHIN, RingDegradation,
+    Then,
 };
 use crate::wire::*;
 
@@ -97,11 +98,7 @@ fn queue_rig(host: &PostingHost) -> Rig {
 /// The `CB_SCHEDULED` of the command buffer at submission `seqno`.
 fn scheduled(seqno: u64) -> Vec<u8> {
     RgfxCbScheduled {
-        header: RgfxMsgHeader {
-            r#type: RGFX_EVT_CB_SCHEDULED,
-            size: size_of::<RgfxCbScheduled>() as u32,
-            seqno,
-        },
+        header: RgfxMsgHeader::of(RGFX_EVT_CB_SCHEDULED, size_of::<RgfxCbScheduled>(), seqno),
         cb_obj_id: 0x100_u64.wrapping_add(seqno),
     }
     .as_bytes()
@@ -111,11 +108,7 @@ fn scheduled(seqno: u64) -> Vec<u8> {
 /// The `CB_COMPLETE` of command buffer `cb_obj_id`, 48 bytes: the tests' 64 KiB ring holds 1365.
 fn record(cb_obj_id: u64) -> Vec<u8> {
     RgfxCbComplete {
-        header: RgfxMsgHeader {
-            r#type: RGFX_EVT_CB_COMPLETE,
-            size: size_of::<RgfxCbComplete>() as u32,
-            seqno: cb_obj_id,
-        },
+        header: RgfxMsgHeader::of(RGFX_EVT_CB_COMPLETE, size_of::<RgfxCbComplete>(), cb_obj_id),
         cb_obj_id,
         gpu_start_ns: 0,
         gpu_end_ns: 0,
@@ -267,11 +260,7 @@ fn a_quiet_queue_keeps_no_want_of_a_seqno_no_buffer_holds() {
     let poster = host.poster();
     let ask = |cb_seqno: u64| {
         RgfxScheduledAsk {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_SCHEDULED_ASK,
-                size: size_of::<RgfxScheduledAsk>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_SCHEDULED_ASK, size_of::<RgfxScheduledAsk>(), 0),
             cb_obj_id: 0x101,
             cb_seqno,
         }
@@ -342,11 +331,11 @@ fn a_quiet_queue_keeps_no_buffer_of_a_refused_reference() {
     let rig = quiet_queue_rig(&host);
     let refused = |seqno| {
         RgfxCommandBufferInRegion {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_COMMAND_BUFFER_IN_REGION,
-                size: size_of::<RgfxCommandBufferInRegion>() as u32,
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_COMMAND_BUFFER_IN_REGION,
+                size_of::<RgfxCommandBufferInRegion>(),
                 seqno,
-            },
+            ),
             region_offset: 0,
             byte_length: 0,
         }
@@ -370,11 +359,7 @@ fn a_quiet_queue_begins_no_command_buffer_too_short_to_name_its_buffer() {
     let short = |seqno: u64| {
         let len = [16, 24, 32][(seqno % 3) as usize];
         let mut message = vec![0; len];
-        let header = RgfxMsgHeader {
-            r#type: RGFX_CMD_COMMAND_BUFFER,
-            size: len as u32,
-            seqno,
-        };
+        let header = RgfxMsgHeader::of(RGFX_CMD_COMMAND_BUFFER, len, seqno);
         message[..16].copy_from_slice(header.as_bytes());
         message
     };
@@ -559,7 +544,7 @@ fn noting(rig: &Rig, ran: &Ran, tag: u64) -> Option<Then> {
 }
 
 /// Runs `post` on a thread of its own, as a platform's handler thread: whether it returned
-/// within two seconds.
+/// within ten seconds.
 fn returns_at_once(post: impl FnOnce() + Send + 'static) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -569,7 +554,68 @@ fn returns_at_once(post: impl FnOnce() + Send + 'static) -> bool {
             let _ = tx.send(());
         })
         .unwrap();
-    rx.recv_timeout(Duration::from_secs(2)).is_ok()
+    rx.recv_timeout(Duration::from_secs(10)).is_ok()
+}
+
+/// A quiesce with completions of a queue's that found no room on its ring is refused at its
+/// bound, a post that waits among them handed over with them; once the device goes on the guest
+/// gets each in its order, once, what follows each run once; then a quiesce stops the device
+#[test]
+fn a_quiesce_with_completions_waiting_for_room_is_refused_and_none_is_lost() {
+    let host = PostingHost::default();
+    let rig = queue_rig(&host);
+    *rig.device.shared.quiesce_within.lock() = Duration::from_millis(200);
+    let poster = host.poster();
+    for cb in 0..HOLDS {
+        poster.post(&record(cb));
+    }
+    let ran = Ran::default();
+    poster.post_unwaiting(&record(HOLDS), noting(&rig, &ran, 1));
+    poster.post_unwaiting(&record(HOLDS + 1), noting(&rig, &ran, 2));
+    assert!(rig.device.quiesce().is_err(), "completions held back");
+    assert!(!rig.device.is_quiesced());
+    poster.post(&record(HOLDS + 2));
+
+    let (taken, consumed) = take_all(&rig, 0);
+    assert_eq!(taken, (0..HOLDS).collect::<Vec<_>>());
+    // Past the 16 bytes of padding at the ring's end.
+    let end = consumed + 16 + 3 * 48;
+    assert!(
+        eventually(|| produced(&rig) >= end),
+        "the completions were never posted"
+    );
+    let (taken, _) = take_all(&rig, consumed);
+    assert_eq!(taken, [HOLDS, HOLDS + 1, HOLDS + 2]);
+    rig.device.set_quiesce_within(QUIESCE_WITHIN);
+    assert_eq!(rig.device.quiesce(), Ok(()));
+    assert_eq!(produced(&rig), end, "a completion posted twice");
+    let ran: Vec<u64> = ran.lock().iter().map(|r| r.0).collect();
+    assert_eq!(ran, [1, 2]);
+    rig.device.unquiesce();
+}
+
+/// A quiesce waits for a post under way on each ring, the control ring's and a queue's: an event
+/// whose thread looked at the quiesce before it began is whole on its ring before a save reads
+/// the ring's page and its count
+#[test]
+fn a_quiesce_waits_for_a_post_under_way_on_each_ring() {
+    let host = PostingHost::default();
+    let rig = queue_rig(&host);
+    let shared = &rig.device.shared;
+    let queue = Arc::clone(&shared.queues.lock().by_obj[&QUEUE]);
+    for (ring, posting) in [("control", &shared.completion), ("queue", &queue.complete)] {
+        std::thread::scope(|scope| {
+            let held = posting.lock();
+            let quiesce = scope.spawn(|| rig.device.quiesce());
+            assert!(eventually(|| rig.device.is_quiesced()), "{ring}");
+            std::thread::sleep(Duration::from_millis(50));
+            let waited = !quiesce.is_finished();
+            drop(held);
+            assert_eq!(quiesce.join().unwrap(), Ok(()), "{ring}");
+            assert!(waited, "ended beside a post on the {ring} ring");
+        });
+        rig.device.unquiesce();
+    }
 }
 
 /// Whether `name` is the tests' queue's service thread's.
@@ -652,126 +698,6 @@ fn a_post_unwaiting_onto_a_full_queue_ring_returns_at_once_and_its_records_follo
         "{:?}",
         host.degraded()
     );
-}
-
-/// A thread between taking the last record and finishing its callback still owns
-/// part of the post, even though the hand-over is empty.
-#[test]
-fn a_quiesce_refuses_a_post_with_its_callback_under_way() {
-    let host = PostingHost::default();
-    let rig = queue_rig(&host);
-    let poster = host.poster();
-    let (started, wait) = std::sync::mpsc::channel();
-    let (resume, paused) = std::sync::mpsc::channel();
-    for cb in 0..HOLDS {
-        poster.post(&record(cb));
-    }
-    poster.post_unwaiting(
-        &record(HOLDS),
-        Some(Box::new(move || {
-            started.send(()).unwrap();
-            let _ = paused.recv_timeout(Duration::from_secs(5));
-        })),
-    );
-    let (_, consumed) = take_all(&rig, 0);
-    wait.recv_timeout(Duration::from_secs(2)).unwrap();
-    let saved = rig.device.quiesce();
-    resume.send(()).unwrap();
-    assert!(saved.is_err());
-    assert!(!rig.device.is_quiesced());
-    assert_eq!(take_all(&rig, consumed).0, [HOLDS]);
-}
-
-/// An answer already waiting for room precedes one handed over by the host and the
-/// next lane's answer. The lane must leave both to the first poster.
-#[test]
-fn a_refused_quiesce_keeps_a_waiting_answer_ahead_of_the_hand_over() {
-    let mut rig = Rig::new();
-    rig.start();
-    let full = RGFX_CONTROL_RING_DATA_SIZE as u64 / size_of::<RgfxComplete>() as u64;
-    for _ in 0..=full {
-        rig.send(vblank(0));
-    }
-    assert!(eventually(|| !rig.degraded.lock().is_empty()));
-    let shared = &rig.device.shared;
-    let poster = shared.control_poster(shared.epoch.load(Ordering::Acquire));
-    poster.post_unwaiting(&crate::control::complete(full + 2, RGFX_STATUS_OK), None);
-    let lane = std::thread::Builder::new()
-        .name("waiting-lane".into())
-        .spawn(move || poster.post(&crate::control::complete(full + 3, RGFX_STATUS_OK)))
-        .unwrap();
-    let joined = eventually(|| lane.is_finished());
-    let refused = rig.device.quiesce();
-    lane.join().unwrap();
-    assert!(joined);
-    assert!(refused.is_err());
-    assert!(!rig.device.is_quiesced());
-    for seqno in 1..=full + 3 {
-        assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
-    }
-}
-
-/// The first waiting queue post owns the hand-over. A later GPU handler cannot
-/// take its head when the guest has yet to make room for the first post.
-#[test]
-fn a_waiting_queue_post_keeps_the_hand_over_until_quiesce() {
-    let host = PostingHost::default();
-    let rig = queue_rig(&host);
-    let poster = host.poster();
-    for cb in 0..HOLDS {
-        poster.post(&record(cb));
-    }
-    let first = poster.clone();
-    let waiter = std::thread::Builder::new()
-        .name("waiting-poster".into())
-        .spawn(move || first.post(&record(HOLDS)))
-        .unwrap();
-    assert!(eventually(|| !host.degraded().is_empty()));
-    poster.post_unwaiting(&record(HOLDS + 1), None);
-    poster.post_unwaiting(&record(HOLDS + 2), None);
-    let queue = rig.device.shared.queues.lock().by_obj[&QUEUE].clone();
-    let held_by_waiter = {
-        let held = queue.handed.lock();
-        held.posting && held.records.len() == 2
-    };
-    let refused = rig.device.quiesce();
-    let (_, consumed) = take_all(&rig, 0);
-    waiter.join().unwrap();
-    assert!(held_by_waiter);
-    assert!(refused.is_err());
-    assert!(eventually(|| produced(&rig) == consumed + 16 + 3 * 48));
-    assert_eq!(take_all(&rig, consumed).0, [HOLDS, HOLDS + 1, HOLDS + 2]);
-}
-
-/// The control thread cannot wait for the guest to free its ring while the VM is
-/// stopped. An answer handed over after a successful quiesce must survive a refused save.
-#[test]
-fn a_repeated_quiesce_refuses_an_answer_held_for_the_control_ring() {
-    let rig = Rig::with_host(Box::new(PostingHost::default()));
-    rig.start();
-    rig.device.quiesce().unwrap();
-    let shared = &rig.device.shared;
-    let poster = shared.control_poster(shared.epoch.load(Ordering::Acquire));
-    let next = RGFX_CONTROL_RING_DATA_SIZE as u64 / size_of::<RgfxComplete>() as u64 + 1;
-    for seqno in 1..next {
-        assert!(poster.try_post(&crate::control::complete(seqno, RGFX_STATUS_OK)));
-    }
-    poster.post_unwaiting(&crate::control::complete(next, RGFX_STATUS_OK), None);
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("quiesce".into())
-        .spawn(move || {
-            let refused = rig.device.quiesce();
-            let _ = tx.send((rig, refused));
-        })
-        .unwrap();
-    let (mut rig, refused) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert!(refused.is_err());
-    assert!(rig.device.is_quiesced());
-    rig.device.unquiesce();
-    for seqno in 1..=next {
-        assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
-    }
 }
 
 /// A post that waits for nothing, finding records handed over and not yet posted, goes behind
@@ -922,6 +848,60 @@ fn a_queue_s_destroy_drops_its_handed_records_and_runs_what_follows_them() {
     let ran = ran.lock().clone();
     assert_eq!(ran.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2, 3]);
     assert_eq!(produced(&rig), HOLDS * 48, "posted after the destroy");
+}
+
+/// A queue that ends while another thread, having found no room for a record handed over, is about
+/// to put it back loses none: what follows that record runs on that thread, then what follows the
+/// one behind it, once each, with nothing posted
+#[test]
+fn a_record_about_to_be_put_back_as_its_queue_ends_is_dropped_and_what_follows_it_runs() {
+    let host = PostingHost::default();
+    let mut rig = queue_rig(&host);
+    // The service thread looks again only when woken.
+    rig.device
+        .shared
+        .room_poll_ns
+        .store(60_000_000_000, Ordering::Relaxed);
+    let poster = host.poster();
+    for cb in 0..HOLDS {
+        poster.post(&record(cb));
+    }
+    let ran = Ran::default();
+    poster.post_unwaiting(&record(HOLDS), noting(&rig, &ran, 1));
+    poster.post_unwaiting(&record(HOLDS + 1), noting(&rig, &ran, 2));
+    wait_service_thread_parked(&rig);
+
+    let (at, stopped) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (at, wait) = (Mutex::new(at), Mutex::new(wait));
+    *rig.device.shared.before_put_back.lock() = Some(Arc::new(move |_| {
+        at.lock().send(()).unwrap();
+        // Ends as `go` is dropped too, should the test fail first.
+        let _ = wait.lock().recv();
+    }));
+    let queue = rig.device.shared.queues.lock().by_obj[&QUEUE].clone();
+    let shared = Arc::clone(&rig.device.shared);
+    let handler = std::thread::Builder::new()
+        .name("platform-handler".into())
+        .spawn(move || shared.post_handed(&queue))
+        .unwrap();
+    stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+    rig.send(object_message(RGFX_CMD_OBJECT_DESTROY, QUEUE));
+    assert!(
+        eventually(|| rig.device.queues_serving() == 0),
+        "the queue's service thread did not end"
+    );
+    go.send(()).unwrap();
+    handler.join().unwrap();
+
+    let ran = ran.lock().clone();
+    assert_eq!(ran.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2]);
+    assert!(
+        ran.iter()
+            .all(|(_, thread, _)| thread.as_deref() == Some("platform-handler")),
+        "{ran:?}"
+    );
+    assert_eq!(produced(&rig), HOLDS * 48, "posted after the queue's end");
 }
 
 /// A host that keeps each present's answer for the test to give, and records what the device

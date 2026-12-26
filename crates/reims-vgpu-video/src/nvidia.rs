@@ -8,7 +8,8 @@
 //! (`layout`'s test).
 //!
 //! - [`use_runtime`] hands the crate the threads and the clock it runs on.
-//! - [`Gpu`] is a GPU and its CUDA context; [`devices`] lists the host's.
+//! - [`Gpu`] is a GPU and its CUDA context; [`devices`] lists the host's. [`OnDemand`] keeps one
+//!   open only while a decoder or an encoder uses it.
 //! - [`decode_capabilities`] and [`encoder_report`] say what NVDEC and
 //!   NVENC answer.
 //! - [`NvencEncoder`] encodes raw frames to H.264 or HEVC, from host bytes
@@ -27,6 +28,7 @@
 )]
 
 mod annex_b;
+mod copy_check;
 mod cuda;
 mod decode;
 mod dl;
@@ -36,24 +38,36 @@ mod external;
 mod layout;
 mod nvdec;
 mod nvenc;
+mod on_demand;
 mod probe;
 mod wait;
 mod zero_copy;
 
+pub use crate::dl::LoadError;
 pub use annex_b::{
     AnnexBCodec, AnnexBDecoder, AnnexBPicture, Bitstreams, DevicePlane, MemoryPlane, ReadBack,
     ReadPlane, Unwritten,
 };
+pub use copy_check::{CheckPlane, copy_and_read_back};
+#[cfg(any(test, feature = "testkit"))]
+pub use cuda::context_is_active;
 pub use cuda::{DeviceInfo, Gpu, GpuSelector};
-pub use dl::LoadError;
 pub use error::Error;
 pub use external::ImportedBuffer;
-pub use nvdec::{ChromaFormat, DecodeCapabilities, NvdecCodec, SurfaceFormat, decode_capabilities};
+#[cfg(any(test, feature = "testkit"))]
+pub use nvdec::decode_capabilities_now;
+pub use nvdec::{
+    ChromaFormat, DecodeCapabilities, NvdecCodec, SurfaceFormat, decode_capabilities,
+    kept_capabilities,
+};
+#[cfg(any(test, feature = "testkit"))]
+pub use nvenc::REFUSE_REGISTRATIONS;
 pub use nvenc::encoder::{
-    Bitstream, DeviceFrame, EncodeParams, EncodeProfile, EncodeProfileSupport, EncodeRateControl,
-    NvencEncoder, Packet, PictureType, RawFrame, Tuning, codes_in_place, encode_profiles,
+    Bitstream, DeviceFrame, EncodeParams, EncodeProfileSupport, NvencEncoder, Packet, PictureType,
+    RawFrame, Tuning, codes_in_place, encode_profiles,
 };
 pub use nvenc::max_api_version;
+pub use on_demand::{GpuSource, Lease, OnDemand};
 pub use probe::{EncodeCodecReport, EncoderReport, encoder_report};
 pub use wait::use_runtime;
 

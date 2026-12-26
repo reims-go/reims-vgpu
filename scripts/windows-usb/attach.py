@@ -495,6 +495,39 @@ def run(guest, directory, device, state=None, wdi=None):
     return proof
 
 
+def qmp_name(directory):
+    """Hash the canonical VM directory as Rust spells a Windows path, including its prefix."""
+    path = str(directory)
+    if not path.startswith("\\\\?\\"):
+        path = "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
+    value = 0xcbf29ce484222325
+    for byte in path.encode("utf-8", errors="surrogatepass"):
+        value = ((value ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+    return f"{value:016x}.qmp"
+
+
+def qmp_socket(directory, explicit):
+    """Prefer the reported socket. Probe socket entries without following reparse points."""
+    if explicit is not None:
+        return explicit.absolute()
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    if not local.is_absolute():
+        local = Path.home() / "AppData" / "Local"
+    temp = Path(os.environ.get("TMP") or os.environ.get("TEMP") or local / "Temp")
+    name = qmp_name(directory)
+    short = temp / "reims-ctl" / name
+    current = local / "reims-ctl" / "run" / name
+    if (not str(local).isascii() and str(temp).isascii()) or len(str(current).encode("utf-8")) > 107:
+        current = short
+    for candidate in dict.fromkeys([current, short, directory / "qmp.sock"]):
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            continue
+        return candidate.absolute()
+    return current.absolute()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     listing = parser.add_mutually_exclusive_group()
@@ -528,7 +561,7 @@ def main(argv=None):
         device = choose_device(devices, args.device)
         directory = args.vm_dir.resolve(strict=True)
         # Windows AF_UNIX sockets are reparse points that pathlib cannot resolve.
-        qmp_path = (args.qmp if args.qmp else directory / "qmp.sock").absolute()
+        qmp_path = qmp_socket(directory, args.qmp)
         guest = Guest(directory, qmp_path, args.relay.resolve(strict=True))
         wdi = args.wdi_simple.resolve(strict=True) if args.wdi_simple else None
         proof = run(guest, args.driver_dir.resolve(strict=True), device, state, wdi)

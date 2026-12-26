@@ -16,8 +16,10 @@
 //! create, unstored. Each held create the fills leave refused for good is counted,
 //! once: after a fill that breached or failed, or a make refused again after one that filled.
 
-use reims_vgpu_vulkan::core::platform::stage::{FillEnd, Site};
+use reims_vgpu_vulkan::core::platform::stage::{Asked, FillEnd, Site};
 use reims_vgpu_vulkan::core::testkit::Step;
+use reims_vgpu_vulkan::core::testkit::capture::set_capture_enabled;
+use reims_vgpu_vulkan::core::testkit::child::said_by_a_child;
 
 use super::prepass::{
     CONTEXT, begin, command_buffer_of, completed, end, set_state, threads, with_states,
@@ -298,18 +300,28 @@ fn state_11_pending(device: &GraphicsDevice<FakePlatform>) -> bool {
 }
 
 /// Sends the create of compute state 11 of [`CONTEXT`] over library 10, whose make `platform`
-/// refuses for stage 7, and waits for the stage's fill to start.
+/// refuses for stage 7.
+fn send_the_create_refused_for_stage_7(
+    device: &GraphicsDevice<FakePlatform>,
+    platform: &FakePlatform,
+    guest: &mut Guest,
+) {
+    platform.world().script.push(MAKE, Step::Stage(7));
+    guest.send(
+        device,
+        compute_pipeline_create(obj(CONTEXT, 11), obj(CONTEXT, 10)),
+    );
+}
+
+/// Sends that create ([`send_the_create_refused_for_stage_7`]), and waits for the stage's fill to
+/// start.
 fn create_refused_for_stage_7(
     device: &GraphicsDevice<FakePlatform>,
     platform: &FakePlatform,
     guest: &mut Guest,
 ) {
+    send_the_create_refused_for_stage_7(device, platform, guest);
     let world = platform.world();
-    world.script.push(MAKE, Step::Stage(7));
-    guest.send(
-        device,
-        compute_pipeline_create(obj(CONTEXT, 11), obj(CONTEXT, 10)),
-    );
     assert!(
         eventually(|| world.stages().started_at() == [(7, Site::Make)]),
         "no fill started"
@@ -351,6 +363,117 @@ fn a_make_refused_for_its_stage_is_made_again_after_its_fill() {
             "a buffer walked on {name:?}"
         );
     }
+}
+
+/// A create held for its stage's fill that a command buffer waits for is made again ahead of the
+/// pipeline compiles waiting for a thread, so the buffer waits for none of them.
+#[test]
+fn a_held_make_a_buffer_waits_for_goes_ahead_of_the_compiles_waiting() {
+    const OTHERS: u64 = 40;
+    let (device, platform, mut guest, mut ring) = with_states(&[]);
+    let pool = &device.control.pool;
+    create_refused_for_stage_7(&device, &platform, &mut guest);
+    ring.send(&device, dispatching(100));
+    let held = obj(CONTEXT, 11);
+    assert!(
+        eventually(|| pool.held_creates() == [(held, true)]),
+        "the buffer asked for nothing: {:x?}",
+        pool.held_creates()
+    );
+    // The threads each hold one of the others, and the rest wait.
+    pool.hold();
+    for n in 0..OTHERS {
+        guest.send(
+            &device,
+            compute_pipeline_create(obj(CONTEXT, 20 + n), obj(CONTEXT, 10)),
+        );
+    }
+    let queued = |id: u64| pool.place(id).starts_with("its translation's turn");
+    assert!(
+        eventually(|| queued(obj(CONTEXT, 20 + OTHERS - 1))),
+        "the others were not handed over"
+    );
+    // The held one's first make, and one of the others for each thread.
+    let taken = 1 + pool.driver_threads() + 1;
+    assert!(
+        eventually(|| pool.pipelines_taken().len() == taken),
+        "a thread took none of the others"
+    );
+    assert!(platform.world().stages().end(7, FillEnd::Filled));
+    assert!(eventually(|| queued(held)), "not made again");
+    pool.release();
+    assert_eq!(completed(&platform, &mut ring, 100), RGFX_CB_OK);
+    assert_eq!(pool.pipelines_taken().get(taken), Some(&held));
+}
+
+/// A quiesce while a compute state's create is held for its stage's fill is refused, with an error
+/// line that names it: the create's process waits for its reply, which a snapshot would not
+/// record, and the compile pool is idle meanwhile. Once the fill has ended the state is stored,
+/// its reply posted, and the device quiesces
+#[test]
+fn a_quiesce_is_refused_while_a_make_is_held_for_its_stage() {
+    let (device, platform, mut guest, _ring) = with_states(&[]);
+    create_refused_for_stage_7(&device, &platform, &mut guest);
+    let (refused, lines) = with_error_lines(|| kind(device.quiesce()));
+    assert_eq!(refused, Err(Error::HostResources));
+    assert!(!device.device.is_quiesced());
+    let said = "and 1 pipeline(s) of its apps are still being compiled";
+    assert_eq!(
+        lines.iter().filter(|line| line.contains(said)).count(),
+        1,
+        "{lines:?}"
+    );
+    assert!(platform.world().stages().end(7, FillEnd::Filled));
+    expect_reflection(&mut guest, obj(CONTEXT, 11), RGFX_PIPELINE_OK);
+    assert_eq!(kind(device.quiesce()), Ok(()));
+    assert!(!state_11_pending(&device), "the state is stored");
+    device.unquiesce();
+}
+
+/// A quiesce while a pipeline is being compiled on the compile pool waits 10 s for it on the
+/// platform's clock, then is refused, with an error line that says how many are, and leaves the
+/// device running: the user saves again later. Once the compile has ended the device quiesces
+#[test]
+fn a_quiesce_is_refused_while_a_compile_outlasts_its_bound() {
+    use reims_vgpu_vulkan::core::testkit::impls::resource::FINISH;
+
+    let (device, platform, mut guest, _ring) = with_states(&[]);
+    let world = platform.world();
+    let held = HeldCall::new();
+    world.script.push(FINISH, Step::Hold(held.clone()));
+    guest.send(
+        &device,
+        compute_pipeline_create(obj(CONTEXT, 11), obj(CONTEXT, 10)),
+    );
+    guest.event_unstored().expect("the create's reply");
+    assert!(
+        held.reached(Duration::from_secs(60)),
+        "the make was never finished"
+    );
+    let ended = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // The quiesce reads its clock from where it begins, a moment not told here.
+            while !ended.load(Ordering::SeqCst) {
+                platform.virtual_clock().advance(Duration::from_secs(1));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let (refused, lines) = with_error_lines(|| kind(device.quiesce()));
+        ended.store(true, Ordering::SeqCst);
+        assert_eq!(refused, Err(Error::HostResources));
+        let said = "1 pipeline(s) of the VM's apps are still being compiled after 10 s; try again";
+        assert_eq!(
+            lines.iter().filter(|line| line.contains(said)).count(),
+            1,
+            "{lines:?}"
+        );
+    });
+    assert!(!device.device.is_quiesced());
+    held.open();
+    assert_eq!(kind(device.quiesce()), Ok(()));
+    assert!(!state_11_pending(&device), "the state is stored");
+    device.unquiesce();
 }
 
 /// A compute state's make whose stage's fill ends `end`, failed or breached, is answered its
@@ -538,4 +661,103 @@ fn a_quiesce_for_exit_lets_go_of_a_make_held_for_its_stage() {
         device.decoder_objects(),
         device.decoder_refused_ids()
     );
+}
+
+/// A held create hands its library's other kernels to the pool: each guess's fill starts beside its
+/// own with nothing waiting for it, and the create it guessed at, refused for that stage, joins
+/// that fill and is made after it.
+#[test]
+fn a_held_create_starts_the_fills_of_the_creates_guessed_to_follow() {
+    let (device, platform, mut guest, _ring) = with_states(&[]);
+    let world = platform.world();
+    world.stages().guess_next(&[8, 9]);
+    send_the_create_refused_for_stage_7(&device, &platform, &mut guest);
+    let guessed = [(7, Site::Make), (8, Site::Guess), (9, Site::Guess)];
+    // Two threads of the pool start the guesses' fills, in either order.
+    let started = || {
+        let mut started = world.stages().started_at();
+        started.sort_unstable_by_key(|&(stage, _)| stage);
+        started
+    };
+    assert!(eventually(|| started() == guessed), "{:?}", started());
+    assert_eq!(world.stages().asked(8), Some(Asked::Guessed));
+    assert!(world.stages().end(7, FillEnd::Filled));
+    expect_reflection(&mut guest, obj(CONTEXT, 11), RGFX_PIPELINE_OK);
+    world.script.push(MAKE, Step::Stage(8));
+    guest.send(
+        &device,
+        compute_pipeline_create(obj(CONTEXT, 12), obj(CONTEXT, 10)),
+    );
+    assert!(
+        eventually(|| world.stages().asked(8) == Some(Asked::Now)),
+        "the create did not join the guess's fill"
+    );
+    assert!(world.stages().end(8, FillEnd::Filled));
+    expect_reflection(&mut guest, obj(CONTEXT, 12), RGFX_PIPELINE_OK);
+    assert_eq!(started(), guessed);
+    assert_eq!(world.stages().asked(9), Some(Asked::Guessed));
+    // The store let go of what the last guess filled: the create it guessed at, made again after
+    // that fill and refused again, waits for a fill of its own.
+    world.script.push_n(MAKE, 2, Step::Stage(9));
+    guest.send(
+        &device,
+        compute_pipeline_create(obj(CONTEXT, 13), obj(CONTEXT, 10)),
+    );
+    assert!(eventually(|| world.stages().asked(9) == Some(Asked::Now)));
+    assert!(world.stages().end(9, FillEnd::Filled));
+    assert!(
+        eventually(|| world.stages().started_at().last() == Some(&(9, Site::Make))),
+        "the create refused again started no fill"
+    );
+    assert!(world.stages().end(9, FillEnd::Filled));
+    expect_reflection(&mut guest, obj(CONTEXT, 13), RGFX_PIPELINE_OK);
+}
+
+/// A panic in a guess, a bug met in a kernel no program asked for yet, ends that guess alone: the
+/// create it was handed out with and the ones after it are made. In a process of its own, as a
+/// panic is a test's failure under the test capture.
+#[test]
+fn a_guess_that_panics_ends_alone() {
+    let name = "a_guess_that_panics_ends_alone";
+    let said = said_by_a_child(module_path!(), name, || {
+        let (device, platform, mut guest, _ring) = with_states(&[]);
+        let world = platform.world();
+        world.stages().guess_next(&[8, 9]);
+        let run = Arc::new(AtomicUsize::new(0));
+        let runs = Arc::clone(&run);
+        world.stages().have_guesses_run(move || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            panic!("a guess's own")
+        });
+        set_capture_enabled(false);
+        send_the_create_refused_for_stage_7(&device, &platform, &mut guest);
+        assert!(eventually(|| run.load(Ordering::SeqCst) == 2));
+        assert!(world.stages().end(7, FillEnd::Filled));
+        expect_reflection(&mut guest, obj(CONTEXT, 11), RGFX_PIPELINE_OK);
+        guest.send(
+            &device,
+            compute_pipeline_create(obj(CONTEXT, 12), obj(CONTEXT, 10)),
+        );
+        expect_reflection(&mut guest, obj(CONTEXT, 12), RGFX_PIPELINE_OK);
+        assert_eq!(world.stages().started_at(), [(7, Site::Make)]);
+    });
+    if let Some(said) = said {
+        assert!(said.contains("a guess's own"), "{said}");
+    }
+}
+
+/// A guess's fill is asked for by nothing once its library is gone.
+#[test]
+fn a_guess_s_fill_goes_with_its_library() {
+    let (device, platform, mut guest, _ring) = with_states(&[]);
+    let world = platform.world();
+    world.stages().guess_next(&[8]);
+    send_the_create_refused_for_stage_7(&device, &platform, &mut guest);
+    assert!(eventually(
+        || world.stages().asked(8) == Some(Asked::Guessed)
+    ));
+    world.stages().let_go_of_the_library();
+    assert_eq!(world.stages().asked(8), Some(Asked::Gone));
+    assert!(world.stages().end(7, FillEnd::Filled));
+    expect_reflection(&mut guest, obj(CONTEXT, 11), RGFX_PIPELINE_OK);
 }

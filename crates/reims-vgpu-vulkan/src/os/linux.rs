@@ -2,15 +2,15 @@
 //! calls over `mmap` ([`LinuxVm`]), whose views of the guest's pages map the files the backing
 //! table names (`files`), dma-bufs of host memory lent to the device (`device_lend`), what
 //! the window system's Vulkan extensions take here (`crate::os`'s `wsi`: the surface
-//! extensions), and, with glibc, the heap a heavy pipeline make left free handed back to Linux
-//! (`heap_trim`). No Objective-C runs here: core pushes no autorelease pool where none is
-//! installed.
+//! extensions), the heap a heavy pipeline make left free handed back to Linux (`heap_trim`),
+//! and the program's code kept in memory (`code`). No Objective-C runs here, so core's autorelease
+//! pools do nothing.
 
 mod budget;
 mod clock;
+mod code;
 mod device_lend;
 mod dma_buf;
-#[cfg(target_env = "gnu")]
 mod heap_trim;
 mod hints;
 mod import;
@@ -22,16 +22,20 @@ mod vm;
 use std::ffi::CStr;
 
 pub use clock::LinuxClock;
+pub(crate) use clock::thread_cpu_ns;
+pub use code::keep_code_in_memory;
 pub use device_lend::{
     LendRefusal, LentDmaBuf, MappingsHeld, dma_buf_of_host, hold_mappings, map_for_pointer,
     mappings_held,
 };
-pub(crate) use device_lend::{dma_bufs_of_host, through_dma_bufs};
-#[cfg(target_env = "gnu")]
-pub use heap_trim::make_ended;
+pub(crate) use device_lend::{dma_buf_of_members, dma_bufs_of_host, runs_behind, through_dma_bufs};
 #[cfg(test)]
-pub(crate) use hints::own_slice;
-pub use hints::{WAKE_SLICE_NS, ask_wake_slice, keep_kernel_slice};
+pub(crate) use dma_buf::scattered::Scattered;
+pub use heap_trim::make_ended;
+pub(crate) use hints::give_wake_slice;
+pub use hints::{WAKE_SLICE_NS, ask_wake_slice};
+#[cfg(test)]
+pub(crate) use hints::{own_slice, slices_of};
 #[cfg(test)]
 pub(crate) use import::{FreshImports, imports_need_files, several_dma_bufs_refused};
 pub(crate) use import::{learn_dma_buf_granule, views_need_files, views_past_one_dma_buf};
@@ -53,6 +57,11 @@ pub(crate) const WINDOW_SURFACE_EXTENSIONS: [&CStr; 3] = [
     ash::khr::xcb_surface::NAME,
     ash::khr::xlib_surface::NAME,
 ];
+
+/// Whether a display's window waits no longer for its frames than it must: with FIFO its queue of
+/// frames is kept short (`crate::swapchain`'s module doc, "The queue in FIFO"), and a window of a
+/// new size waits for none of the old size's.
+pub(crate) const SHORT_WAITS: bool = true;
 
 /// The clocks.
 pub type OsClock = LinuxClock;
@@ -81,7 +90,6 @@ pub fn install_process_services() {
         };
         if !raised {
             log::warn!(
-                target: "reims_vgpu_vulkan::os",
                 "the open-file limit stays where it is ({}): {}",
                 limit.rlim_cur,
                 std::io::Error::last_os_error()
@@ -90,11 +98,12 @@ pub fn install_process_services() {
     });
 }
 
-/// A compile-pool make ended after `took` of wall time: nothing where the allocator is not
-/// glibc's, whose heap `heap_trim` trims after a heavy make. Other allocators keep free memory
-/// otherwise, and are out of its scope.
-#[cfg(not(target_env = "gnu"))]
-pub fn make_ended(_took: std::time::Duration) {}
+/// The host's system as a lost device's lines name it: Linux with its kernel's release, `Linux
+/// 7.3.8-1-cachyos`, and `Linux` alone where /proc tells none. Not the host's name.
+pub fn host_version() -> String {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    format!("Linux {}", release.trim()).trim_end().to_owned()
+}
 
 /// The registry ID the platform answers for the runtime's default device in place of its own:
 /// none, as there is no Metal here to ask, so the runtime's own stands.
@@ -102,8 +111,8 @@ pub fn default_registry_id() -> Option<u64> {
     None
 }
 
-/// The feature profile and FP configs Metal answers for the device [`default_registry_id`]
+/// The FP configs Metal answers for the device [`default_registry_id`]
 /// names: none, as there is no Metal here to ask.
-pub fn default_driver_sizes() -> [Option<u64>; 4] {
-    [None; 4]
+pub fn default_driver_sizes() -> [Option<u64>; 3] {
+    [None; 3]
 }

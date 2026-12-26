@@ -2,6 +2,7 @@
 //! itself again with [`STAND_IN`] naming what the stand-in does ([`stand_in`]). No GPU.
 
 use std::ffi::OsString;
+use std::fs::{File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
@@ -9,10 +10,12 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use super::{
-    Beside, Footprints, GUEST_RAM, Helper, HelperEnd, HelperRun, Limits, MEMORY_MOST, SERVED_NONE,
-    Seats, TIME_MOST, admits, end_with_parent, hold_guest_ram, host, seat_cap,
+    Awake, Beside, Footprints, GAP_MOST, GUEST_RAM, Helper, HelperEnd, HelperRun, LINES, Limits,
+    MEMORY_MOST, POLL, Place, SERVED_NONE, Seats, TIME_MOST, Tried, admits, end_with_parent,
+    guess_cap, guesses_most, hold_guest_ram, host, room_of, seat_cap, try_seat,
 };
-use crate::core::platform::os::Clock;
+use crate::core::platform::os::{Clock, MonoTime};
+use crate::core::platform::stage::{Ask, Asked};
 use crate::os::OsClock;
 
 /// The variable that makes this test binary a stand-in helper, and names what it does.
@@ -36,6 +39,7 @@ fn full_name(test: &str) -> String {
 /// returns at once. A stand-in arms its end with its parent first, as the helper's main does.
 /// - `echo`: writes back what its stdin carries, then exits with 7.
 /// - `grow`: dirties 32 MiB more every 10 ms, up to 2 GiB, then sleeps.
+/// - `hold`: dirties 256 MiB, then sleeps.
 /// - `sleep`: sleeps.
 /// - `parent`: starts a `sleep` stand-in of `test`, prints `helper-pid <pid>`, and exits at once,
 ///   dropping nothing.
@@ -72,11 +76,32 @@ fn stand_in(test: &str) {
             std::thread::sleep(STAND_IN_SLEEP);
             drop(held);
         }
+        "hold" => {
+            let mut held = vec![0_u8; 256 << 20];
+            for page in held.chunks_mut(4096) {
+                page[0] = 1;
+            }
+            std::thread::sleep(STAND_IN_SLEEP);
+            drop(held);
+        }
+        "fill" => {
+            let mut held = vec![0_u8; 1280 << 20];
+            for page in held.chunks_mut(4096) {
+                page[0] = 1;
+            }
+            std::thread::sleep(STAND_IN_SLEEP);
+            drop(held);
+        }
         "sleep" => std::thread::sleep(STAND_IN_SLEEP),
         "parent" => {
             let seats = one_seat("parent");
-            let helper =
-                Helper::start(run_of(test, "sleep", ROOMY, &seats), drain, |_, _, _| {}).unwrap();
+            let helper = Helper::start(
+                run_of(test, "sleep", ROOMY, &seats),
+                drain,
+                |_| {},
+                |_, _, _| {},
+            )
+            .unwrap();
             let pid = pid_of(&helper);
             let mut stdout = io::stdout();
             writeln!(stdout, "helper-pid {pid}").unwrap();
@@ -131,6 +156,7 @@ fn run_of(test: &str, mode: &str, limits: Limits, seats: &Seats) -> HelperRun {
         limits,
         seats: seats.clone(),
         label: format!("test {test}"),
+        ask: Ask::of_a_call(),
     }
 }
 
@@ -208,6 +234,7 @@ fn a_helper_talks_over_its_pipes_and_ends_with_its_code() {
             stdout.read_to_end(&mut back).unwrap();
             back
         },
+        |_| {},
         move |end, _, said| ends.send((end.clone(), said)).unwrap(),
     )
     .unwrap();
@@ -234,7 +261,8 @@ fn a_helper_past_its_memory_cap_is_killed_over_memory() {
     };
     let (ends, ended) = mpsc::channel();
     let on_end = move |_: &HelperEnd, seen, _| ends.send(seen).unwrap();
-    let helper = Helper::start(run_of(test, "grow", limits, &seats), drain, on_end).unwrap();
+    let helper =
+        Helper::start(run_of(test, "grow", limits, &seats), drain, |_| {}, on_end).unwrap();
     let pid = pid_of(&helper);
     let seen: Footprints = ended.recv_timeout(Duration::from_secs(30)).unwrap();
     match helper.wait() {
@@ -272,7 +300,8 @@ fn a_helper_alone_is_capped_by_the_room_at_its_seat() {
     let seats = seats_of("roomcap", 1, move || Some(room));
     let (ends, ended) = mpsc::channel();
     let on_end = move |_: &HelperEnd, seen, _| ends.send(seen).unwrap();
-    let helper = Helper::start(run_of(test, "grow", limits, &seats), drain, on_end).unwrap();
+    let helper =
+        Helper::start(run_of(test, "grow", limits, &seats), drain, |_| {}, on_end).unwrap();
     let pid = pid_of(&helper);
     let seen: Footprints = ended.recv_timeout(Duration::from_secs(30)).unwrap();
     match helper.wait() {
@@ -290,7 +319,13 @@ fn a_helper_alone_is_capped_by_the_room_at_its_seat() {
         time: Duration::from_secs(60),
     };
     let roomy = seats_of("roomcap-ceiling", 2, || Some(1 << 40));
-    let helper = Helper::start(run_of(test, "grow", small, &roomy), drain, |_, _, _| {}).unwrap();
+    let helper = Helper::start(
+        run_of(test, "grow", small, &roomy),
+        drain,
+        |_| {},
+        |_, _, _| {},
+    )
+    .unwrap();
     let end = helper.wait();
     assert!(
         matches!(end, HelperEnd::OverMemory { bytes } if bytes > small.memory),
@@ -308,7 +343,13 @@ fn a_helper_alone_with_no_room_is_killed_over_the_room_at_once() {
     let seats = seats_of("noroom", 1, || Some(0));
     let clock = OsClock::new();
     let start = clock.now_mono();
-    let helper = Helper::start(run_of(test, "sleep", ROOMY, &seats), drain, |_, _, _| {}).unwrap();
+    let helper = Helper::start(
+        run_of(test, "sleep", ROOMY, &seats),
+        drain,
+        |_| {},
+        |_, _, _| {},
+    )
+    .unwrap();
     let end = helper.wait();
     assert!(
         matches!(end, HelperEnd::OverRoom { bytes, cap: 0 } if bytes > 0),
@@ -331,7 +372,13 @@ fn a_helper_past_its_time_cap_is_killed_over_time() {
     };
     let clock = OsClock::new();
     let start = clock.now_mono();
-    let helper = Helper::start(run_of(test, "sleep", limits, &seats), drain, |_, _, _| {}).unwrap();
+    let helper = Helper::start(
+        run_of(test, "sleep", limits, &seats),
+        drain,
+        |_| {},
+        |_, _, _| {},
+    )
+    .unwrap();
     let pid = pid_of(&helper);
     assert_eq!(helper.wait(), HelperEnd::OverTime);
     let took = clock.now_mono().saturating_duration_since(start);
@@ -341,13 +388,38 @@ fn a_helper_past_its_time_cap_is_killed_over_time() {
     seats.remove_files();
 }
 
+/// A host's sleep between two polls does not run a helper's time out: an hour's gap counts as
+/// [`GAP_MOST`], while polls on an awake host, on time or late, count whole and reach the cap.
+#[test]
+fn a_host_s_sleep_is_not_the_helper_s_time() {
+    let mut now = MonoTime::from_nanos(7);
+    let mut awake = Awake::since(now);
+    let mut after = |gap: Duration| {
+        now = now.saturating_add(gap);
+        awake.read(now)
+    };
+    assert_eq!(after(POLL), POLL);
+    assert_eq!(after(Duration::from_secs(3600)), POLL + GAP_MOST);
+    let late = Duration::from_millis(900);
+    assert_eq!(after(late), POLL + GAP_MOST + late);
+    let polls = TIME_MOST.as_nanos() / POLL.as_nanos();
+    let ran = (0..polls).fold(Duration::ZERO, |_, _| after(POLL));
+    assert_eq!(ran, TIME_MOST + POLL + GAP_MOST + late);
+}
+
 /// A cancel kills the helper at once, and its process is gone when the end is known.
 #[test]
 fn a_cancelled_helper_is_killed_at_once() {
     let test = "a_cancelled_helper_is_killed_at_once";
     stand_in(test);
     let seats = one_seat("cancel");
-    let helper = Helper::start(run_of(test, "sleep", ROOMY, &seats), drain, |_, _, _| {}).unwrap();
+    let helper = Helper::start(
+        run_of(test, "sleep", ROOMY, &seats),
+        drain,
+        |_| {},
+        |_, _, _| {},
+    )
+    .unwrap();
     let pid = pid_of(&helper);
     assert!(host::alive(pid));
     let clock = OsClock::new();
@@ -367,9 +439,21 @@ fn with_no_room_said_helpers_run_one_at_a_time() {
     let test = "with_no_room_said_helpers_run_one_at_a_time";
     stand_in(test);
     let seats = seats_of("turns", 3, || None);
-    let first = Helper::start(run_of(test, "sleep", ROOMY, &seats), drain, |_, _, _| {}).unwrap();
+    let first = Helper::start(
+        run_of(test, "sleep", ROOMY, &seats),
+        drain,
+        |_| {},
+        |_, _, _| {},
+    )
+    .unwrap();
     pid_of(&first);
-    let second = Helper::start(run_of(test, "sleep", ROOMY, &seats), drain, |_, _, _| {}).unwrap();
+    let second = Helper::start(
+        run_of(test, "sleep", ROOMY, &seats),
+        drain,
+        |_| {},
+        |_, _, _| {},
+    )
+    .unwrap();
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(second.pid(), None, "the second started beside the first");
     first.cancel();
@@ -386,12 +470,19 @@ fn a_helper_cancelled_while_it_waits_for_a_seat_never_starts() {
     let test = "a_helper_cancelled_while_it_waits_for_a_seat_never_starts";
     stand_in(test);
     let seats = one_seat("waiting");
-    let first = Helper::start(run_of(test, "sleep", ROOMY, &seats), drain, |_, _, _| {}).unwrap();
+    let first = Helper::start(
+        run_of(test, "sleep", ROOMY, &seats),
+        drain,
+        |_| {},
+        |_, _, _| {},
+    )
+    .unwrap();
     pid_of(&first);
     let (ends, ended) = mpsc::channel();
     let second = Helper::start(
         run_of(test, "sleep", ROOMY, &seats),
         drain,
+        |_| {},
         move |end, seen, said| ends.send((end.clone(), seen, said)).unwrap(),
     )
     .unwrap();
@@ -413,8 +504,15 @@ fn with_room_for_their_caps_helpers_run_side_by_side_on_every_seat() {
     let test = "with_room_for_their_caps_helpers_run_side_by_side_on_every_seat";
     stand_in(test);
     let seats = seats_of("side", 3, || Some(1 << 40));
-    let start =
-        || Helper::start(run_of(test, "sleep", ROOMY, &seats), drain, |_, _, _| {}).unwrap();
+    let start = || {
+        Helper::start(
+            run_of(test, "sleep", ROOMY, &seats),
+            drain,
+            |_| {},
+            |_, _, _| {},
+        )
+        .unwrap()
+    };
     let first = start();
     let others = [start(), start()];
     pid_of(&first);
@@ -440,8 +538,15 @@ fn helpers_run_side_by_side_only_as_their_caps_fit_the_room() {
     stand_in(test);
     // The stand-ins hold a few MiB each, far from half a cap.
     let seats = seats_of("room", 3, || Some(ROOMY.memory * 5 / 2));
-    let start =
-        || Helper::start(run_of(test, "sleep", ROOMY, &seats), drain, |_, _, _| {}).unwrap();
+    let start = || {
+        Helper::start(
+            run_of(test, "sleep", ROOMY, &seats),
+            drain,
+            |_| {},
+            |_, _, _| {},
+        )
+        .unwrap()
+    };
     let first = start();
     let second = start();
     pid_of(&first);
@@ -466,8 +571,15 @@ fn helpers_take_seats_in_the_order_they_were_started() {
     let test = "helpers_take_seats_in_the_order_they_were_started";
     stand_in(test);
     let seats = one_seat("order");
-    let start =
-        || Helper::start(run_of(test, "sleep", ROOMY, &seats), drain, |_, _, _| {}).unwrap();
+    let start = || {
+        Helper::start(
+            run_of(test, "sleep", ROOMY, &seats),
+            drain,
+            |_| {},
+            |_, _, _| {},
+        )
+        .unwrap()
+    };
     let first = start();
     pid_of(&first);
     let second = start();
@@ -536,6 +648,52 @@ fn a_helper_alone_always_runs_at_a_cap_no_larger_than_the_room() {
     assert_eq!(seat_cap(ceiling, beside), ceiling);
 }
 
+/// A file that takes no lock, as one of an NFS home without its lock service.
+#[cfg(target_os = "linux")]
+fn no_lock() -> File {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut path_alone = File::options();
+    path_alone.read(true).custom_flags(libc::O_PATH);
+    path_alone.open(std::env::temp_dir()).unwrap()
+}
+
+/// A file that takes no lock: a pipe, which Linux alone locks.
+#[cfg(not(target_os = "linux"))]
+fn no_lock() -> File {
+    #[cfg(unix)]
+    use std::os::fd::OwnedFd as Owned;
+    #[cfg(windows)]
+    use std::os::windows::io::OwnedHandle as Owned;
+    let (read, _) = io::pipe().unwrap();
+    File::from(Owned::from(read))
+}
+
+/// Where the seats' file system takes no lock, on the guard or on a seat, a process's helpers still
+/// run, one at a time, each capped as a helper alone.
+#[test]
+fn seats_that_take_no_lock_run_one_helper_of_a_process_at_a_time() {
+    const ROOM: u64 = 2 << 30;
+    let seats = seats_of("no-lock", 1, || Some(ROOM));
+    let guard = guard_of(std::process::id(), "no-lock-guard");
+    let locks = || File::create(&guard).unwrap();
+    for (guard, seat) in [(no_lock(), no_lock()), (locks(), no_lock())] {
+        assert!(matches!(seat.try_lock(), Err(TryLockError::Error(_))));
+        let files = [seat];
+        let try_for = |place: &Place| try_seat(&seats, 3 << 30, place, &guard, &files, true);
+        let first = Place::join(&seats.guard, Ask::of_a_call());
+        let second = Place::join(&seats.guard, Ask::of_a_call());
+        match try_for(&first) {
+            Tried::Seated(0, beside) => assert_eq!(seat_cap(3 << 30, beside), ROOM),
+            tried => panic!("{tried:?}"),
+        }
+        assert!(second.first());
+        assert!(matches!(try_for(&second), Tried::Full));
+        drop(first);
+        assert!(matches!(try_for(&second), Tried::Seated(0, _)));
+    }
+    std::fs::remove_file(guard).unwrap();
+}
+
 /// The guest's RAM is named to the room while its hold lives, and no longer once it drops.
 #[test]
 fn the_guests_ram_is_named_to_the_room_while_its_hold_lives() {
@@ -575,6 +733,75 @@ fn the_guests_untouched_pages_are_unresident() {
     assert!((len / 2 - (2 << 20)..=len / 2).contains(&left), "{left}");
     // SAFETY: the mapping made above, which nothing refers to past here.
     assert_eq!(unsafe { libc::munmap(at, LEN) }, 0);
+}
+
+/// On Windows too: of a section's view the pages it has not touched are not resident, and those
+/// it has touched are.
+#[cfg(windows)]
+#[test]
+fn the_guests_untouched_pages_are_unresident_on_windows() {
+    use crate::core::num::ToU64 as _;
+    use crate::core::platform::os::vm::{HostVm as _, KernReturn};
+    const LEN: u64 = 64 << 20;
+    let vm = crate::os::OsVm::new();
+    let at = vm.allocate_anywhere(LEN).expect("a section's view");
+    let range = [(at.addr().to_u64(), LEN)];
+    assert_eq!(host::unresident(&range), LEN);
+    // SAFETY: the first half lies in the view, which nothing else holds.
+    unsafe { std::ptr::write_bytes(at.as_ptr::<u8>(), 1, usize::try_from(LEN / 2).unwrap()) };
+    // Windows may bring in a few pages past the touched half.
+    let left = host::unresident(&range);
+    assert!((LEN / 2 - (2 << 20)..=LEN / 2).contains(&left), "{left}");
+    assert_eq!(vm.deallocate(at, LEN), KernReturn::SUCCESS);
+}
+
+/// The room is what the host has free less what the guest has still to touch, and no more than
+/// processes may still commit, out of which the guest's untouched RAM does not come again.
+#[test]
+fn the_room_leaves_the_guest_its_untouched_ram_and_keeps_to_the_commit_limit() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(room_of(6 * GIB, 2 * GIB, u64::MAX), 4 * GIB);
+    assert_eq!(room_of(6 * GIB, 2 * GIB, 5 * GIB), 4 * GIB);
+    assert_eq!(room_of(6 * GIB, 2 * GIB, 3 * GIB), 3 * GIB);
+    assert_eq!(room_of(2 * GIB, 6 * GIB, 3 * GIB), 0);
+}
+
+/// Memory a program commits and does not touch takes no physical memory from the host, so it is
+/// free still, though it is charged. Other processes' memory moves meanwhile: one try of a few
+/// has to see none of it gone.
+#[cfg(windows)]
+#[test]
+fn memory_committed_and_not_touched_is_free_still_on_windows() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const LEN: usize = 2 << 30;
+    let took = |_| {
+        let (free, committable) = (host::free_memory()?, host::committable()?);
+        // SAFETY: a new private allocation, released below, that nothing touches.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!at.is_null(), "{}", std::io::Error::last_os_error());
+        let now = (host::free_memory()?, host::committable()?);
+        // SAFETY: the allocation made above, whole.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+        Some((
+            free.saturating_sub(now.0),
+            committable.saturating_sub(now.1),
+        ))
+    };
+    let tries: Vec<_> = (0..5).map_while(took).collect();
+    let half = u64::try_from(LEN / 2).unwrap();
+    assert!(
+        (tries.iter()).any(|&(free, charged)| free < half && charged > half),
+        "{tries:?}"
+    );
 }
 
 /// A helper ends with the process that started it, which exits without a word to it: on Linux
@@ -755,8 +982,9 @@ fn a_helper_whose_program_is_missing_never_starts() {
         limits: ROOMY,
         seats: seats.clone(),
         label: "test missing".to_owned(),
+        ask: Ask::of_a_call(),
     };
-    let helper = Helper::start(run, drain, |_, _, _| {}).unwrap();
+    let helper = Helper::start(run, drain, |_| {}, |_, _, _| {}).unwrap();
     let end = helper.wait();
     assert!(matches!(end, HelperEnd::NotStarted(_)), "{end:?}");
     assert_eq!(helper.pid(), None);
@@ -793,4 +1021,273 @@ fn footprints_keep_the_peak_and_the_most_growth_between_two_reads() {
     let mut one = Footprints::default();
     one.read(500);
     assert_eq!((one.peak, one.most_growth, one.reads), (500, 0, 1));
+}
+
+/// A guess's helper is let beside this process's others only where all of them, each counted at
+/// what one is expected to hold at the least, fit in the ceiling of one and in the host's room, the
+/// other processes' helpers at their ceilings; its cap is what they may hold together.
+#[test]
+fn a_guess_takes_a_seat_only_within_one_helpers_memory() {
+    const MIB: u64 = 1 << 20;
+    let (ceiling, expected) = (3 << 30, 512 * MIB);
+    let cap = |room, others, running: &[u64]| guess_cap(ceiling, room, others, running, expected);
+    let roomy = Some(64 << 30);
+    assert_eq!(cap(None, 0, &[]), None);
+    assert_eq!(cap(roomy, 0, &[]), Some(ceiling));
+    assert_eq!(cap(roomy, 0, &[100 * MIB; 5]), Some(ceiling));
+    assert_eq!(cap(roomy, 0, &[100 * MIB; 6]), None);
+    assert_eq!(cap(roomy, 0, &[2600 * MIB]), None);
+    // What this process's helpers hold is out of the room already.
+    assert_eq!(cap(Some(924 * MIB), 0, &[100 * MIB]), Some(1024 * MIB));
+    assert_eq!(cap(Some(923 * MIB), 0, &[100 * MIB]), None);
+    assert_eq!(cap(Some(4 << 30), 1, &[]), Some(1 << 30));
+    assert_eq!(cap(Some(3 << 30), 1, &[]), None);
+    // A driver whose helpers held more is expected to again.
+    assert_eq!(
+        guess_cap(ceiling, roomy, 0, &[0], 1536 * MIB),
+        Some(ceiling)
+    );
+    assert_eq!(guess_cap(ceiling, roomy, 0, &[0], 1537 * MIB), None);
+    assert_eq!([1, 4, 8, 16].map(guesses_most), [1, 1, 2, 4]);
+}
+
+/// Helpers asked for take their seats ahead of a guess's that waited before them, and a guess a
+/// call joined is one of them.
+#[test]
+fn helpers_asked_for_wait_ahead_of_guesses() {
+    let guard = guard_of(std::process::id(), "ahead");
+    let guess = || Ask::of_a_guess(Box::new(|| false));
+    let (early, late) = (guess(), guess());
+    let first = Place::join(&guard, early);
+    let second = Place::join(&guard, late.clone());
+    let who = |places: [&Place; 2]| places.map(Place::first);
+    assert_eq!(who([&first, &second]), [true, false]);
+    let call = Place::join(&guard, Ask::of_a_call());
+    assert_eq!((who([&first, &second]), call.first()), ([false; 2], true));
+    late.joined();
+    assert_eq!(
+        (who([&first, &second]), call.first()),
+        ([false, true], false)
+    );
+}
+
+/// A guess's helper runs beside one asked for on seats that admit no second one asked for; the
+/// next one asked for takes its seat beside the guess's all the same, the guess's memory free to
+/// it.
+#[test]
+fn a_guess_runs_beside_a_helper_and_keeps_none_waiting() {
+    let test = "a_guess_runs_beside_a_helper_and_keeps_none_waiting";
+    stand_in(test);
+    let limits = Limits {
+        memory: 3 << 30,
+        time: Duration::from_secs(60),
+    };
+    // Room for one helper at its ceiling, and not for two. Eight seats allow two guesses.
+    let seats = seats_of("guess", 8, || Some(4 << 30));
+    let start = |ask: Ask| {
+        let mut run = run_of(test, "sleep", limits, &seats);
+        run.ask = ask;
+        Helper::start(run, drain, |_| {}, |_, _, _| {}).unwrap()
+    };
+    let guess = || Ask::of_a_guess(Box::new(|| false));
+    let asked = start(Ask::of_a_call());
+    pid_of(&asked);
+    let guesses = [start(guess()), start(guess())];
+    for guess in &guesses {
+        pid_of(guess);
+    }
+    let third = start(guess());
+    std::thread::sleep(POLL * 5);
+    assert_eq!(third.pid(), None);
+    asked.cancel();
+    asked.wait();
+    // No helper asked for runs, so the next is one alone.
+    let next = start(Ask::of_a_call());
+    pid_of(&next);
+    for helper in guesses.iter().chain([&third, &next]) {
+        helper.cancel();
+        helper.wait();
+    }
+    seats.remove_files();
+}
+
+/// Of the guesses' helpers, the one started last is killed once this process's helpers together
+/// hold more than they may, and the helper asked for runs on.
+#[test]
+fn the_last_guess_gives_way_to_a_helper_that_grows() {
+    let test = "the_last_guess_gives_way_to_a_helper_that_grows";
+    stand_in(test);
+    let limits = Limits {
+        memory: 3 << 29,
+        time: Duration::from_secs(60),
+    };
+    let seats = seats_of("gives-way", 8, || Some(1 << 40));
+    let mut asked = run_of(test, "grow", limits, &seats);
+    // The one asked for may grow to all of the 2 GiB its stand-in takes.
+    asked.limits.memory = 3 << 30;
+    let mut guess = run_of(test, "sleep", limits, &seats);
+    guess.ask = Ask::of_a_guess(Box::new(|| false));
+    let guess = Helper::start(guess, drain, |_| {}, |_, _, _| {}).unwrap();
+    pid_of(&guess);
+    let asked = Helper::start(asked, drain, |_| {}, |_, _, _| {}).unwrap();
+    match guess.wait() {
+        HelperEnd::GaveWay { bytes, cap } => {
+            assert_eq!(cap, limits.memory);
+            assert!(bytes > cap, "{bytes}");
+        }
+        end => panic!("{end:?}"),
+    }
+    assert!(host::alive(pid_of(&asked)));
+    asked.cancel();
+    assert_eq!(asked.wait(), HelperEnd::Cancelled);
+    seats.remove_files();
+}
+
+/// A guess's helper ends cancelled once its library is gone: a running one is killed, and one that
+/// waits starts none.
+#[test]
+fn a_guess_ends_with_its_library() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let test = "a_guess_ends_with_its_library";
+    stand_in(test);
+    let gone = Arc::new(AtomicBool::new(false));
+    let guess = || {
+        let gone = Arc::clone(&gone);
+        Ask::of_a_guess(Box::new(move || gone.load(Ordering::SeqCst)))
+    };
+    assert_eq!(guess().now(), Asked::Guessed);
+    // Four seats allow one guess.
+    let seats = seats_of("gone", 4, || Some(1 << 40));
+    let start = || {
+        let mut run = run_of(test, "sleep", ROOMY, &seats);
+        run.ask = guess();
+        Helper::start(run, drain, |_| {}, |_, _, _| {}).unwrap()
+    };
+    let running = start();
+    pid_of(&running);
+    let waiting = start();
+    std::thread::sleep(POLL * 3);
+    assert_eq!(waiting.pid(), None);
+    gone.store(true, Ordering::SeqCst);
+    assert_eq!(running.wait(), HelperEnd::Cancelled);
+    assert_eq!(waiting.wait(), HelperEnd::Cancelled);
+    assert_eq!(waiting.pid(), None);
+    seats.remove_files();
+}
+
+/// Eight guesses none of which a call ever joins, on a host of four CPUs, keep no helper asked for
+/// waiting: one of them runs at a time, on no seat, so four asked for run on all four seats beside
+/// it as they would with no guess; and all eight end once their library is gone.
+#[test]
+fn wrong_guesses_on_a_small_host_keep_nothing_waiting() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let test = "wrong_guesses_on_a_small_host_keep_nothing_waiting";
+    stand_in(test);
+    let seats = seats_of("wrong", 4, || Some(1 << 40));
+    let gone = Arc::new(AtomicBool::new(false));
+    let start = |ask: Ask| {
+        let mut run = run_of(test, "sleep", ROOMY, &seats);
+        run.ask = ask;
+        Helper::start(run, drain, |_| {}, |_, _, _| {}).unwrap()
+    };
+    let held = start(Ask::of_a_call());
+    pid_of(&held);
+    let guesses: Vec<Helper> = (0..8)
+        .map(|_| {
+            let gone = Arc::clone(&gone);
+            start(Ask::of_a_guess(Box::new(move || {
+                gone.load(Ordering::SeqCst)
+            })))
+        })
+        .collect();
+    let guessed = pid_of(&guesses[0]);
+    let asked: Vec<Helper> = (0..3).map(|_| start(Ask::of_a_call())).collect();
+    for helper in &asked {
+        pid_of(helper);
+    }
+    assert!(host::alive(guessed));
+    assert!(guesses[1..].iter().all(|guess| guess.pid().is_none()));
+    gone.store(true, Ordering::SeqCst);
+    for guess in &guesses {
+        assert_eq!(guess.wait(), HelperEnd::Cancelled);
+    }
+    assert!(!host::alive(guessed));
+    for helper in asked.iter().chain([&held]) {
+        assert!(host::alive(pid_of(helper)));
+        helper.cancel();
+        helper.wait();
+    }
+    seats.remove_files();
+}
+
+/// The guesses' helpers all end where one asked for finds no room beside the others' and waits; and
+/// one asked for that is given less room than they were given holds them to its own.
+#[test]
+fn guesses_end_before_a_helper_waits_for_room() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let test = "guesses_end_before_a_helper_waits_for_room";
+    stand_in(test);
+    let limits = Limits {
+        memory: 3 << 30,
+        time: Duration::from_secs(60),
+    };
+    let room = Arc::new(AtomicU64::new(4 << 30));
+    let read = Arc::clone(&room);
+    let seats = seats_of("before", 8, move || Some(read.load(Ordering::SeqCst)));
+    let start = |ask: Ask, mode| {
+        let mut run = run_of(test, mode, limits, &seats);
+        run.ask = ask;
+        Helper::start(run, drain, |_| {}, |_, _, _| {}).unwrap()
+    };
+    let guesses = || -> [Helper; 2] {
+        let guess = || Ask::of_a_guess(Box::new(|| false));
+        let guesses = [start(guess(), "hold"), start(guess(), "hold")];
+        for guess in &guesses {
+            pid_of(guess);
+        }
+        // Until their footprints are read at what they hold.
+        let read = || {
+            let lines = LINES.lock();
+            let ours = lines.iter().find(|line| line.guard == seats.guard);
+            ours.map_or(0, |line| line.guesses().1)
+        };
+        let clock = OsClock::new();
+        let began = clock.now_mono();
+        while read() < 512 << 20 {
+            let waited = clock.now_mono().saturating_duration_since(began);
+            assert!(waited < limits.time, "{}", read());
+            std::thread::sleep(POLL);
+        }
+        guesses
+    };
+    let gave_way = |end| matches!(end, HelperEnd::GaveWay { .. });
+    let held = start(Ask::of_a_call(), "sleep");
+    pid_of(&held);
+    let ended = guesses();
+    // No room for two helpers at their ceilings: this one waits for the one that runs.
+    let waits = start(Ask::of_a_call(), "sleep");
+    for guess in &ended {
+        assert!(gave_way(guess.wait()));
+    }
+    assert_eq!(waits.pid(), None);
+    held.cancel();
+    pid_of(&waits);
+    waits.cancel();
+    waits.wait();
+    // The host's memory went since the guesses started. The one asked for holds more than the room
+    // and less than its own cap, which has the guesses' memory in it: it stays until one of them
+    // gives way, however late their next reads come.
+    let [first, last] = guesses();
+    room.store(1 << 30, Ordering::SeqCst);
+    let fills = start(Ask::of_a_call(), "fill");
+    let end = last.wait();
+    assert!(
+        matches!(end, HelperEnd::GaveWay { bytes, cap } if bytes > cap && cap > 1 << 30 && cap < 2 << 30),
+        "{end:?}"
+    );
+    for helper in [&first, &fills] {
+        helper.cancel();
+        helper.wait();
+    }
+    seats.remove_files();
 }

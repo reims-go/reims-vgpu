@@ -9,6 +9,7 @@
 #import <objc/runtime.h>
 
 #include "RgfxReplyReader.hpp"
+#include "RgfxRingWriter.hpp"
 #include "RgfxSerializer.hpp"
 
 #include <mach/mach.h>
@@ -28,7 +29,6 @@ RGFX_LOG_UNRECOGNIZED
 @end
 
 @interface RgfxSharedEvent () <RgfxMetalSharedEventInternals>
-- (void)rgfxRaiseTo:(uint64_t)value;
 @end
 
 namespace {
@@ -92,10 +92,10 @@ bool rgfxSendRightOnly(mach_port_t port)
 	return (type & MACH_PORT_TYPE_SEND) != 0 && (type & MACH_PORT_TYPE_RECEIVE) == 0;
 }
 
-// The tokens this process holds for its events, where the kext names events by token
-// (RgfxShareEventByToken, RgfxTakeEventByToken), by the port of each: one reference of each,
-// taken out by the event of the port as it goes, which lets go of it once its port reference is
-// gone (rgfxTakeToken). Its lock is never destroyed, as gPortsLock is.
+// The tokens this process holds for its events (RgfxShareEventByToken, RgfxTakeEventByToken), by
+// the port of each: one reference of each, taken out by the event of the port as it goes, which
+// lets go of it once its port reference is gone (rgfxTakeToken). Its lock is never destroyed, as
+// gPortsLock is.
 std::mutex &gTokensLock = *new std::mutex();
 std::map<mach_port_t, IOSurfaceRef> &gTokens = *new std::map<mach_port_t, IOSurfaceRef>();
 
@@ -155,8 +155,6 @@ mach_port_t RgfxShareEventByToken(const RgfxEventTokenCalls *calls, uint64_t eve
 bool RgfxTakeEventByToken(const RgfxEventTokenCalls *calls, mach_port_t port, uint64_t event,
                           uint64_t *value)
 {
-	if (calls == nullptr)
-		return false;
 	// The kernel looks the port up in this task, and moves nothing: a port that is no
 	// IOSurface's answers no surface.
 	IOSurfaceRef token = IOSurfaceLookupFromMachPort(port);
@@ -244,6 +242,21 @@ bool RgfxHoldsSharedEventToken(mach_port_t port)
                               label:(NSString *)label
                              device:(id<MTLDevice>)device
                          serializer:(RgfxSerializer *)serializer
+                             reader:(RgfxReplyReader *)reader
+{
+	if (reader != nullptr)
+		reader->beginEventImport();
+	RgfxSharedEvent *event = [self sharedEventFromPort:port label:label device:device serializer:serializer];
+	[event rgfxRegisterWithReplyReader:reader];
+	if (reader != nullptr)
+		reader->endEventImport();
+	return event;
+}
+
++ (instancetype)sharedEventFromPort:(mach_port_t)port
+                              label:(NSString *)label
+                             device:(id<MTLDevice>)device
+                         serializer:(RgfxSerializer *)serializer
 {
 	if (!rgfxSendRightOnly(port))
 		return nil;
@@ -291,10 +304,7 @@ bool RgfxHoldsSharedEventToken(mach_port_t port)
 	return ev;
 }
 
-- (BOOL)rgfxIsAlias
-{
-	return _original != nil;
-}
+RGFX_ANSWERS(BOOL, rgfxIsAlias, _original != nil)
 
 - (void)dealloc
 {
@@ -344,12 +354,17 @@ bool RgfxHoldsSharedEventToken(mach_port_t port)
 	});
 }
 
-// The value reached `value` (a command buffer's signal the host posted, or the CPU's set): it
-// rises to it where it is higher, and each pending notifyListener block whose value it reached
-// fires on its listener's queue, in registration order, with the value it was registered at, as
-// Metal's do (measured).
+// The value reached `value` (a command buffer's signal the host posted, one a completed command
+// buffer waited for, or the CPU's set): it rises to it where it is higher, and each pending
+// notifyListener block whose value it reached fires on its listener's queue, in registration
+// order, with the value it was registered at, as Metal's do (measured). An alias's is its
+// original's.
 - (void)rgfxRaiseTo:(uint64_t)value
 {
+	if (_original != nil) {
+		[_original rgfxRaiseTo:value];
+		return;
+	}
 	NSMutableArray<RgfxSharedEventPending *> *fired = [NSMutableArray array];
 	[_valueChanged lock];
 	if (value > _signaledValue)
@@ -373,18 +388,12 @@ bool RgfxHoldsSharedEventToken(mach_port_t port)
 // --- MTLSharedEvent ----------------------------------------------------------
 
 // Its trace id (RgfxInterop.h), taken as it was made.
-- (uint64_t)globalTraceObjectID
-{
-	return _traceId;
-}
+RGFX_ANSWERS(uint64_t, globalTraceObjectID, _traceId)
 
 // The event as an IOSurface shared event, which Core Image asks for: the event itself, as Metal's
 // (measured on the M3 Max under macOS 27: the same object, of its own class; a plain MTLEvent
 // answers no such member).
-- (id)IOSurfaceSharedEvent
-{
-	return self;
-}
+RGFX_ANSWERS(id, IOSurfaceSharedEvent, self)
 
 - (uint64_t)signaledValue
 {
@@ -414,26 +423,33 @@ bool RgfxHoldsSharedEventToken(mach_port_t port)
 // unit test), the wait takes the ring meanwhile; the device's reader reads none, its signals
 // coming from the queues' readers, which the completion thread drives. Its deadline is the
 // caller's, Metal's own API, so it stays where the device's other waits for the host have none
-// (RgfxAnswerWait.hpp): NO past it is Metal's answer too.
+// (RgfxAnswerWait.hpp): NO past it is Metal's answer too. It is on the guest's clock and not on the
+// time of day, which moves forward at a resume of the VM by as long as it was suspended, and
+// either way when it is set.
 - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds
 {
 	if (_original != nil)
 		return [_original waitUntilSignaledValue:value timeoutMS:milliseconds];
-	NSDate *deadline =
-	    [NSDate dateWithTimeIntervalSinceNow:static_cast<double>(milliseconds) / 1000.0];
+	uint64_t deadline;
+	if (__builtin_mul_overflow(milliseconds, NSEC_PER_MSEC, &deadline) ||
+	    __builtin_add_overflow(deadline, rgfxGuestClockNs(), &deadline)) {
+		deadline = UINT64_MAX;
+	}
 	for (;;) {
 		[_valueChanged lock];
 		BOOL reached = _signaledValue >= value;
 		BOOL pumps = _reader != nullptr && _reader->hasRing() && !_reader->driven();
-		if (!reached && !pumps) {
-			[_valueChanged waitUntilDate:deadline];
+		const uint64_t now = rgfxGuestClockNs();
+		if (!reached && !pumps && now < deadline) {
+			const double left = static_cast<double>(deadline - now) / NSEC_PER_SEC;
+			[_valueChanged waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:left]];
 		}
 		reached = _signaledValue >= value;
 		[_valueChanged unlock];
 		if (reached) {
 			return YES;
 		}
-		if ([deadline timeIntervalSinceNow] <= 0) {
+		if (rgfxGuestClockNs() >= deadline) {
 			return NO;
 		}
 		if (pumps && _reader->pump() == 0) {
@@ -484,17 +500,18 @@ bool RgfxHoldsSharedEventToken(mach_port_t port)
 	}
 }
 
-// The event's port: a port of the kext's that names its host event, given at the first ask and
+// The event's port: a token's, which the kext names its host event by, given at the first ask and
 // the same name at each (measured: Metal's, oracle_events refs), which the event holds a send
 // reference of; the one it was made from for an event made from a port or a handle.
-// MACH_PORT_NULL where the kext gave none, or the device carries no event across processes.
+// MACH_PORT_NULL where the kext gave none, which the next ask asks again (its table of names or
+// its ring may have been full), or the device carries no event across processes.
 - (mach_port_t)eventPort
 {
 	std::lock_guard<std::mutex> hold(_portLock);
 	if (!_portAsked && _serializer != nullptr && _serializer->sharesEvents()) {
-		_portAsked = YES;
 		_eventPort = _serializer->shareEvent([self rgfxObjId]);
-		_holdsPortRef = _eventPort != MACH_PORT_NULL;
+		_portAsked = _eventPort != MACH_PORT_NULL;
+		_holdsPortRef = _portAsked;
 		if (_eventPort != MACH_PORT_NULL)
 			rgfxNamePort(_eventPort, self);
 	}
@@ -504,10 +521,7 @@ bool RgfxHoldsSharedEventToken(mach_port_t port)
 // The trace id of the label, which a handle made of the event asks for and keeps: none, the
 // device keeping no trace (measured: a handle made of an event whose labelTraceID answers 0
 // answers 0, oracle_events fake).
-- (uint64_t)labelTraceID
-{
-	return 0;
-}
+RGFX_ANSWERS(uint64_t, labelTraceID, 0)
 
 // The token another process makes the event from (newSharedEventWithHandle:): Metal's own
 // handle over the event's port, which takes a send reference of it of its own and keeps the
@@ -525,10 +539,7 @@ bool RgfxHoldsSharedEventToken(mach_port_t port)
 // NO: the event's value is never rolled back, as Metal's base shared event answers, which
 // neither x86 Mac's overrides (measured on the AMD 5300M and the Intel 630,
 // %spi-answers).
-- (BOOL)supportsRollback
-{
-	return NO;
-}
+RGFX_ANSWERS(BOOL, supportsRollback, NO)
 
 // --- NSSecureCoding: through an NSXPCCoder alone, as Metal's (measured, oracle_events coding:
 // a keyed archiver's encode and decode each raise, and the convenience archiver answers

@@ -7,13 +7,13 @@
 #import "RgfxMetalDevice+Resources.h"
 #include "RgfxLog.hpp"
 
+#include "RgfxAngleCaller.hpp"
 #import "RgfxBlockCall.h"
 #import "RgfxBuffer.h"
 #import "RgfxHeap.h"
 #import "RgfxIOSurface.h"
 #import "RgfxIndirectCommandBuffer.h"
 #import "RgfxMetalPrivate.h"
-#import "RgfxProtectionAsks.h"
 #import "RgfxRasterizationRateMap.h"
 #import "RgfxResidencySet.h"
 #import "RgfxStateCache.h"
@@ -25,6 +25,7 @@
 #include "RgfxSerializer.hpp"
 
 #import <objc/message.h>
+#include "RgfxGLCaller.hpp"
 
 #include <cstdio>
 #include <mutex>
@@ -45,10 +46,7 @@ std::string textureAsked(MTLTextureDescriptor *d)
 {
 	if (d == nil)
 		return "no descriptor";
-	unsigned long long protection = 0;
-	if ([d respondsToSelector:@selector(protectionOptions)])
-		protection =
-		    ((unsigned long long (*)(id, SEL))objc_msgSend)(d, @selector(protectionOptions));
+	const unsigned long long protection = rgfxProtectionAskedOf(d);
 	char line[320];
 	snprintf(line, sizeof(line),
 	         "a texture of format %lu, type %lu, %lux%lux%lu, array length %lu, %lu levels, "
@@ -107,6 +105,19 @@ const char *bufferCause(NSUInteger length, MTLResourceOptions options, NSUIntege
 	return "no room in the slabs, or the device never got the create";
 }
 
+// Lets `buffer` be drawn from a copy in the GPU's memory (RgfxChooseDrawCopies) where the code at
+// `caller` is ANGLE's, the buffer is Shared, and the GPU has memory of its own. The process's copies
+// take a quarter of what the GPU recommends at most: a driver may take memory past a full card's by
+// moving what lies there out over the bus, the frame's own targets among it, where a mesh left in
+// place costs its own reads alone.
+void letDrawCopy(RgfxMetalDevice *device, id<MTLBuffer> buffer, MTLResourceOptions options,
+                 const void *caller)
+{
+	if (buffer != nil && (options & MTLResourceStorageModeMask) == MTLResourceStorageModeShared &&
+	    ![device hasUnifiedMemory] && rgfxCalledByAngle(caller))
+		[(RgfxBuffer *)buffer rgfxLetDrawCopy:[device recommendedMaxWorkingSetSize] / 4];
+}
+
 // Why the device's no-copy buffer factory answered nil for `length` (RgfxBuffer's
 // bufferWithBytesNoCopy:..., which says no more).
 const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
@@ -129,16 +140,22 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
 	// A Shared buffer in a slab of the device region, which the host sees in place, a Managed
 	// one with its CPU copy there, a Private one the GPU's alone; none where Metal makes none, nor
 	// where the region has no room (RgfxBuffer.h).
+	// The OpenGL renderer's stream buffers lie in write-combined memory: a frame's data written
+	// there takes no room in the CPU's caches from the app's own.
+	const BOOL streamed = length >= kRgfxGLStreamBytes && options == 0 &&
+	                      rgfxCalledByGLStreams(__builtin_return_address(0));
 	id<MTLBuffer> buffer = [RgfxBuffer bufferForDeviceWithLength:length
 	                                                     options:options
 	                                                       bytes:nullptr
 	                                                   maxLength:[self maxBufferLength]
+	                                                   writeOnly:streamed
 	                                                       slabs:[self slabs]
 	                                                      device:self
 	                                                  serializer:[self serializer]];
 	if (buffer == nil)
 		noteNil("newBufferWithLength:options:",
 		        bufferCause(length, options, [self maxBufferLength]), bufferAsked(length, options));
+	letDrawCopy(self, buffer, options, __builtin_return_address(0));
 	return RgfxCounted(self, buffer);
 }
 
@@ -166,6 +183,7 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
 		            ? "bytes for a Private buffer"
 		            : bufferCause(length, options, [self maxBufferLength]),
 		        bufferAsked(length, options));
+	letDrawCopy(self, buffer, options, __builtin_return_address(0));
 	return RgfxCounted(self, buffer);
 }
 
@@ -196,8 +214,7 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	// A diagnostic of an ask for protection options; the make answers as without them.
-	rgfxNoteProtectionAsk(RgfxProtectionMake::texture, descriptor);
+	rgfxNoteProtectionAsk(descriptor);
 	// Where Metal's validation ends the process, so does the bundle, sending nothing; and the
 	// creators' nils past it (noTextureCause).
 	rgfxEndAtInvalidTextureDescriptor(descriptor, self);
@@ -207,8 +224,8 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
 		return nil;
 	}
 	// A Managed texture's CPU copy is a Shared buffer of the slabs where the host reads a copy
-	// wherever its buffer lies (RGFX_FEATURE_MANAGED_TEXTURE_SLABS), so the copies take the
-	// process's own pages and not the region every process shares; else a region block
+	// wherever its buffer lies (RGFX_FEATURE_MANAGED_TEXTURE_SLABS), so the copies lie in the
+	// Shared pool where the device has one, not the region every process shares; else a region block
 	// (textureWithManagedDescriptor:, which makes none without its copy where one holds it).
 	if (descriptor != nil && descriptor.storageMode == MTLStorageModeManaged &&
 	    [self region] != nullptr && [self serializer] != nullptr) {
@@ -247,8 +264,7 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
 // host carries no shared textures (rgfxTextureShare).
 - (id<MTLTexture>)newSharedTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	// A diagnostic of an ask for protection options; the make answers as without them.
-	rgfxNoteProtectionAsk(RgfxProtectionMake::texture, descriptor);
+	rgfxNoteProtectionAsk(descriptor);
 	const char *creator = "newSharedTextureWithDescriptor:";
 	if (descriptor != nil && descriptor.storageMode != MTLStorageModePrivate) {
 		noteNil(creator, "a storage mode other than Private", textureAsked(descriptor));
@@ -301,8 +317,7 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
                                  iosurface:(IOSurfaceRef)iosurface
                                      plane:(NSUInteger)plane
 {
-	// A diagnostic of an ask for protection options; the make answers as without them.
-	rgfxNoteProtectionAsk(RgfxProtectionMake::surfaceTexture, descriptor);
+	rgfxNoteProtectionAsk(descriptor);
 	// Where Metal ends the process, so does the bundle, sending nothing; else over this
 	// process's copy of the plane in the device region, synced with the surface's pages
 	// (RgfxIOSurface.h).
@@ -332,7 +347,6 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
                                      plane:(NSUInteger)plane
                                      slice:(NSUInteger)slice
 {
-	(void)slice;
 	return [self newTextureWithDescriptor:descriptor iosurface:iosurface plane:plane];
 }
 
@@ -353,8 +367,7 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
                                           offset:(NSUInteger)offset
                                      bytesPerRow:(NSUInteger)bytesPerRow
 {
-	// A diagnostic of an ask for protection options; the make answers as without them.
-	rgfxNoteProtectionAsk(RgfxProtectionMake::texture, descriptor);
+	rgfxNoteProtectionAsk(descriptor);
 	const char *creator = "newTiledTextureWithBytesNoCopy:length:deallocator:descriptor:offset:"
 	                      "bytesPerRow:";
 	if (deallocator != nil &&
@@ -425,8 +438,8 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
 
 // --- indirect command buffers ------------------------------------------------
 
-// Made on the host where it makes them (INDIRECT_COMMAND_BUFFERS, which the kext takes for the
-// bundle); nil where it does not, as before the wire carried them.
+// Made on the host, the CPU's encodes as slots: in chunked pages blocks of the process's where the
+// host takes them there, else in blocks of the process's region.
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:
                                     (MTLIndirectCommandBufferDescriptor *)descriptor
                                                        maxCommandCount:(NSUInteger)maxCount
@@ -436,23 +449,15 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
 	char asked[96];
 	snprintf(asked, sizeof(asked), "an indirect command buffer of %lu commands, options 0x%lx",
 	         (unsigned long)maxCount, (unsigned long)options);
-	if (([self caps]->features() & RGFX_FEATURE_INDIRECT_COMMAND_BUFFERS) == 0) {
-		RGFX_UNSUPPORTED("indirect command buffers (the host offers none)");
-		noteNil(creator, "the host offers none", asked);
-		return nil;
-	}
-	// Slots where the host takes them: in chunked pages blocks of the process's where it takes
-	// those too, else in blocks of the process's region.
-	const uint64_t features = [self caps]->features();
-	const bool slots = (features & RGFX_FEATURE_ICB_SLOTS) != 0;
+	const bool inPages = ([self caps]->features() & RGFX_FEATURE_ICB_SLOTS_IN_PAGES) != 0;
 	id<MTLIndirectCommandBuffer> icb =
 	    [RgfxIndirectCommandBuffer icbWithDescriptor:descriptor
 	                                 maxCommandCount:maxCount
 	                                         options:options
 	                                          device:self
 	                                      serializer:[self serializer]
-	                                     slotsRegion:slots ? [self region] : nullptr
-	                                    slotsInPages:(features & RGFX_FEATURE_ICB_SLOTS_IN_PAGES) != 0];
+	                                     slotsRegion:[self region]
+	                                    slotsInPages:inPages];
 	if (icb == nil)
 		noteNil(creator, "the factory made none", asked);
 	return RgfxCounted(self, icb);

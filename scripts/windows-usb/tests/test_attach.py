@@ -11,9 +11,32 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from attach import SessionState, bridge, forward, main
+from attach import SessionState, bridge, forward, main, qmp_name, qmp_socket
 from driver_pipe import Driver, SessionCancelled, driver_session, powershell, worker_arguments
 from usb_hub import Connection
+
+
+class SocketTest(unittest.TestCase):
+    def test_windows_path_hash(self):
+        for path in [r"D:\VMs\demo", r"\\?\D:\VMs\demo"]:
+            self.assertEqual(qmp_name(path), "dc902b21f8b26f6d.qmp")
+        self.assertEqual(qmp_name(r"\\server\share\vm"), qmp_name(r"\\?\UNC\server\share\vm"))
+
+    def test_new_then_temporary_then_per_vm_socket(self):
+        with TemporaryDirectory() as folder, patch.dict(os.environ, {"LOCALAPPDATA": folder, "TMP": folder}):
+            vm = Path(folder) / "vm"
+            vm.mkdir()
+            own = vm / "qmp.sock"
+            earlier = vm.parent / "reims-ctl" / qmp_name(vm)
+            current = earlier.parent / "run" / earlier.name
+            current.parent.mkdir(parents=True)
+            with patch.object(Path, "resolve", side_effect=AssertionError("must not resolve a socket")):
+                for socket in [own, earlier, current]:
+                    socket.touch()
+                    self.assertEqual(qmp_socket(vm, None), socket)
+                self.assertEqual(qmp_socket(vm, own), own)
+                with patch.dict(os.environ, {"LOCALAPPDATA": str(vm / ("a" * 110))}):
+                    self.assertEqual(qmp_socket(vm, None), earlier)
 
 
 class ImmediateExporter:

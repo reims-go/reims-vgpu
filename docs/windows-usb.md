@@ -31,7 +31,7 @@ go build -o .\build\windows-usb\qmp-relay.exe .\scripts\windows-usb\qmp-relay.go
   --wdi-simple 'C:\path\to\wdi-simple.exe'
 ```
 
-Use the VM directory shown by `reims-ctl list`. If the live QMP socket is elsewhere, pass its path with `--qmp`. Omit `--wdi-simple` for composite devices or when the runtime bundle contains the pinned helper.
+Use the VM directory shown by `reims-ctl list`. Pass the live QMP socket from `reims-ctl show` with `--qmp` when available. Otherwise the helper checks `%LOCALAPPDATA%\reims-ctl\run\<hash>.qmp`, the temporary directory used by older builds, then the VM's `qmp.sock`. Omit `--wdi-simple` for composite devices or when the runtime bundle contains the pinned helper.
 
 ## Bluetooth driver transaction
 

@@ -283,6 +283,7 @@ def serve(peer, device, stopped):
                 raise ValueError("usbredir packet exceeds maximum size")
             session.dispatch(op, seq, receive(peer, length, finished))
     except (EOFError, ConnectionError):
-        pass
+        # Peer disconnect ends a redirection session, including a device mode switch.
+        return
     finally:
         session.close()

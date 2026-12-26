@@ -9,44 +9,27 @@
  * encoder is one of our RgfxResource wrappers; `rgfxId` reads its host handle (0 for
  * nil), as the convention requires.
  *
- * SINGLE vs ARRAY ops. Where RgfxEncoder has only the array form of a binding op
- * (e.g. renderSetVertexBuffers but no single vertex-buffer op), the single Metal
- * selector (setVertexBuffer:offset:atIndex:) forwards a one-element array at the given
- * index, exactly as the host reads it.
+ * SINGLE vs ARRAY ops. Where the wire has only the array form of a binding op (a stage's samplers,
+ * for one), the single Metal selector (setVertexSamplerState:atIndex:) forwards a one-element array
+ * at the given index, exactly as the host reads it.
  *
  * INLINE BYTES. The set*Bytes:length:atIndex: setters have no op of their own: the bytes go
  * to an upload chunk of the command buffer's in the device region (RgfxUploads.h), bound as a
  * buffer at their offset there.
  *
  * QUEUE BARRIERS. barrierAfterQueueStages:beforeStages: is RGFX_OP_QUEUE_BARRIER, with its raw
- * stages, at each call, where the device's word holds RGFX_FEATURE_QUEUE_BARRIER
- * (RgfxQueueBarrierDevice): the host carries it out on the encoder at its place, and the queue
- * keeps no fences for it. Where the word does not hold it (a host before the feature), the
- * barrier waits for every encoder made before it on the queue, through the queue's eight
- * barrier fences (RgfxBarrierSlot). Every encoder takes the next fence in turn, waits at its
- * start for the encoder that last took it, and updates it at its end, so the fence each encoder
- * updated last is done only once every earlier encoder of that fence is. A barrier then waits for
- * the other seven, which covers every encoder before it: over-synchronising, as the barrier may
- * (all stages, all resources). The order is the order the encoders were made in, which is the
- * queue's where its command buffers are committed in the order they were encoded. A queue takes
- * one form as it is made, for its life.
+ * stages, at each call: the host carries it out on the encoder at its place, and the queue keeps
+ * no fences for it. Every host offers RGFX_FEATURE_QUEUE_BARRIER, and the kext takes it.
  *
- * The render SPI-only ops with no public selector (provoking-vertex, alpha-test ref, line width,
- * point size, viewport-transform, primitive-restart, depth/stencil "cleared", resolve textures,
- * tile-dispatch in-region, vertex-amplification mode), the compute encoder's GPU-side
- * conditionals and loops (encodeStartIf/While/Else/DoWhile), its compressed-texture flush and
- * computeDispatchThreadsIndirect, and the blit fill-texture, fill-buffer-pattern4 and
- * invalidate-compressed ops each have an RgfxEncoder op, which the host decodes. These classes
- * send three of them: line width, provoking vertex and primitive restart. They send none of the
- * rest: the depth/stencil "cleared" hints do nothing, as Metal's base encoders do; tile
- * dispatches over a region, vertex-amplification modes and GPU-side control flow are refused and
- * logged (RgfxUnsupported.h); the blit fills and the invalidations raise an unrecognized
- * selector, as Metal's x86 encoders do; and the others are absent, as from the x86 Macs'
- * encoders (tests/protocol_members.txt). Of the ops, rt builds the alpha-test reference value, a
- * line width of 1, an enabled primitive restart and viewport transform, no resolve texture, and a
- * buffer fill of one byte value; the compressed-texture flush and the invalidations do nothing;
- * the rest are Unbuilt (crates/reims-vgpu-vulkan's rt_platform render.rs, compute.rs and
- * blit.rs). The public members of features the device does not support
+ * Of the render SPI with no public selector these classes send three: line width, provoking vertex
+ * and primitive restart. The depth/stencil "cleared" hints do nothing, as Metal's base encoders
+ * do; tile dispatches over a region, vertex-amplification modes and GPU-side control flow are
+ * refused and logged (RgfxUnsupported.h); the blit fills and the invalidations raise an
+ * unrecognized selector, as Metal's x86 encoders do; and the others are absent, as from the x86
+ * Macs' encoders (tests/protocol_members.txt). The wire has an op for each, which the host
+ * decodes and no RgfxEncoder method writes. Of the three sent, rt builds a line width of 1 and an
+ * enabled primitive restart (crates/reims-vgpu-vulkan's rt_platform render.rs). The public
+ * members of features the device does not support
  * (function tables, acceleration structures, mesh and object stages, counters, tensors,
  * depth bounds, colour attachment maps, depth store-action options) do nothing on the wire
  * and are logged (RgfxUnsupported.h).
@@ -56,8 +39,9 @@
 #include "RgfxLogOnce.hpp"
 #import "RgfxBuffer.h"
 #import "RgfxComputePipelineState.h"
+#import "RgfxDescriptorRead.h"
 #import "RgfxEvent.h"
-#import "RgfxFence.h"
+#import "RgfxGLFunction.h"
 #import "RgfxSharedEvent.h"
 #import "RgfxIOSurface.h"
 #import "RgfxIndirectCommandBuffer.h"
@@ -69,14 +53,15 @@
 #import "RgfxUnsupported.h"
 #import "RgfxUploads.h"
 
+#include <Block.h>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <deque>
 #include <mach/mach_time.h>
+#include <memory>
 #include <mutex>
 #include <os/lock.h>
-#include <time.h>
 #include <vector>
 
 // The GPU time of the process's command buffers completed and not yet handed to the kext, in
@@ -86,6 +71,7 @@
 std::atomic<uint64_t> gRgfxGpuNsPending{0};
 
 #include "RgfxCommitOrder.hpp"
+#include "RgfxPieces.hpp"
 #include "RgfxCompletionThread.hpp"
 #include "RgfxEncoder.hpp"
 #include "RgfxMemoryShadow.hpp"
@@ -95,14 +81,11 @@ std::atomic<uint64_t> gRgfxGpuNsPending{0};
 #include "RgfxRingWriter.hpp"
 #include "RgfxSerializer.hpp"
 #include "RgfxSubmittedWaits.hpp"
+#include "RgfxTextureUploads.hpp"
 #include "reims_graphics_wire.h"
 #include "RgfxLog.hpp"
 
 namespace {
-
-// The process's counts of the command buffers' waits for their submission in the kext
-// (RgfxCmdBuffer's rgfxWaitSubmittedInKext, RgfxSubmittedWaits.hpp).
-RgfxSubmittedWaits g_submittedWaits;
 
 // The guest's host time in seconds, the clock CACurrentMediaTime reads (mach_absolute_time).
 CFTimeInterval rgfxHostTime()
@@ -131,6 +114,36 @@ RGFX_LOG_UNRECOGNIZED
 {
 	return 0;
 }
+@end
+
+// One encoder of a command buffer whose descriptor asked for the encoders' execution status, which
+// the buffer's error names it by (MTLCommandBufferEncoderInfoErrorKey). The buffer and the encoder
+// both hold it: an encoder goes at its end, and is told its label and signposts till then.
+@interface RgfxEncoderInfo : NSObject <MTLCommandBufferEncoderInfo>
+@property(readwrite, nonatomic) NSString *label;
+@property(readwrite, nonatomic) MTLCommandEncoderErrorState errorState;
+- (void)rgfxAddSignpost:(NSString *)string;
+@end
+
+@implementation RgfxEncoderInfo {
+	NSMutableArray<NSString *> *_signposts;
+}
+RGFX_LOG_UNRECOGNIZED
+
+// The protocol's property is not declared copy, so the setter copies.
+- (void)setLabel:(NSString *)label
+{
+	_label = [label copy];
+}
+- (void)rgfxAddSignpost:(NSString *)string
+{
+	if (string == nil)
+		return;
+	if (_signposts == nil)
+		_signposts = [NSMutableArray array];
+	[_signposts addObject:[string copy]];
+}
+RGFX_ANSWERS(NSArray<NSString *> *, debugSignposts, [NSArray arrayWithArray:_signposts ?: @[]])
 @end
 
 namespace {
@@ -233,6 +246,15 @@ struct RgfxKept {
 		os_unfair_lock_unlock(&lock);
 	}
 
+	/// Keeps what `other` keeps too (a part's, RgfxCmdBuffer's rgfxCutPass).
+	void keepAll(RgfxKept &other)
+	{
+		os_unfair_lock_lock(&other.lock);
+		objects = other.objects;
+		resources = other.resources;
+		os_unfair_lock_unlock(&other.lock);
+	}
+
 	/// Lets every object go, outside the lock (a dealloc may run), landed first.
 	void clear()
 	{
@@ -255,6 +277,17 @@ void rgfxKeep(void *context, const void *object, bool resource)
 	if (resource)
 		kept->resources.push_back((__bridge RgfxResource *)object);
 	os_unfair_lock_unlock(&kept->lock);
+}
+
+/// Records on `enc` that its command buffer runs `state`, where the host is not known to have
+/// compiled it (RgfxEncoder::noteCompile).
+void rgfxNoteCompile(RgfxEncoder *enc, __unsafe_unretained id state)
+{
+	if (![state isKindOfClass:[RgfxPipelineState class]])
+		return;
+	const RgfxPipelineCompiled &compiled = [(RgfxPipelineState *)state rgfxCompiled];
+	if (!compiled->load(std::memory_order_acquire))
+		enc->noteCompile(compiled);
 }
 
 /// How an encoder names a resource (rgfxNote): only by its id (a pipeline, a state, a fence);
@@ -286,6 +319,7 @@ template <RgfxNaming how>
 __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsafe_unretained id obj,
                                                         bool *overSurface = nullptr)
 {
+	// (Of a buffer drawn from a copy no id is noted, below, so each write of it is seen here.)
 	uint64_t id = 0;
 	if (enc != nullptr && enc->namedBefore((__bridge const void *)obj, &id))
 		return id; // kept, and over no copy (RgfxEncoder::namedNote)
@@ -297,6 +331,9 @@ __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsa
 	__unsafe_unretained RgfxResource *r = (RgfxResource *)obj;
 	const bool surface = r->_rgfxSurfaceRoot != nil;
 	const bool shadows = RgfxMemoryShadow::anyLive();
+	const bool copies = __atomic_load_n(&r->_rgfxDrawCopies, __ATOMIC_RELAXED) != 0;
+	if (copies && (how == kRgfxWrites || how == kRgfxBinds))
+		RgfxEndDrawCopiesOf(r);
 	if (how != kRgfxNamed) {
 		if (overSurface != nullptr)
 			*overSurface = surface;
@@ -314,7 +351,7 @@ __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsa
 		}
 		// With no copy of app memory alive, this one has none, and never will: a resource's
 		// copy is made with it.
-		if (!surface && !shadows)
+		if (!surface && !shadows && !copies)
 			enc->namedNote((__bridge const void *)obj, id);
 	}
 	return id;
@@ -353,11 +390,130 @@ uint64_t rgfxBinds(RgfxEncoder *enc, __unsafe_unretained id obj, bool *overSurfa
 uint64_t rgfxUses(RgfxEncoder *enc, __unsafe_unretained id obj, MTLResourceUsage usage)
 {
 	const bool writes = (usage & MTLResourceUsageWrite) != 0;
-	if (writes)
+	if (writes) {
 		rgfxIOSurfaceNoteWrite(enc, obj);
+		RgfxEndDrawCopies(obj);
+	}
 	rgfxNoteShadowUse(enc, obj, writes);
 	rgfxIOSurfaceNoteUse(enc, obj);
 	return rgfxNamed(enc, obj);
+}
+
+/// Records that the op about to be put draws by the indices of `buffer`, named at `field` of its
+/// body, where it may be drawn from a copy (RgfxNoteDrawn).
+__attribute__((always_inline)) inline void rgfxNoteIndices(RgfxEncoder *enc,
+                                                           __unsafe_unretained id buffer,
+                                                           size_t field)
+{
+	if (__builtin_expect(RgfxMayDrawCopy(buffer), 0))
+		RgfxNoteDrawn(*enc, (RgfxBuffer *)buffer, enc->streamBytes() + RGFX_OP_BODY_OFFSET + field);
+}
+
+// A stage's bindings, for `op`, the stage's array op of the kind (RgfxEncoder::setBindings), each
+// noted and named as the encoder binds it. A texture is recorded in `surfaces`, the stage's
+// textures over IOSurfaces, where the stage keeps them. The caller holds each object for the call
+// (objc_externally_retained at the encoders).
+
+__attribute__((always_inline)) inline void rgfxSetBuffer(RgfxEncoder *enc, uint16_t op,
+                                                         __unsafe_unretained id buffer,
+                                                         NSUInteger offset, NSUInteger index)
+{
+	RgfxBufferBinding e = {};
+	e.buffer_obj_id = rgfxBinds(enc, buffer);
+	e.offset = offset;
+	enc->setBindings(op, index, &e, 1);
+}
+
+void rgfxSetBuffers(RgfxEncoder *enc, uint16_t op, const id<MTLBuffer> *buffers,
+                    const NSUInteger *offsets, NSRange range)
+{
+	std::vector<RgfxBufferBinding> b(range.length);
+	for (NSUInteger i = 0; i < range.length; i++) {
+		b[i].buffer_obj_id = rgfxBinds(enc, buffers[i]);
+		b[i].offset = offsets[i];
+	}
+	enc->setBindings(op, range.location, b.data(), static_cast<uint32_t>(range.length));
+}
+
+void rgfxSetStridedBuffers(RgfxEncoder *enc, uint16_t op, const id<MTLBuffer> *buffers,
+                           const NSUInteger *offsets, const NSUInteger *strides, NSRange range)
+{
+	std::vector<RgfxBufferStrideBinding> b(range.length);
+	for (NSUInteger i = 0; i < range.length; i++) {
+		b[i].buffer_obj_id = rgfxBinds(enc, buffers[i]);
+		b[i].offset = offsets[i];
+		b[i].stride = strides[i];
+	}
+	enc->setBindings(op, range.location, b.data(), static_cast<uint32_t>(range.length));
+}
+
+__attribute__((always_inline)) inline void rgfxSetTexture(RgfxEncoder *enc, uint16_t op,
+                                                          RgfxSurfaceBindings *surfaces,
+                                                          __unsafe_unretained id<MTLTexture> texture,
+                                                          NSUInteger index)
+{
+	bool overSurface = false;
+	RgfxTextureBinding e = {};
+	e.texture_obj_id = rgfxBinds(enc, texture, &overSurface);
+	if (surfaces != nullptr)
+		surfaces->bind(index, texture, overSurface);
+	enc->setBindings(op, index, &e, 1);
+}
+
+void rgfxSetTextures(RgfxEncoder *enc, uint16_t op, RgfxSurfaceBindings *surfaces,
+                     const id<MTLTexture> *textures, NSRange range)
+{
+	std::vector<RgfxTextureBinding> t(range.length);
+	for (NSUInteger i = 0; i < range.length; i++) {
+		bool overSurface = false;
+		t[i].texture_obj_id = rgfxBinds(enc, textures[i], &overSurface);
+		if (surfaces != nullptr)
+			surfaces->bind(range.location + i, textures[i], overSurface);
+	}
+	enc->setBindings(op, range.location, t.data(), static_cast<uint32_t>(range.length));
+}
+
+__attribute__((always_inline)) inline void rgfxSetSampler(RgfxEncoder *enc, uint16_t op,
+                                                          __unsafe_unretained id sampler,
+                                                          NSUInteger index)
+{
+	RgfxSamplerBinding e = {};
+	e.sampler_obj_id = rgfxNamed(enc, sampler);
+	enc->setBindings(op, index, &e, 1);
+}
+
+void rgfxSetSamplers(RgfxEncoder *enc, uint16_t op, const id<MTLSamplerState> *samplers,
+                     NSRange range)
+{
+	std::vector<RgfxSamplerBinding> s(range.length);
+	for (NSUInteger i = 0; i < range.length; i++)
+		s[i].sampler_obj_id = rgfxNamed(enc, samplers[i]);
+	enc->setBindings(op, range.location, s.data(), static_cast<uint32_t>(range.length));
+}
+
+__attribute__((always_inline)) inline void rgfxSetClampedSampler(RgfxEncoder *enc, uint16_t op,
+                                                                 __unsafe_unretained id sampler,
+                                                                 float lodMinClamp,
+                                                                 float lodMaxClamp,
+                                                                 NSUInteger index)
+{
+	RgfxSamplerLodBinding e = {};
+	e.sampler_obj_id = rgfxNamed(enc, sampler);
+	std::memcpy(&e.lod_min_clamp_bits, &lodMinClamp, 4);
+	std::memcpy(&e.lod_max_clamp_bits, &lodMaxClamp, 4);
+	enc->setBindings(op, index, &e, 1);
+}
+
+void rgfxSetClampedSamplers(RgfxEncoder *enc, uint16_t op, const id<MTLSamplerState> *samplers,
+                            const float *lodMinClamps, const float *lodMaxClamps, NSRange range)
+{
+	std::vector<RgfxSamplerLodBinding> s(range.length);
+	for (NSUInteger i = 0; i < range.length; i++) {
+		s[i].sampler_obj_id = rgfxNamed(enc, samplers[i]);
+		std::memcpy(&s[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
+		std::memcpy(&s[i].lod_max_clamp_bits, &lodMaxClamps[i], 4);
+	}
+	enc->setBindings(op, range.location, s.data(), static_cast<uint32_t>(range.length));
 }
 
 /// `resource`, used with `usage`, resident in `bindings` where the usage has no Write: a
@@ -390,7 +546,7 @@ void rgfxNoteIcbFlush(const RgfxIcbFlush &flush)
 /// The RGFX_RESOURCE_KIND_* of a Metal resource, for the resource-reference ops. A visible
 /// function table is none: the host makes nothing resident, and its table is read through its
 /// gpuResourceID, so a useResource: of one only keeps it while the command buffer runs.
-uint32_t rgfxResourceKind(id<MTLResource> res)
+uint32_t rgfxAskResourceKind(__unsafe_unretained id<MTLResource> res)
 {
 	if ([res conformsToProtocol:@protocol(MTLBuffer)])
 		return RGFX_RESOURCE_KIND_BUFFER;
@@ -399,6 +555,22 @@ uint32_t rgfxResourceKind(id<MTLResource> res)
 	if ([res conformsToProtocol:@protocol(MTLIndirectCommandBuffer)])
 		return RGFX_RESOURCE_KIND_ICB;
 	return RGFX_RESOURCE_KIND_NONE;
+}
+
+/// rgfxAskResourceKind's answer, which one of our objects keeps (`_rgfxKind`): an app that uses
+/// argument buffers names a resource here once an encoder, and a protocol check takes the
+/// runtime's lock for each class it walks.
+uint32_t rgfxResourceKind(__unsafe_unretained id<MTLResource> res)
+{
+	if (!RgfxIsResource(res))
+		return rgfxAskResourceKind(res);
+	__unsafe_unretained RgfxResource *r = (RgfxResource *)res;
+	uint8_t kept = __atomic_load_n(&r->_rgfxKind, __ATOMIC_RELAXED);
+	if (kept == 0) {
+		kept = static_cast<uint8_t>(rgfxAskResourceKind(res) + 1);
+		__atomic_store_n(&r->_rgfxKind, kept, __ATOMIC_RELAXED);
+	}
+	return kept - 1u;
 }
 
 /// The level of `t` whose size is `other`'s first level's, in `*level`; false where none is.
@@ -432,12 +604,28 @@ uint64_t f64bits(double v)
 	return bits;
 }
 
-/// Fills a colour attachment record from a Metal descriptor.
-void fillColor(RgfxRenderPassColorAttachment *c, MTLRenderPassColorAttachmentDescriptor *d)
+/// The colour attachments a render pass has.
+constexpr uint32_t kRgfxPassColors = 8;
+
+/// The textures a render pass's descriptor holds, each read of it once: a getter's answer is
+/// retained and let go again, and an app may make thousands of passes a second.
+struct RgfxPassTextures {
+	struct Attachment {
+		id<MTLTexture> texture;
+		id<MTLTexture> resolve;
+	};
+	Attachment colors[kRgfxPassColors];
+	Attachment depth;
+	Attachment stencil;
+};
+
+/// Fills a colour attachment record from a Metal descriptor, whose textures are `t`.
+void fillColor(RgfxRenderPassColorAttachment *c, MTLRenderPassColorAttachmentDescriptor *d,
+               const RgfxPassTextures::Attachment &t)
 {
 	*c = {};
-	c->texture_obj_id = rgfxId(d.texture);
-	c->resolve_texture_obj_id = rgfxId(d.resolveTexture);
+	c->texture_obj_id = rgfxId(t.texture);
+	c->resolve_texture_obj_id = rgfxId(t.resolve);
 	MTLClearColor cc = d.clearColor;
 	c->clear_color_bits[0] = f64bits(cc.red);
 	c->clear_color_bits[1] = f64bits(cc.green);
@@ -454,26 +642,25 @@ void fillColor(RgfxRenderPassColorAttachment *c, MTLRenderPassColorAttachmentDes
 	c->resolve_depth_plane = static_cast<uint32_t>(d.resolveDepthPlane);
 }
 
-/// Translates an MTLRenderPassDescriptor into the wire pass descriptor and its colour
-/// attachments, returning the colour count (highest set attachment index + 1, so
-/// gaps stay as absent attachments). `colors` is filled with `count` records.
-/// Records on `enc` the textures the pass `d` writes, its attachments and their resolve
-/// targets: those over an IOSurface or over app memory (a no-copy buffer's), and every one as
-/// the command buffer's to keep.
-void noteRenderPassWrites(RgfxEncoder *enc, MTLRenderPassDescriptor *d)
+/// Records on `enc` the textures a pass writes, its attachments and their resolve targets: those
+/// over an IOSurface or over app memory (a no-copy buffer's), and every one as the command
+/// buffer's to keep.
+void noteRenderPassWrites(RgfxEncoder *enc, const RgfxPassTextures &textures)
 {
-	auto note = [enc](id<MTLTexture> t) {
+	auto note = [enc](__unsafe_unretained id<MTLTexture> t) {
+		if (t == nil)
+			return;
 		rgfxIOSurfaceNoteWrite(enc, t);
 		(void)rgfxWrites(enc, t);
 	};
-	for (uint32_t i = 0; i < 8; i++) {
-		note(d.colorAttachments[i].texture);
-		note(d.colorAttachments[i].resolveTexture);
+	for (const RgfxPassTextures::Attachment &color : textures.colors) {
+		note(color.texture);
+		note(color.resolve);
 	}
-	note(d.depthAttachment.texture);
-	note(d.depthAttachment.resolveTexture);
-	note(d.stencilAttachment.texture);
-	note(d.stencilAttachment.resolveTexture);
+	note(textures.depth.texture);
+	note(textures.depth.resolve);
+	note(textures.stencil.texture);
+	note(textures.stencil.resolve);
 }
 
 /// The sample positions `d` holds (setSamplePositions:count:), as the pass's record carries them;
@@ -565,8 +752,9 @@ RgfxRenderTargetSize rgfxTargetSize(MTLRenderPassDescriptor *d)
 		size.height =
 		    std::min<uint64_t>(size.height, std::max<NSUInteger>(1, texture.height >> a.level));
 	};
-	for (uint32_t i = 0; i < 8; i++)
-		meet(d.colorAttachments[i]);
+	const auto attachments = RgfxEntriesOf(d.colorAttachments);
+	for (uint32_t i = 0; i < kRgfxPassColors; i++)
+		meet(attachments[i]);
 	meet(d.depthAttachment);
 	meet(d.stencilAttachment);
 	if (size.width == UINT64_MAX)
@@ -574,49 +762,71 @@ RgfxRenderTargetSize rgfxTargetSize(MTLRenderPassDescriptor *d)
 	return size;
 }
 
-/// The record of pass `d`: its colour attachments (`colors`, as many as up to its last of ours),
-/// its size, depth and stencil. Its supportColorAttachmentMapping (macOS 26) is not carried, so
-/// each fragment output lands in the attachment of its index: the device answers no Apple family,
-/// and a colour attachment map the encoder is given is logged and dropped
+/// Whether pass `d` is in OpenGL's mode, a private property of Metal's (`openGLModeEnabled`) that
+/// the system's OpenGL renderer sets on each of its passes; false where the descriptor lacks it.
+bool openGLPass(MTLRenderPassDescriptor *d)
+{
+	const id<RgfxOpenGLPassDescriptor> spi = (id)d;
+	return [spi respondsToSelector:@selector(openGLModeEnabled)] && [spi openGLModeEnabled];
+}
+
+/// Translates pass `d` into the wire's pass descriptor `desc` (its size, depth and stencil) and its
+/// colour attachments, `colors`, and answers how many those are: the highest set attachment's index
+/// + 1, so a gap stays as an absent attachment. `textures` takes every texture the pass holds. Its
+/// supportColorAttachmentMapping (macOS 26) is not carried, so each fragment output lands in the attachment of its index: the device answers no
+/// Apple family, and a colour attachment map the encoder is given is logged and dropped
 /// (setColorAttachmentMap:). With it and no map, the M3 Max under macOS 27 draws so too, where
 /// the AMD Radeon Pro 5300M and the Intel UHD 630 under macOS 26.7.1 draw no colour at all
 /// (measured), and Metal's docs say neither: the lane takes the M3's.
 uint32_t fillRenderPass(MTLRenderPassDescriptor *d, RgfxRenderPassDesc *desc,
-                        std::vector<RgfxRenderPassColorAttachment> *colors)
+                        RgfxRenderPassColorAttachment (&colors)[kRgfxPassColors],
+                        RgfxPassTextures *textures)
 {
 	*desc = {};
 
 	uint32_t count = 0;
-	for (uint32_t i = 0; i < 8; i++) {
-		if (rgfxId(d.colorAttachments[i].texture) != 0) {
+	const auto attachments = RgfxEntriesOf(d.colorAttachments);
+	for (uint32_t i = 0; i < kRgfxPassColors; i++) {
+		MTLRenderPassColorAttachmentDescriptor *attachment = attachments[i];
+		textures->colors[i].texture = attachment.texture;
+		textures->colors[i].resolve = attachment.resolveTexture;
+		if (rgfxId(textures->colors[i].texture) != 0) {
 			count = i + 1;
 		}
 	}
-	colors->resize(count);
 	for (uint32_t i = 0; i < count; i++) {
-		fillColor(&(*colors)[i], d.colorAttachments[i]);
+		MTLRenderPassColorAttachmentDescriptor *attachment = attachments[i];
+		if (attachment != nil)
+			fillColor(&colors[i], attachment, textures->colors[i]);
+		else
+			colors[i] = {}; // a gap the app never made: no texture
 	}
 
 	uint32_t flags = 0;
-	if (d.renderTargetWidth != 0 || d.renderTargetHeight != 0) {
+	const NSUInteger width = d.renderTargetWidth, height = d.renderTargetHeight;
+	if (width != 0 || height != 0) {
 		flags |= RGFX_PASS_FLAG_RT_SIZE;
-		desc->render_target_width = static_cast<uint32_t>(d.renderTargetWidth);
-		desc->render_target_height = static_cast<uint32_t>(d.renderTargetHeight);
+		desc->render_target_width = static_cast<uint32_t>(width);
+		desc->render_target_height = static_cast<uint32_t>(height);
 	}
-	if (d.renderTargetArrayLength != 0) {
+	if (const NSUInteger length = d.renderTargetArrayLength; length != 0) {
 		flags |= RGFX_PASS_FLAG_RT_ARRAY_LENGTH;
-		desc->render_target_array_length = static_cast<uint32_t>(d.renderTargetArrayLength);
+		desc->render_target_array_length = static_cast<uint32_t>(length);
 	}
-	if (d.defaultRasterSampleCount != 0) {
+	if (const NSUInteger samples = d.defaultRasterSampleCount; samples != 0) {
 		flags |= RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT;
-		desc->default_raster_sample_count = static_cast<uint32_t>(d.defaultRasterSampleCount);
+		desc->default_raster_sample_count = static_cast<uint32_t>(samples);
 	}
+	if (openGLPass(d))
+		flags |= RGFX_PASS_FLAG_OPENGL_MODE;
 	desc->flags = flags;
 
 	MTLRenderPassDepthAttachmentDescriptor *dep = d.depthAttachment;
-	if (rgfxId(dep.texture) != 0) {
-		desc->depth.texture_obj_id = rgfxId(dep.texture);
-		desc->depth.resolve_texture_obj_id = rgfxId(dep.resolveTexture);
+	textures->depth.texture = dep.texture;
+	textures->depth.resolve = dep.resolveTexture;
+	if (const uint64_t texture = rgfxId(textures->depth.texture); texture != 0) {
+		desc->depth.texture_obj_id = texture;
+		desc->depth.resolve_texture_obj_id = rgfxId(textures->depth.resolve);
 		desc->depth.clear_depth_bits = f64bits(dep.clearDepth);
 		desc->depth.load_action = static_cast<uint32_t>(dep.loadAction);
 		desc->depth.store_action = static_cast<uint32_t>(dep.storeAction);
@@ -631,9 +841,11 @@ uint32_t fillRenderPass(MTLRenderPassDescriptor *d, RgfxRenderPassDesc *desc,
 	}
 
 	MTLRenderPassStencilAttachmentDescriptor *st = d.stencilAttachment;
-	if (rgfxId(st.texture) != 0) {
-		desc->stencil.texture_obj_id = rgfxId(st.texture);
-		desc->stencil.resolve_texture_obj_id = rgfxId(st.resolveTexture);
+	textures->stencil.texture = st.texture;
+	textures->stencil.resolve = st.resolveTexture;
+	if (const uint64_t texture = rgfxId(textures->stencil.texture); texture != 0) {
+		desc->stencil.texture_obj_id = texture;
+		desc->stencil.resolve_texture_obj_id = rgfxId(textures->stencil.resolve);
 		desc->stencil.load_action = static_cast<uint32_t>(st.loadAction);
 		desc->stencil.store_action = static_cast<uint32_t>(st.storeAction);
 		desc->stencil.store_action_options = static_cast<uint32_t>(st.storeActionOptions);
@@ -650,6 +862,29 @@ uint32_t fillRenderPass(MTLRenderPassDescriptor *d, RgfxRenderPassDesc *desc,
 	return count;
 }
 
+/// Opens `d`'s pass on `enc`, with its programmable sample positions, visibility buffer and rate
+/// map; false, with nothing written, where `device` does not take its sample positions.
+bool beginRenderPass(RgfxEncoder *enc, id<MTLDevice> device, MTLRenderPassDescriptor *d)
+{
+	RgfxRenderPassDesc desc = {};
+	RgfxRenderPassColorAttachment colors[kRgfxPassColors];
+	RgfxPassTextures textures;
+	uint32_t count = fillRenderPass(d, &desc, colors, &textures);
+	RgfxRenderPassSamplePositions positions;
+	const bool programmed = fillSamplePositions(d, &positions);
+	if (programmed && !rgfxTakesSamplePositions(device, positions))
+		return false;
+	noteRenderPassWrites(enc, textures);
+	RgfxRenderPassVisibility visibility;
+	const bool visible = fillVisibility(enc, d, &visibility);
+	RgfxRenderPassRateMap rateMap;
+	const bool mapped = fillRateMap(enc, d, &rateMap);
+	enc->beginRenderPass(desc, count == 0 ? nullptr : colors, count,
+	                     programmed ? &positions : nullptr, visible ? &visibility : nullptr,
+	                     mapped ? &rateMap : nullptr);
+	return true;
+}
+
 } // namespace
 
 // =============================================================================
@@ -657,9 +892,36 @@ uint32_t fillRenderPass(MTLRenderPassDescriptor *d, RgfxRenderPassDesc *desc,
 // =============================================================================
 
 @interface RgfxCmdBuffer ()
-/// The buffer holds one of its queue's `slots` (maxCommandBufferCount), given back once it
-/// completes, or at its dealloc where it never does.
+/// The buffer holds one of its queue's `slots` (maxCommandBufferCount), given back once its
+/// completed handlers have run, or at its dealloc where it never completes.
 - (void)rgfxHoldSlot:(dispatch_semaphore_t)slots;
+/// If it is long, its first ops go to the host as they are encoded, where it takes them. Told
+/// before its first op.
+- (void)rgfxSendsPieces;
+/// Its long OpenGL passes may go to the host in parts as they are encoded (PASSES IN PARTS).
+- (void)rgfxCutsPasses;
+/// None of its passes is cut from here, for the reason `why`, which the log names once in the
+/// process: it sends pieces, as a buffer of any other queue does, and so does the one open beside it.
+- (void)rgfxCutsNoPassFor:(const char *)why;
+/// Null where nothing of the buffer keeps it from being cut, else why it never is
+/// (rgfxCutsNoPassFor:).
+- (nullable const char *)rgfxNeverCut;
+/// Whether its passes are cut (rgfxCutsPasses).
+- (BOOL)rgfxCuts;
+/// Whether it is not committed yet.
+- (BOOL)rgfxOpen;
+/// Whether a part of it would run at once (its queue's rgfxPartRunsNow).
+- (BOOL)rgfxPartRunsNow;
+/// Cuts its open render pass and commits the first part, behind what the queue's other open buffer
+/// has. Null where it did, and the rest of the pass goes to its new rgfxBuilder; else why no draw of
+/// it can be cut before (rgfxCutsNoPassFor:).
+- (nullable const char *)rgfxCutPass;
+- (RgfxEncoder *)rgfxBuilder;
+/// Where its encoders' inline bytes go from now.
+- (std::shared_ptr<RgfxUploadArena>)rgfxUploads;
+/// The host is done with a part of it, run from `start` (rgfxHostTime), which failed with the
+/// MTLCommandBufferError `error`, 0 where it did not.
+- (void)rgfxPartDoneFrom:(CFTimeInterval)start error:(NSInteger)error;
 /// Under its queue's order lock: whether it was not yet enqueued; it is from now on.
 - (BOOL)rgfxTakeEnqueue;
 /// Whether it is committed and ready to post (rgfxPost), once every buffer before it is.
@@ -672,9 +934,6 @@ uint32_t fillRenderPass(MTLRenderPassDescriptor *d, RgfxRenderPassDesc *desc,
 - (uint32_t)rgfxPresentWaits;
 @end
 
-/// How many barrier fences a queue has (QUEUE BARRIERS, above).
-constexpr uint32_t kRgfxBarrierFences = 8;
-
 /// The quality of service of a queue no descriptor names (qosLevel).
 constexpr NSUInteger kRgfxDefaultQosLevel = 2;
 
@@ -684,20 +943,26 @@ constexpr NSUInteger kRgfxDefaultQosLevel = 2;
 constexpr NSUInteger kRgfxDefaultGpuPriority = 1;
 constexpr NSUInteger kRgfxDefaultBackgroundGpuPriority = 2;
 
-/// An encoder's place among its queue's barrier fences: the fences, the one it takes, and how
-/// many of them encoders before it took. All fences 0 where the queue has none (no route, or
-/// barriers written as their op).
-struct RgfxBarrierSlot {
-	RgfxObjId fences[kRgfxBarrierFences] = {};
-	uint32_t slot = 0;    // the fence the encoder updates at its end
-	uint32_t earlier = 0; // the fences earlier encoders took: 0..earlier-1, all once past eight
-	bool waitOwn = false; // an earlier encoder took the encoder's fence: wait for it first
-	bool op = false;      // a barrier is RGFX_OP_QUEUE_BARRIER, and there are no fences
-};
-
 @interface RgfxCommandQueue ()
 - (std::shared_ptr<RgfxUploadPool>)rgfxUploadPool;
 - (std::shared_ptr<RgfxBodyPool>)rgfxBodyPool;
+/// Its command buffers' first ops, sent before their commits (RgfxPieces.hpp), in blocks of `pool`,
+/// the queue's.
+- (nullable RgfxPieces *)rgfxPiecesIn:(const std::shared_ptr<RgfxBodyPool> &)pool;
+/// Whether the app lately waited for its GPU work, where it sends pieces; null where it sends none.
+- (nullable RgfxQueueWaits *)rgfxWaits;
+/// The buffers its next command buffers are built in (RgfxMessageStores).
+- (std::shared_ptr<RgfxMessageStores>)rgfxMessageStores;
+/// Whether its buffers' long passes go in parts (PASSES IN PARTS), and whether the host has so
+/// little of its work to finish that a part runs at once.
+- (BOOL)rgfxCutsPasses;
+- (BOOL)rgfxPartRunsNow;
+/// An OpenGL renderer's queue's buffers that are made and not yet committed.
+- (std::vector<RgfxCmdBuffer *>)rgfxOpenBuffers;
+/// A command buffer of it for a part of another, which takes no slot.
+- (nullable RgfxCmdBuffer *)rgfxNewPart;
+/// A buffer of it is on its way to the host (1), or the host is done with it (-1).
+- (void)rgfxCountUnfinished:(int32_t)by;
 /// Takes a committed message's `bytes` into rgfxMessageReserve.
 - (void)rgfxNoteMessageBytes:(uint64_t)bytes;
 /// At the take of the completion of a buffer whose writes are named to the kext: whether its
@@ -712,12 +977,19 @@ struct RgfxBarrierSlot {
 - (uint32_t)rgfxHeldBuffers;
 - (void)rgfxNoteHeld;
 - (void)rgfxNoteHeldGone;
+/// How many of its posted buffers, not yet done, run a pipeline the host may still be compiling
+/// (RgfxCmdBuffer's _compiles). Read and raised by its posts; lowered as each is done.
+- (uint32_t)rgfxCompiling;
+- (void)rgfxNoteCompiling;
+- (void)rgfxNoteCompiled;
+/// A buffer of the queue that may write a texture is committed, and is done, which the rows the
+/// device's getBytes: calls read ahead are told of (RgfxReadAhead.hpp).
+- (void)rgfxNoteCommitted;
+- (void)rgfxNoteDone;
 /// Where the queue's buffers whose writes do not retire at the take write their copies back and
 /// retire, one at a time in the ring's order (rgfxHostDone:): a serial queue of the queue's own,
 /// made with its first such buffer, which runs no handler.
 - (dispatch_queue_t)rgfxWriteBackQueue;
-/// The next encoder's barrier fence, of the fences the queue made with itself.
-- (RgfxBarrierSlot)rgfxTakeBarrierSlot;
 /// Runs `record` on the queue's completion queue, behind the records before it, or here.
 - (void)rgfxDeliver:(dispatch_block_t)record here:(BOOL)here;
 /// Puts `cb` last in the enqueue order, where it is not in it yet: whether it was not.
@@ -732,13 +1004,18 @@ struct RgfxBarrierSlot {
 - (void)rgfxNotePresents;
 /// Whether a buffer of the queue has presented a drawable (rgfxNotePresents).
 - (BOOL)rgfxPresents;
-/// Before a buffer of the queue goes on its ring: the buffers of the process's other queues it
-/// is to be committed after (RgfxCommitOrder::name), none where the queue takes no part.
-- (std::vector<RgfxSurfaceOrderWait>)rgfxNameCommitOrder;
-/// The post failed after naming these waits, before the host could see them.
-- (void)rgfxCancelCommitOrder:(const std::vector<RgfxSurfaceOrderWait> &)waits;
+/// Whether the posts of the process's other queues name its buffers (RgfxCommitOrder).
+- (BOOL)rgfxNamesCommitOrder;
+/// Copy this post's waits on other queues into the encoder.
+- (void)rgfxPrependCommitOrder:(RgfxEncoder *)encoder;
+/// The post failed before the host could see those waits, or went without them (`_eventsAlone`).
+- (void)rgfxCancelCommitOrder;
 /// A buffer of the queue went on its ring at `seqno` (RgfxCommitOrder::posted).
 - (void)rgfxNotePosted:(uint64_t)seqno;
+/// The texture upload the buffer being posted runs after, where the queue has named none so late;
+/// rgfxNamedUpload: once the buffer that names it is on its ring.
+- (BOOL)rgfxNameUpload:(RgfxSurfaceOrderWait *)upload;
+- (void)rgfxNamedUpload:(uint64_t)seqno;
 /// The group finish waits on: a buffer committed with a reader enters it, and leaves it once it
 /// has completed and run its handlers.
 - (dispatch_group_t)rgfxCommittedGroup;
@@ -770,7 +1047,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	RgfxIdSpace *_ids;             // borrowed: the device id space, for cb ids
 	NSUInteger _maxCount;
 	// maxCommandBufferCount slots, one taken by each command buffer made while the queue has a
-	// reader, given back as it completes.
+	// reader, given back once its completed handlers have run (rgfxTakeSlot).
 	dispatch_semaphore_t _slots;
 	NSString *_queueLabel;
 	std::shared_ptr<RgfxReplyReader> _ownedReader; // adoptReplyReader:'s per-queue completion reader
@@ -790,25 +1067,29 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	std::atomic<uint32_t> _lateRetires;
 	// rgfxHeldBuffers.
 	std::atomic<uint32_t> _heldBuffers;
+	std::atomic<uint32_t> _compiling; // rgfxCompiling
 	// rgfxWriteBackQueue's queue, made once.
 	std::once_flag _writeBackOnce;
 	dispatch_queue_t _writeBackQueue;
-	NSUInteger _gpuPriority;           // kept for -GPUPriority (setGPUPriority: SPI)
-	unsigned short _gpuPriorityOffset; // and the offsets and background priority with it
-	NSUInteger _backgroundGpuPriority;
-	unsigned short _backgroundGpuPriorityOffset;
+	NSUInteger _gpuPriority; // kept for -GPUPriority (setGPUPriority: SPI)
+	NSUInteger _backgroundGpuPriority; // and -backgroundGPUPriority
 	// The chunks its command buffers' inline bytes go to (RgfxUploads.h), made with the first
 	// command buffer, over the queue's region.
 	std::shared_ptr<RgfxUploadPool> _uploadPool;
 	// The blocks of its command buffers too large for its ring (RgfxUploads.h), made with the
 	// first such buffer, over the queue's region.
 	std::shared_ptr<RgfxBodyPool> _bodyPool;
-	// The barrier fences (QUEUE BARRIERS), made with the queue and never changed, and the encoders
-	// made, counted by any thread; none where its barriers are their op (`_barrierOps`, set as it
-	// is made and never changed).
-	NSArray<RgfxFence *> *_barrierFences;
-	std::atomic<uint64_t> _encodersMade;
-	BOOL _barrierOps;
+	// Its command buffers' first ops, sent before they are committed (rgfxPieces), made with the
+	// first command buffer where the kext took COMMAND_BUFFER_PIECES.
+	std::once_flag _piecesOnce;
+	std::unique_ptr<RgfxPieces> _pieces;
+	RgfxQueueWaits _waits; // rgfxWaits
+	// Its latest command buffers, those still open among them (rgfxOpenBuffers): under _stateLock.
+	std::vector<__weak RgfxCmdBuffer *> _latestBuffers;
+	// Its command buffers committed the host is not done with (rgfxCountUnfinished:).
+	std::atomic<int32_t> _unfinishedBuffers;
+	// The buffers its last command buffers were built in, made with the queue.
+	std::shared_ptr<RgfxMessageStores> _messageStores;
 	uint64_t _traceId; // globalTraceObjectID
 	// rgfxMessageReserve's bytes. Command buffers commit on any thread; a lost update only
 	// sizes one message's first allocation.
@@ -824,6 +1105,9 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	// buffers posted so far owe, and those their drawables (or their failures) gave.
 	uint64_t _presentsOwed;
 	uint64_t _presentsSignalled;
+	// Where a report posts what it held, made with the first report that holds anything.
+	std::once_flag _heldPostsOnce;
+	dispatch_queue_t _heldPosts;
 	// A buffer of the queue has presented a drawable (rgfxNotePresents).
 	std::atomic<bool> _presents;
 	std::recursive_mutex _postLock;
@@ -832,6 +1116,13 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	std::shared_ptr<RgfxCommitOrder> _commitOrder;
 	size_t _commitSlot;
 	RgfxCommitNamed _commitNamed;
+	// Only the front post uses these, through its success or failure. A handler that commits
+	// on this queue leaves its buffer behind that post (rgfxPostReady).
+	std::vector<RgfxSurfaceOrderWait> _commitWaits;
+	// Its process's texture uploads (rgfxSetTextureUploads:), and the seqno of the latest its
+	// posts named, which only they read and write, one at a time (`_postLock`).
+	std::shared_ptr<RgfxTextureUploads> _textureUploads;
+	uint64_t _uploadNamed;
 	// What Metal's base queue keeps for its SPI (MTLCommandQueueSPI, below): what its descriptor
 	// named (rgfxTakeDescriptor:), its switches, and the statistics' and counters' settings.
 	NSUInteger _qosLevel;
@@ -879,15 +1170,13 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	}
 	// The ring offsets and the completion-ring size are the region allocator's
 	// (RgfxRegion::allocateRingPair); the submission ring's size is the ring we hold,
-	// and the queue's own objId is picked by the create. The priority/vector are the
-	// host's scheduling knobs, 0 (normal) here. The count of command buffers it holds made and
+	// and the queue's own objId is picked by the create. The count of command buffers it holds made and
 	// not completed, Metal's 64 for a queue made with 0, goes with the create, so the host's
 	// queue holds as many (the kext's rgfxQueueTail), the largest count of 32 bits at most.
 	const NSUInteger held = maxCount != 0 ? maxCount : 64;
 	const uint32_t count = static_cast<uint32_t>(std::min<NSUInteger>(held, UINT32_MAX));
 	RgfxCreated created = serializer->createQueue(submitOffset, completeOffset,
-	                                              submitRing->dataSize(), completeDataSize,
-	                                              /*priority*/ 0, /*vector*/ 0, count);
+	                                              submitRing->dataSize(), completeDataSize, count);
 	// One the device never opened (the kext refuses a context's queues past its limit) is no
 	// queue: nothing would take its ring, and a wait for a buffer committed to it would never
 	// return. nil, as Metal's newCommandQueue answers where it can make none.
@@ -903,6 +1192,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 		q->_ids = ids;
 		q->_maxCount = held;
 		q->_slots = dispatch_semaphore_create(static_cast<long>(q->_maxCount));
+		q->_messageStores = std::make_shared<RgfxMessageStores>();
 		// Its command buffers' handlers run on a serial queue of its own, as Metal's do where no
 		// completion queue is set: Metal's has this label and user-interactive QoS, one queue's
 		// handlers run one at a time and two queues' at once (measured on the M3 Max, an AMD
@@ -914,18 +1204,6 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 		    "com.Metal.CompletionQueueDispatch",
 		    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE,
 		                                            0));
-		// Its barriers are their op where the device took QUEUE_BARRIER; else its barrier fences
-		// (QUEUE BARRIERS), made with it, so every encoder takes one.
-		q->_barrierOps = [(id)device respondsToSelector:@selector(rgfxTakesQueueBarriers)] &&
-		                 [(id<RgfxQueueBarrierDevice>)device rgfxTakesQueueBarriers];
-		NSMutableArray<RgfxFence *> *fences = [NSMutableArray array];
-		for (uint32_t i = 0; i < kRgfxBarrierFences && !q->_barrierOps; i++) {
-			RgfxFence *f = [RgfxFence fenceWithDevice:device serializer:serializer];
-			if (f == nil)
-				break;
-			[fences addObject:f];
-		}
-		q->_barrierFences = fences.count == kRgfxBarrierFences ? fences : @[];
 		// As Metal's base queue starts (_MTLCommandQueue, macOS 27.0.1): its
 		// process tracked for background work, its buffers run, and the quality of service of
 		// a queue no descriptor names, 2 (measured: the AMD 5300M's and the Intel 630's queues
@@ -970,17 +1248,22 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	_commitOrder = std::move(order);
 }
 
-- (std::vector<RgfxSurfaceOrderWait>)rgfxNameCommitOrder
+RGFX_ANSWERS(BOOL, rgfxNamesCommitOrder,
+             _commitOrder != nullptr && _commitSlot != RgfxCommitOrder::kNoSlot)
+
+- (void)rgfxPrependCommitOrder:(RgfxEncoder *)encoder
 {
-	std::vector<RgfxSurfaceOrderWait> waits;
-	if (_commitOrder != nullptr)
-		_commitOrder->name(_commitSlot, _commitNamed, waits);
-	return waits;
+	if (_commitOrder == nullptr)
+		return;
+	_commitWaits.clear();
+	_commitOrder->name(_commitSlot, _commitNamed, _commitWaits);
+	encoder->prependCommitOrder(_commitWaits.data(), _commitWaits.size());
 }
 
-- (void)rgfxCancelCommitOrder:(const std::vector<RgfxSurfaceOrderWait> &)waits
+- (void)rgfxCancelCommitOrder
 {
-	_commitNamed.unposted(waits);
+	if (!_commitWaits.empty())
+		_commitNamed.unposted(_commitWaits);
 }
 
 - (void)rgfxNotePosted:(uint64_t)seqno
@@ -989,15 +1272,23 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 		_commitOrder->posted(_commitSlot, seqno);
 }
 
-- (NSUInteger)maxCommandBufferCount
+- (void)rgfxSetTextureUploads:(std::shared_ptr<RgfxTextureUploads>)uploads
 {
-	return _maxCount;
+	_textureUploads = std::move(uploads);
 }
 
-- (uint32_t)rgfxMessageReserve
+- (BOOL)rgfxNameUpload:(RgfxSurfaceOrderWait *)upload
 {
-	return _messageReserve.load(std::memory_order_relaxed);
+	return _textureUploads != nullptr && _textureUploads->name(_objId, _uploadNamed, upload);
 }
+
+- (void)rgfxNamedUpload:(uint64_t)seqno
+{
+	_uploadNamed = seqno;
+}
+
+RGFX_ANSWERS(NSUInteger, maxCommandBufferCount, _maxCount)
+RGFX_ANSWERS(uint32_t, rgfxMessageReserve, _messageReserve.load(std::memory_order_relaxed))
 
 - (void)rgfxNoteMessageBytes:(uint64_t)bytes
 {
@@ -1022,19 +1313,44 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	_lateRetires.fetch_sub(1, std::memory_order_acq_rel);
 }
 
-- (uint32_t)rgfxHeldBuffers
-{
-	return _heldBuffers.load(std::memory_order_acquire);
-}
+RGFX_ANSWERS(uint32_t, rgfxHeldBuffers, _heldBuffers.load(std::memory_order_acquire))
 
 - (void)rgfxNoteHeld
 {
 	_heldBuffers.fetch_add(1, std::memory_order_acq_rel);
+	if (_textureUploads != nullptr)
+		_textureUploads->held();
 }
 
 - (void)rgfxNoteHeldGone
 {
 	_heldBuffers.fetch_sub(1, std::memory_order_acq_rel);
+	if (_textureUploads != nullptr)
+		_textureUploads->heldGone();
+}
+
+RGFX_ANSWERS(uint32_t, rgfxCompiling, _compiling.load(std::memory_order_acquire))
+
+- (void)rgfxNoteCompiling
+{
+	_compiling.fetch_add(1, std::memory_order_acq_rel);
+}
+
+- (void)rgfxNoteCompiled
+{
+	_compiling.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+- (void)rgfxNoteCommitted
+{
+	if (_textureUploads != nullptr)
+		_textureUploads->readAhead().committed();
+}
+
+- (void)rgfxNoteDone
+{
+	if (_textureUploads != nullptr)
+		_textureUploads->readAhead().done();
 }
 
 - (dispatch_queue_t)rgfxWriteBackQueue
@@ -1049,11 +1365,16 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 }
 
 // Takes one of the queue's slots, blocking while every one is held, as Metal's -commandBuffer
-// does. The completion thread gives each back as it takes the buffer's completion off the ring,
-// before its handlers run, so a handler that makes a buffer never waits for handlers behind it;
-// where no thread drives the ring (a unit test, or its thread was destroyed), the ring is taken
-// here meanwhile. At the device's stop every buffer in flight fails, giving its slot back
-// (RgfxReplyReader::stop).
+// does. A buffer gives its slot back once its completed handlers have run, as Metal's does
+// (measured on the M3 Max, macOS 27.0.1, tools/oracle/oracle_slots: behind a completed or a
+// scheduled handler that stands, a queue makes its count of buffers and no more, though the GPU
+// has done them all, and each keeps its resources; and on a queue of one, a completed handler that
+// makes the next buffer does not get it; the release of what the buffer kept, 100 ms long there,
+// holds nobody up). So an app whose handler stands waits here at the queue's count: given back as
+// the completion was taken, its frames went on past it, a new surface each. A part of a buffer
+// (rgfxNewPart) takes no slot, so an app has its whole count for its own buffers. Where no thread
+// drives the ring (a unit test, or its thread was destroyed), the ring is taken here meanwhile. At
+// the device's stop every buffer in flight fails, giving its slot back (RgfxReplyReader::stop).
 - (void)rgfxTakeSlot
 {
 	if (dispatch_semaphore_wait(_slots, DISPATCH_TIME_NOW) == 0)
@@ -1073,25 +1394,21 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 
 // --- MTLCommandQueue ---------------------------------------------------------
 
-- (nullable id<MTLCommandBuffer>)commandBuffer
-{
-	return [self rgfxCommandBufferRetained:YES];
-}
-
-- (nullable id<MTLCommandBuffer>)commandBufferWithUnretainedReferences
-{
-	return [self rgfxCommandBufferRetained:NO];
-}
+RGFX_ANSWERS(nullable id<MTLCommandBuffer>, commandBuffer, [self rgfxCommandBufferRetained:YES])
+RGFX_ANSWERS(nullable id<MTLCommandBuffer>, commandBufferWithUnretainedReferences,
+             [self rgfxCommandBufferRetained:NO])
 
 - (nullable id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)descriptor
 {
 	BOOL retained = descriptor == nil || descriptor.retainedReferences;
 	RgfxCmdBuffer *cb = [self rgfxCommandBufferRetained:retained];
-	// The error options are diagnostics: kept for the buffer to answer, they change nothing.
+	// The error options are diagnostics: they change what a failed buffer's error names alone.
 	if (descriptor != nil)
 		[cb rgfxSetErrorOptions:descriptor.errorOptions];
 	return cb;
 }
+
+RGFX_ANSWERS(std::shared_ptr<RgfxMessageStores>, rgfxMessageStores, _messageStores)
 
 // The queue's pool of message blocks, made over its region on first use.
 - (std::shared_ptr<RgfxBodyPool>)rgfxBodyPool
@@ -1101,6 +1418,127 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	if (_bodyPool == nullptr && region != nullptr)
 		_bodyPool = std::make_shared<RgfxBodyPool>(region);
 	return _bodyPool;
+}
+
+// Its command buffers' pieces, made with its first command buffer: null where the kext did not take
+// COMMAND_BUFFER_PIECES. Its buffers' builders borrow them, as each buffer keeps the queue alive.
+- (nullable RgfxPieces *)rgfxPiecesIn:(const std::shared_ptr<RgfxBodyPool> &)pool
+{
+	if (!self.sendsPieces || pool == nullptr)
+		return nullptr;
+	std::call_once(_piecesOnce, [&] {
+		__unsafe_unretained RgfxCommandQueue *queue = self;
+		RgfxSerializer *serializer = [self serializer];
+		self->_pieces = std::make_unique<RgfxPieces>(
+		    *self->_submitRing, pool,
+		    [queue] {
+			    RgfxReplyReader *reader = queue.replyReader;
+			    return reader == nullptr || !reader->stopped();
+		    },
+		    [serializer] { return serializer->postHeldCreates(); });
+	});
+	return _pieces.get();
+}
+
+- (nullable RgfxQueueWaits *)rgfxWaits
+{
+	return self.sendsPieces ? &_waits : nullptr;
+}
+
+// PASSES IN PARTS. The system's OpenGL renderer encodes a frame's draws into one command buffer and
+// commits it at the flush, so the GPU has nothing to do while the app draws, and an app that then
+// waits for the GPU waits for all of it. OpenGL lets a draw run at any time after its call, and the
+// renderer makes each of its queues with the mark of one (isOpenGLQueue) and each of its passes
+// with that of one (openGLModeEnabled). So on such a queue, where the app lately waited for its GPU
+// work (RgfxQueueWaits), the draws of a pass that has gathered kCutOps bytes of ops go to the host
+// at once as a command buffer of their own, a part: the pass ends there with every attachment
+// stored, and goes on in the app's buffer with every attachment loaded (RgfxEncoder::cut). The
+// app sees one buffer: a part takes none of the queue's slots and runs no handler, and its failure
+// and its start are the app's buffer's.
+//
+// Any other Metal app sees when its buffer runs, so none of its passes is cut. Of what the renderer
+// does between a draw and its flush, two things are not a draw's (read in the renderers of macOS
+// 11.7.11, 26.7.2 and 27):
+// - It waits for the back buffer's surface to go off the screen (IOSurfaceIsInUse): no pass is cut
+//   while a surface it draws to is in use.
+// - It fills a mipmapped texture's levels with the CPU where the texture answers YES to
+//   canGenerateMipmapLevels: no pass is cut where this device's textures answer so.
+//
+// What its draws need done first, uploads and index work, the renderer encodes into a second buffer,
+// which stays open beside the first and which its flush commits ahead of it. So what that one has
+// goes ahead of the part, as a part of its own: its blit or compute encoder ends there and goes on
+// in the app's buffer with the same state. That gives each draw what it has uncut:
+// - The work and the CPU's writes for a draw are there before it: in each of the renderer's calls
+//   every one of them precedes the call's first draw, and its queue is its context's own, whose
+//   calls come one at a time.
+// - What is encoded after a part's draws is a later call's. Uncut it runs before them, so the
+//   renderer already keeps it off what they use; and OpenGL has it take effect after them, as here.
+// No pass is cut beside any other buffer, which this says nothing of: one that has a pass, more than
+// one, or one in its queue's order. So a renderer that did otherwise would have its passes whole, not
+// drawn wrong, and the log names why a pass goes whole, once each.
+//
+// A cut costs the encoding thread a commit, and the GPU a store and a load of the attachments. It
+// brings nothing where the GPU has work: none is made while the host has more than one buffer of the
+// queue to finish, so a GPU the app keeps busy is given no more passes than the app makes.
+//
+// A buffer with a long pass that can not be cut, or not from here on, sends pieces instead
+// (RgfxPieces.hpp).
+- (BOOL)rgfxCutsPasses
+{
+	return _openGLQueue && self.replyReader != nullptr && _maxCount > 2;
+}
+
+RGFX_ANSWERS(BOOL, rgfxPartRunsNow,
+             _unfinishedBuffers.load(std::memory_order_acquire) <= 1 && [self rgfxHeldBuffers] == 0)
+
+- (nullable RgfxCmdBuffer *)rgfxNewPart
+{
+	return [RgfxCmdBuffer commandBufferForQueue:self
+	                                       ring:_submitRing
+	                                    cbObjId:_ids->allocObjId()
+	                                   retained:YES
+	                                     device:self.device
+	                                 serializer:[self serializer]];
+}
+
+- (std::vector<RgfxCmdBuffer *>)rgfxOpenBuffers
+{
+	// Those that are left go outside the lock, which a buffer's end takes (rgfxBodyPool).
+	std::vector<RgfxCmdBuffer *> latest, open;
+	{
+		std::lock_guard<std::mutex> hold(_stateLock);
+		latest.assign(_latestBuffers.begin(), _latestBuffers.end());
+	}
+	for (RgfxCmdBuffer *cb : latest) {
+		if (cb != nil && [cb rgfxOpen])
+			open.push_back(cb);
+	}
+	return open;
+}
+
+// Its next command buffer, `cb`, whose app waited for its GPU work before if `waited`: as it goes to
+// the host while it is encoded, its long passes in parts or its ops in pieces. Two open beside each
+// other are cut together, so one is cut only where the other is.
+- (void)rgfxNoteMade:(RgfxCmdBuffer *)cb waited:(bool)waited
+{
+	bool cuts = waited && [self rgfxCutsPasses];
+	if (_openGLQueue) {
+		const std::vector<RgfxCmdBuffer *> open = [self rgfxOpenBuffers];
+		for (RgfxCmdBuffer *other : open)
+			cuts = cuts && [other rgfxCuts];
+		std::lock_guard<std::mutex> hold(_stateLock);
+		_latestBuffers.assign(open.begin(), open.end());
+		_latestBuffers.push_back(cb);
+	}
+	if (cuts)
+		[cb rgfxCutsPasses];
+	else if (waited)
+		[cb rgfxSendsPieces];
+}
+
+- (void)rgfxCountUnfinished:(int32_t)by
+{
+	_unfinishedBuffers.fetch_add(by, std::memory_order_acq_rel);
 }
 
 // The queue's upload pool, made over its region on first use.
@@ -1115,25 +1553,6 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	if (_uploadPool == nullptr)
 		_uploadPool = std::make_shared<RgfxUploadPool>(region, serializer, device, slabs, managed);
 	return _uploadPool;
-}
-
-// No lock: the fences and the form never change after the queue is made, and the count is atomic.
-- (RgfxBarrierSlot)rgfxTakeBarrierSlot
-{
-	RgfxBarrierSlot b;
-	if (_barrierOps) {
-		b.op = true;
-		return b;
-	}
-	if (_barrierFences.count != kRgfxBarrierFences)
-		return b;
-	for (uint32_t i = 0; i < kRgfxBarrierFences; i++)
-		b.fences[i] = [_barrierFences[i] rgfxObjId];
-	const uint64_t n = _encodersMade.fetch_add(1);
-	b.slot = static_cast<uint32_t>(n % kRgfxBarrierFences);
-	b.earlier = static_cast<uint32_t>(n < kRgfxBarrierFences ? n : kRgfxBarrierFences);
-	b.waitOwn = n >= kRgfxBarrierFences;
-	return b;
 }
 
 // ENQUEUE ORDER. The queue's command buffers run in the order they were enqueued, whatever
@@ -1192,7 +1611,9 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 // CAMetalDrawable reports once the layer's image queue has taken the present, which WindowServer
 // paces, so a GPU-bound app's frames reach the GPU as WindowServer takes them, not as fast as its
 // queue holds them. The post goes on another thread: a drawable may report inside the app's
-// nextDrawable, under the layer's lock.
+// nextDrawable, under the layer's lock. It goes on a serial queue of its own, which gets a thread
+// though the app's blocks fill the global queues: those run at most 64 blocks at once, so an app
+// whose blocks there each wait for a held buffer would never let a post behind them run.
 //
 // The hold makes the next frame wait for the report, and the report comes after the presenting
 // buffer is scheduled, where its scheduled handler presents. Metal schedules a buffer that waits
@@ -1213,8 +1634,14 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 		if (_presentsOwed > _presentsSignalled || _order.empty())
 			return;
 	}
+	std::call_once(_heldPostsOnce, [self] {
+		self->_heldPosts = dispatch_queue_create(
+		    "com.reims.rgfx.held-posts",
+		    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE,
+		                                            0));
+	});
 	RgfxCommandQueue *queue = self;
-	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+	dispatch_async(_heldPosts, ^{
 		[queue rgfxPostReady];
 	});
 }
@@ -1224,10 +1651,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	_presents.store(true, std::memory_order_release);
 }
 
-- (BOOL)rgfxPresents
-{
-	return _presents.load(std::memory_order_acquire);
-}
+RGFX_ANSWERS(BOOL, rgfxPresents, _presents.load(std::memory_order_acquire))
 
 - (RgfxCmdBuffer *)rgfxCommandBufferRetained:(BOOL)retained
 {
@@ -1235,6 +1659,8 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	bool slotted = self.replyReader != nullptr;
 	if (slotted)
 		[self rgfxTakeSlot];
+	RgfxQueueWaits *waits = [self rgfxWaits];
+	const bool waited = waits != nullptr && waits->makes(RgfxQueueWaits::now());
 	uint64_t cbObjId = _ids->allocObjId();
 	RgfxCmdBuffer *cb = [RgfxCmdBuffer commandBufferForQueue:self
 	                                                    ring:_submitRing
@@ -1242,6 +1668,8 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	                                                retained:retained
 	                                                  device:self.device
 	                                              serializer:[self serializer]];
+	if (cb != nil)
+		[self rgfxNoteMade:cb waited:waited];
 	if (slotted) {
 		if (cb != nil)
 			[cb rgfxHoldSlot:_slots];
@@ -1252,15 +1680,8 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 }
 
 // Its trace id (RgfxInterop.h), taken as it was made.
-- (uint64_t)globalTraceObjectID
-{
-	return _traceId;
-}
-
-- (NSString *)label
-{
-	return _queueLabel;
-}
+RGFX_ANSWERS(uint64_t, globalTraceObjectID, _traceId)
+RGFX_ANSWERS(NSString *, label, _queueLabel)
 - (void)setLabel:(NSString *)label
 {
 	_queueLabel = [label copy];
@@ -1273,10 +1694,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	self.replyReader = reader;
 }
 
-- (std::shared_ptr<RgfxReplyReader>)sharedReplyReader
-{
-	return _ownedReader;
-}
+RGFX_ANSWERS(std::shared_ptr<RgfxReplyReader>, sharedReplyReader, _ownedReader)
 
 // A capture tool's frame boundary: no capture tool sees this device's work, so nothing
 // marks one, as Metal's does with no capture under way.
@@ -1389,10 +1807,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	_submissionQueue = queue;
 }
 
-- (dispatch_queue_t)submissionQueue
-{
-	return _submissionQueue;
-}
+RGFX_ANSWERS(dispatch_queue_t, submissionQueue, _submissionQueue)
 
 - (void)setCompletionQueue:(dispatch_queue_t)queue
 {
@@ -1443,25 +1858,18 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	return YES;
 }
 
-- (NSUInteger)GPUPriority
-{
-	return _gpuPriority;
-}
+RGFX_ANSWERS(NSUInteger, GPUPriority, _gpuPriority)
 
 // RenderBox reads the priority back as it sets up its queue (`Q16@0:8`), and the background
 // priority with it; the rest of the family is the runtime's too (MTLCommandQueueSPI). A new queue
 // reads 1 and 2 (kRgfxDefaultGpuPriority), and a GPU priority set reads back, with no offset, as
 // on the AMD 5300M and the Intel 630 (measured, macOS 26.7.1, dgpu-oracle.md Q50). A background
 // priority set reads back here too; Q50 set only 2, a new queue's own.
-- (NSUInteger)getGPUPriority
-{
-	return _gpuPriority;
-}
+RGFX_ANSWERS(NSUInteger, getGPUPriority, _gpuPriority)
 
 - (BOOL)setGPUPriority:(NSUInteger)priority offset:(unsigned short)offset
 {
 	_gpuPriority = priority;
-	_gpuPriorityOffset = offset;
 	return YES;
 }
 
@@ -1474,14 +1882,10 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 - (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(unsigned short)offset
 {
 	_backgroundGpuPriority = priority;
-	_backgroundGpuPriorityOffset = offset;
 	return YES;
 }
 
-- (NSUInteger)getBackgroundGPUPriority
-{
-	return _backgroundGpuPriority;
-}
+RGFX_ANSWERS(NSUInteger, getBackgroundGPUPriority, _backgroundGpuPriority)
 
 // --- what Core Image sends a queue beyond MTLCommandQueue (RgfxInterop.h) -------------
 // Each as Metal's queue answers it, measured on the M3 Max (macOS 27).
@@ -1489,14 +1893,11 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 // Metal's never called the handler after a command buffer completed; nor does this.
 - (void)addPerfSampleHandler:(void (^)(id))handler
 {
-	(void)handler;
 }
 
 // -1 for every list tried (nil, empty, one counter).
 - (int)requestCounters:(NSArray *)counters withIndex:(NSUInteger)index
 {
-	(void)counters;
-	(void)index;
 	return -1;
 }
 
@@ -1542,6 +1943,8 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 		_disableCrossQueueHazardTracking = [spi disableCrossQueueHazardTracking];
 	if ([spi respondsToSelector:@selector(isOpenGLQueue)])
 		_openGLQueue = [spi isOpenGLQueue];
+	if (_openGLQueue)
+		RgfxGLMakeReady();
 	if ([spi respondsToSelector:@selector(completionQueue)]) {
 		dispatch_queue_t completion = [spi completionQueue];
 		if (completion != nil)
@@ -1549,55 +1952,27 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	}
 }
 
-- (NSUInteger)qosLevel
-{
-	return _qosLevel;
-}
+RGFX_ANSWERS(NSUInteger, qosLevel, _qosLevel)
 
 // The queue the descriptor named for Metal's commits, nil where none: the device's buffers post
 // on the thread that commits them, which the guest's results do not see.
-- (dispatch_queue_t)commitQueue
-{
-	return _commitQueue;
-}
-
-- (BOOL)commitSynchronously
-{
-	return _commitSynchronously;
-}
-
-- (BOOL)commitsWithQoS
-{
-	return _commitsWithQoS;
-}
+RGFX_ANSWERS(dispatch_queue_t, commitQueue, _commitQueue)
+RGFX_ANSWERS(BOOL, commitSynchronously, _commitSynchronously)
+RGFX_ANSWERS(BOOL, commitsWithQoS, _commitsWithQoS)
 
 // Whether the descriptor asked for no tracking of hazards between queues: the device orders its
 // queues' buffers by their commits either way (RgfxCommitOrder.hpp), which Metal's tracking does
 // at most.
-- (BOOL)disableCrossQueueHazardTracking
-{
-	return _disableCrossQueueHazardTracking;
-}
-
-- (BOOL)isOpenGLQueue
-{
-	return _openGLQueue;
-}
-
-- (int)backgroundTrackingPID
-{
-	return _backgroundTrackingPID;
-}
+RGFX_ANSWERS(BOOL, disableCrossQueueHazardTracking, _disableCrossQueueHazardTracking)
+RGFX_ANSWERS(BOOL, isOpenGLQueue, _openGLQueue)
+RGFX_ANSWERS(int, backgroundTrackingPID, _backgroundTrackingPID)
 
 - (void)setBackgroundTrackingPID:(int)pid
 {
 	_backgroundTrackingPID = pid;
 }
 
-- (BOOL)executionEnabled
-{
-	return _executionEnabled;
-}
+RGFX_ANSWERS(BOOL, executionEnabled, _executionEnabled)
 
 // Metal's queue completes the buffers committed while execution is off without running them;
 // the device runs them.
@@ -1608,10 +1983,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	_executionEnabled = enabled;
 }
 
-- (BOOL)skipRender
-{
-	return _skipRender;
-}
+RGFX_ANSWERS(BOOL, skipRender, _skipRender)
 
 // Metal's buffers take the switch from their queue as they are made; the device's render
 // passes run.
@@ -1622,10 +1994,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	_skipRender = skip;
 }
 
-- (BOOL)isProfilingEnabled
-{
-	return _profilingEnabled;
-}
+RGFX_ANSWERS(BOOL, isProfilingEnabled, _profilingEnabled)
 
 // Its command buffers made from now on profile (RgfxCmdBuffer's profilingResults), as Metal's
 // take the switch from their queue as they are made.
@@ -1634,45 +2003,19 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	_profilingEnabled = enabled;
 }
 
-- (BOOL)isStatEnabled
-{
-	return _statEnabled;
-}
-
-- (NSUInteger)StatOptions
-{
-	return _statOptions;
-}
-
-- (NSUInteger)getStatOptions
-{
-	return _statOptions;
-}
-
-- (NSUInteger)StatLocations
-{
-	return _statLocations;
-}
-
-- (NSUInteger)getStatLocations
-{
-	return _statLocations;
-}
-
-- (NSUInteger)numRequestedCounters
-{
-	return _numRequestedCounters;
-}
+RGFX_ANSWERS(BOOL, isStatEnabled, _statEnabled)
+RGFX_ANSWERS(NSUInteger, StatOptions, _statOptions)
+RGFX_ANSWERS(NSUInteger, getStatOptions, _statOptions)
+RGFX_ANSWERS(NSUInteger, StatLocations, _statLocations)
+RGFX_ANSWERS(NSUInteger, getStatLocations, _statLocations)
+RGFX_ANSWERS(NSUInteger, numRequestedCounters, _numRequestedCounters)
 
 - (void)setNumRequestedCounters:(NSUInteger)count
 {
 	_numRequestedCounters = count;
 }
 
-- (NSUInteger)numInternalSampleCounters
-{
-	return _numInternalSampleCounters;
-}
+RGFX_ANSWERS(NSUInteger, numInternalSampleCounters, _numInternalSampleCounters)
 
 - (void)setNumInternalSampleCounters:(NSUInteger)count
 {
@@ -1694,22 +2037,15 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 // The counters the queue's statistics can gather: the device gathers none (setStatEnabled: YES
 // is unsupported) and samples none, where the AMD 5300M's and the Intel 630's queues list their
 // GPUs' own (measured).
-- (NSArray *)availableCounters
-{
-	return @[];
-}
+RGFX_ANSWERS(NSArray *, availableCounters, @[])
 
 // The counters requested, none where none were: nil, as both GPUs' queues answer (measured).
-- (NSArray *)getRequestedCounters
-{
-	return nil;
-}
+RGFX_ANSWERS(NSArray *, getRequestedCounters, nil)
 
 // -1, as requestCounters:withIndex: answers for every list tried (measured: M3 Max, macOS 27):
 // the device samples no counters.
 - (int)requestCounters:(NSArray *)counters
 {
-	(void)counters;
 	return -1;
 }
 
@@ -1754,10 +2090,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	}
 }
 
-- (dispatch_group_t)rgfxCommittedGroup
-{
-	return _committedGroup;
-}
+RGFX_ANSWERS(dispatch_group_t, rgfxCommittedGroup, _committedGroup)
 
 @end
 
@@ -1774,6 +2107,10 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 - (void)rgfxWriteBackCopies;
 - (void)rgfxReachScheduled;
 - (void)rgfxReachSubmitted;
+/// Lets its commitAndWaitUntilSubmitted return (rgfxReachSubmitted, or its post).
+- (void)rgfxLetSubmittedGo;
+/// Returns once the host has taken the buffer, whose call returned at its post (RgfxOwedTakes).
+- (void)rgfxWaitTaken;
 - (void)rgfxAskScheduled;
 - (void)rgfxPostScheduledAsk;
 - (void)rgfxWaitFor:(dispatch_group_t)group reached:(const std::atomic<bool> *)reached;
@@ -1781,57 +2118,57 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 - (void)rgfxFailUnposted:(NSInteger)code;
 - (void)rgfxLetRegionWorkGo;
 - (void)rgfxTakeStopped;
+// A new encoder's entry in the buffer's error, or nil where its descriptor did not ask for them.
+- (RgfxEncoderInfo *)rgfxNewEncoderInfo;
 @end
 
+@interface RgfxCommandEncoder ()
+// The command buffer that made it (commandBuffer), which it holds until its end, and what the
+// buffer tells of it.
+- (void)rgfxSetCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
+// Its command buffer is cut in two (PASSES IN PARTS): its run of the inline bytes ends with the
+// part, whose they are; and the ops to come go to `enc`, their bytes to `uploads`.
+- (void)rgfxEndUploads;
+- (void)rgfxGoesOnIn:(RgfxEncoder *)enc uploads:(const std::shared_ptr<RgfxUploadArena> &)uploads;
+@end
 // The encoders' inline bytes go to their command buffer's upload arena, handed over as the
 // command buffer vends them.
 @interface RgfxRenderCommandEncoder ()
 // At a draw: each stage's bound textures over IOSurfaces its function writes, as written. Direct:
 // a draw calls it with no message.
 - (void)rgfxNoteDrawWrites __attribute__((objc_direct));
-// The command buffer that made it (commandBuffer).
-- (void)rgfxSetCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
+- (void)rgfxEndDrawCopiesAt:(uint32_t)slots __attribute__((objc_direct));
+// At an execute of an indirect command buffer: what its commands may write
+// (RgfxSurfaceBindings::noteIndirectWrites).
+- (void)rgfxNoteIndirectWrites __attribute__((objc_direct));
 - (void)rgfxSetUploads:(std::shared_ptr<RgfxUploadArena>)uploads;
 // The tile size its pass descriptor asked for (0: the device's choice).
 - (void)rgfxSetTileWidth:(NSUInteger)width height:(NSUInteger)height;
-// Its barrier fence (QUEUE BARRIERS): `begin` for an encoder of its own pass, which waits for
-// its fence's last encoder now and updates the fence at its end; not for a parallel pass's
-// sub-encoder, whose pass does both.
-- (void)rgfxSetBarrierSlot:(const RgfxBarrierSlot &)slot begin:(BOOL)begin;
+// Whether its pass is in OpenGL's mode (openGLPass).
+- (void)rgfxSetOpenGLPass:(BOOL)openGL;
+// Its pass, that of `d`, is cut as its draws come (PASSES IN PARTS): null, or why it is not; and the
+// cut.
+- (nullable const char *)rgfxCutsPass:(MTLRenderPassDescriptor *)d;
+- (void)rgfxCutPass;
 // A parallel pass's sub-encoder: `segment` is the stream it writes, its own (SegmentOf), which
 // the pass joins at its end (rgfxSegment).
 - (void)rgfxAdoptSegment:(std::unique_ptr<RgfxEncoder>)segment;
 - (RgfxEncoder *)rgfxSegment;
 @end
 @interface RgfxComputeCommandEncoder ()
-// The command buffer that made it (commandBuffer).
-- (void)rgfxSetCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
 - (void)rgfxSetUploads:(std::shared_ptr<RgfxUploadArena>)uploads;
 // The dispatch type its pass was opened with.
 - (void)rgfxSetDispatchType:(MTLDispatchType)dispatchType;
-- (void)rgfxSetBarrierSlot:(const RgfxBarrierSlot &)slot;
-@end
-@interface RgfxBlitCommandEncoder ()
-// The command buffer that made it (commandBuffer).
-- (void)rgfxSetCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
-- (void)rgfxSetBarrierSlot:(const RgfxBarrierSlot &)slot;
 @end
 @interface RgfxParallelRenderCommandEncoder ()
-// The command buffer that made it (commandBuffer).
-- (void)rgfxSetCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
 - (void)rgfxSetUploads:(std::shared_ptr<RgfxUploadArena>)uploads;
 - (void)rgfxSetTileWidth:(NSUInteger)width height:(NSUInteger)height;
 // The pass's descriptor, a copy of which gives the size of its target, the default viewport and
 // scissor rectangle each sub-encoder starts from, where one is to be set back.
 - (void)rgfxSetPass:(MTLRenderPassDescriptor *)pass;
-- (void)rgfxSetBarrierSlot:(const RgfxBarrierSlot &)slot;
 @end
 
 namespace {
-
-// The render stages a queue barrier's fences wait before and update after: every stage the
-// device's pipelines have.
-constexpr uint64_t kRgfxBarrierRenderStages = MTLRenderStageVertex | MTLRenderStageFragment;
 
 // A command buffer's surface accesses (RgfxCmdBuffer's _surfaceSlots): named in its surfaces'
 // slots and to the kext; the host has finished it; posted held, its accesses left to its
@@ -1853,15 +2190,37 @@ struct RgfxScheduledSignal {
 // thread waits for it to be scheduled; its message is on its ring, held by nothing.
 constexpr uint32_t kRgfxAskWanted = 1, kRgfxAskPosted = 2;
 
-// The fences a barrier in the encoder of `b` waits for: every one but its own that an earlier
-// encoder took, calling `wait` with each.
-template <typename Wait> void rgfxWaitForEarlierEncoders(const RgfxBarrierSlot &b, Wait wait)
-{
-	for (uint32_t t = 0; t < b.earlier; t++) {
-		if (t != b.slot && b.fences[t] != 0)
-			wait(b.fences[t]);
+// A handler can be a global block without an Objective-C class. Take and let it go
+// through the Blocks runtime alone. A list owns each copy until its call returns,
+// or until the buffer goes away if there is no delivery.
+class CommandHandlers {
+	struct Release {
+		void operator()(void *p) const { _Block_release(p); }
+	};
+	using Copy = std::unique_ptr<void, Release>;
+	std::vector<Copy> _blocks;
+
+public:
+	bool empty() const { return _blocks.empty(); }
+
+	void add(__unsafe_unretained MTLCommandBufferHandler block)
+	{
+		Copy copy(_Block_copy((__bridge const void *)block));
+		if (copy)
+			_blocks.push_back(std::move(copy));
 	}
-}
+
+	void run(id<MTLCommandBuffer> buffer)
+	{
+		for (auto &copy : _blocks) {
+			__unsafe_unretained MTLCommandBufferHandler block =
+			    (__bridge MTLCommandBufferHandler)copy.get();
+			block(buffer);
+			copy.reset();
+		}
+		_blocks.clear();
+	}
+};
 
 } // namespace
 
@@ -1885,11 +2244,24 @@ enum RgfxStage : unsigned {
 	RgfxEncoder *_encoder; // owned: built incrementally, posted on commit
 	BOOL _retained;
 	BOOL _committed;
-	// Committed by commitAndWaitUntilSubmitted, so it asks for its submission where the host
-	// answers it, as a buffer of a queue that presents does (PRESENT HOLD).
+	// Committed by commitAndWaitUntilSubmitted: the call returns as the buffer goes on its ring
+	// where nothing holds it (_returnsAtPost), else it asks for its submission.
 	BOOL _waitsSubmitted;
-	// It asks the host for its submission (RGFX_OP_SUBMITTED), so its post expects CB_SUBMITTED.
-	BOOL _asksSubmitted;
+	// It asks the host for its submission (RGFX_OP_SUBMITTED), so its post expects CB_SUBMITTED:
+	// set by its commit on a queue that presents (PRESENT HOLD), or by its post.
+	std::atomic<bool> _asksSubmitted;
+	// Its call returns at its post, ahead of the host's take, set there before the host can see
+	// it: from its post until `_taken`, its first record, it is among its process's owed takes
+	// (RgfxOwedTakes), whose wait is for `_take`. The group is made at that post alone, and is
+	// left with `_taken` set, or at dealloc.
+	std::atomic<bool> _returnsAtPost;
+	std::atomic<bool> _taken;
+	dispatch_group_t _take;
+	// The pipelines it runs that the host was not known to have compiled as it was committed,
+	// null for one it cannot tell (RgfxEncoder::noteCompile), and whether its queue counts it for
+	// them (rgfxNoteCompiling) until the host is done with it.
+	std::vector<RgfxPipelineCompiled> _compiles;
+	std::atomic<bool> _compilesCounted;
 	// It had a scheduled handler or waiter at its commit: on a quiet queue it asks the host to
 	// raise its CB_SCHEDULED (RGFX_OP_SCHEDULED_WANTED).
 	BOOL _wantsScheduled;
@@ -1922,6 +2294,8 @@ enum RgfxStage : unsigned {
 	uint64_t _protectionOptions;
 	// The error options its descriptor asked for (commandBufferWithDescriptor:).
 	MTLCommandBufferErrorOption _errorOptions;
+	// Its encoders in the order they were made, where those options ask for their status; else nil.
+	NSMutableArray<RgfxEncoderInfo *> *_encoderInfos;
 	// Its times, in the guest's host time (rgfxHostTime), 0 until known: the CPU's
 	// scheduling from commit until the buffer is posted to the device, and the GPU's run
 	// (rgfxDeliverCompletion:). Each is written once, before the status that makes it known.
@@ -1933,8 +2307,8 @@ enum RgfxStage : unsigned {
 	// The handlers, added until the commit, which `_handlersLock` orders them against: once
 	// committed, the lists are only read, by the thread that delivers.
 	std::mutex _handlersLock;
-	NSMutableArray *_completedHandlers;
-	NSMutableArray *_scheduledHandlers;
+	CommandHandlers _completedHandlers;
+	CommandHandlers _scheduledHandlers;
 	// The queue's completion-ring reader, taken at commit; null when the queue has none
 	// (a unit test driving the queue without one), in which case the buffer holds its
 	// seqno. `_readerHold` keeps a reader the queue owns alive while the buffer is in
@@ -1979,6 +2353,9 @@ enum RgfxStage : unsigned {
 	// it completes.
 	std::shared_ptr<RgfxBodyPool> _bodyPool;
 	RgfxBodyBlock _body;
+	// The blocks its pieces lie in until it completes, with those of the queue's buffers let go of
+	// uncommitted, which the host has read by then (RgfxPieces.hpp).
+	std::vector<RgfxMessageBlock> _pieceBlocks;
 	// What its encoders named, kept from the encode until it completes or goes, so nothing it
 	// names leaves the host before it runs, as Metal's buffer with retained references keeps what
 	// it encodes.
@@ -1989,6 +2366,9 @@ enum RgfxStage : unsigned {
 	// The IOSurface views it uses, taken from its encoder at its commit, for its post to name its
 	// order by (rgfxIOSurfaceNameOrder); let go of there.
 	std::vector<std::shared_ptr<void>> _surfaceUses;
+	// Those of its uses that ask the host to fill a device cache again, until its post
+	// (rgfxIOSurfaceRefillsLost).
+	std::vector<RgfxSurfaceRefillAsk> _surfaceRefills;
 	// The IOSurface views it only reads, where the process names its buffers' order: named among
 	// their readers once it is posted, and held until it completes, so the slots stay named while
 	// it runs (rgfxIOSurfaceNameOrder).
@@ -2021,7 +2401,7 @@ enum RgfxStage : unsigned {
 	bool _namedGone;
 	// The events it waits on, each with its value, and the plain events it signals: whether a
 	// wait is met at its post decides whether the post names its accesses (rgfxPost); the host's
-	// finish of the buffer raises each plain event's value as this process knows it.
+	// finish of the buffer raises the value of each as this process knows it.
 	std::vector<std::pair<id, uint64_t>> _eventWaits;
 	std::vector<std::pair<RgfxEvent *, uint64_t>> _plainSignals;
 #if defined(__arm64__)
@@ -2040,6 +2420,9 @@ enum RgfxStage : unsigned {
 	// The copies of app memory (no-copy buffers') this buffer may write, written back to the
 	// memory when it completes (RgfxMemoryShadow.hpp).
 	std::vector<std::shared_ptr<RgfxMemoryShadow>> _shadowWrites;
+	// It waited for an event and completed: its write-back takes the copies the buffers in flight
+	// wrote too, the one it waited for among them, whose completion may be taken after its own.
+	bool _writesBackInFlight;
 	// Whether its records run where they are seen (rgfxDeliver:here:), fixed at its commit: it
 	// has no scheduled or completed handler, and nothing to write back at its completion (every
 	// surface it writes is in place, and it writes no copy of app memory).
@@ -2052,8 +2435,33 @@ enum RgfxStage : unsigned {
 	// some found no chunk, noted as they go back (rgfxHostDone:).
 	std::shared_ptr<RgfxUploadArena> _uploads;
 	bool _uploadsFailed;
+	// PASSES IN PARTS: whether its passes may be cut; of a part, the buffer it is a part of, which it
+	// keeps until the host is done with it; of a buffer cut, the inline bytes of its parts, which its
+	// own ops may still name (each gives its chunks back as the last of the two lets it go), the
+	// start of its first part, 0 until known, and the error of the first that failed.
+	bool _cutsPasses;
+	RgfxCmdBuffer *_whole;
+	std::vector<std::shared_ptr<RgfxUploadArena>> _partUploads;
+	std::atomic<CFTimeInterval> _partStart;
+	std::atomic<NSInteger> _partError;
+	std::atomic<bool> _closed; // rgfxOpen, no longer
+	// It is among its queue's unfinished buffers (rgfxCountUnfinished:).
+	std::atomic<bool> _countedUnfinished;
+	// The latest blit or compute encoder it made, which its _encoder tells to be open.
+	__unsafe_unretained RgfxCommandEncoder *_latestEncoder;
+	// It is an upload into a texture that no call waits for (rgfxCommitUpload:).
+	bool _isUpload;
+	// It is a getBytes:'s copy (rgfxNoteCpuRead).
+	bool _isCpuRead;
 	// It failed here, on no ring (rgfxFailUnposted:): the host ran none of it.
 	bool _failedUnposted;
+	// Its message had no region block, or lay behind an object or a write the kext never took, so
+	// its event waits and signals alone went on its ring (rgfxPost): it fails with this
+	// MTLCommandBufferError at their completion. 0 where the whole buffer went. Written before
+	// their post.
+	NSInteger _eventsAlone;
+	// They ran: the host completed them.
+	bool _eventsRan;
 	uint64_t _traceId; // globalTraceObjectID
 	// What Metal's base command buffer keeps for its SPI (MTLCommandBufferSPI, below): the
 	// private data and its offset, a logging buffer it does not retain, the profiling and
@@ -2066,7 +2474,7 @@ enum RgfxStage : unsigned {
 	id _logs;
 	// The blocks __waitUntilScheduledAsync: and __waitUntilCompletedAsync: were given, run once
 	// the scheduled or the completed handlers have; each `*Done` says they have, so a block
-	// given later runs at once. Under `_handlersLock`.
+	// given later runs at once. Nil until one is given. Under `_handlersLock`.
 	NSMutableArray *_scheduledWaiters;
 	NSMutableArray *_completedWaiters;
 	bool _scheduledWaitersDone;
@@ -2092,21 +2500,19 @@ enum RgfxStage : unsigned {
 		cb->_retained = retained;
 		cb->_ring = ring;
 		cb->_status.store(MTLCommandBufferStatusNotEnqueued);
-		cb->_completedHandlers = [NSMutableArray array];
-		cb->_scheduledHandlers = [NSMutableArray array];
-		cb->_completedWaiters = [NSMutableArray array];
-		cb->_scheduledWaiters = [NSMutableArray array];
 		cb->_stageTimes[kRgfxStageCreation].store(mach_absolute_time());
 		// It profiles from its start where its queue does, as Metal's buffer takes the switch.
 		cb->_profilingEnabled.store([queue isProfilingEnabled]);
 		const uint32_t reserve = queue.rgfxMessageReserve;
-		cb->_encoder = new RgfxEncoder(*ring, queue.rgfxObjId, cbObjId, reserve);
+		cb->_encoder =
+		    new RgfxEncoder(*ring, queue.rgfxObjId, cbObjId, reserve, [queue rgfxMessageStores]);
 		// Its stream starts with the guest's times where the device takes them: made now.
 		if (queue.stampsGuestTimes)
 			cb->_encoder->stampGuestTimes(rgfxGuestClockNs());
 		// Past its ring, the message grows to the size of the queue's recent largest at once, and
-		// goes into a block of the queue's pool at the commit.
-		cb->_encoder->setMessageBlocks([queue rgfxBodyPool], reserve);
+		// goes to a block of the queue's pool, at the commit or, a large one, as it grows.
+		const std::shared_ptr<RgfxBodyPool> pool = [queue rgfxBodyPool];
+		cb->_encoder->setMessageBlocks(pool, reserve);
 		// One with unretained references keeps them too, though it answers retainedReferences
 		// NO: the host must not drop an object before a buffer that names it has run.
 		cb->_encoder->setKeeper(&rgfxKeep, &cb->_kept);
@@ -2125,21 +2531,149 @@ enum RgfxStage : unsigned {
 	}
 	if (_submitted != nil && !_submittedLeft.exchange(true))
 		dispatch_group_leave(_submitted);
+	if (_take != nil && !_taken.exchange(true))
+		dispatch_group_leave(_take);
 	if (_scheduled != nil && !_scheduledLeft.exchange(true))
 		dispatch_group_leave(_scheduled);
 	// A buffer never committed, or whose completion never came, gives its slot back, and lets
 	// what it kept go with it, out of flight.
+	rgfxShadowsLetGo(_shadowWrites);
 	_kept.land();
 	[self rgfxGiveSlotBack];
 	[self rgfxLeaveFlight];
 	// And the block its message lay in, as its completion would have: a buffer posted with a
 	// completion to come is kept until it comes (the reader holds it), so the host has read the
 	// message from any block given back here, or will never read it.
+	[self rgfxGiveMessageBack];
+	if (_countedUnfinished.exchange(false))
+		[_queue rgfxCountUnfinished:-1];
+	delete _encoder;
+}
+
+- (void)rgfxCutsPasses
+{
+	_cutsPasses = true;
+}
+
+- (void)rgfxCutsNoPassFor:(const char *)why
+{
+	static char site;
+	if (rgfxLogFirst(&site, rgfxLogKindOf(why)))
+		rgfxLogLine(@"RGFX: an OpenGL pass goes to the host whole: %s", why);
+	for (RgfxCmdBuffer *cb : [_queue rgfxOpenBuffers]) {
+		if (!cb->_cutsPasses)
+			continue;
+		cb->_cutsPasses = false;
+		if (!cb->_encoder->inBlock())
+			[cb rgfxSendsPieces];
+	}
+}
+
+RGFX_ANSWERS(BOOL, rgfxCuts, _cutsPasses)
+RGFX_ANSWERS(BOOL, rgfxPartRunsNow, [_queue rgfxPartRunsNow])
+RGFX_ANSWERS(BOOL, rgfxOpen, !_closed.load(std::memory_order_acquire))
+RGFX_ANSWERS(std::shared_ptr<RgfxUploadArena>, rgfxUploads, _uploads)
+
+// Its place in the queue's order is its commit's, so one enqueued holds back what would go first; the
+// status of its encoders and what its residency sets hold are the whole buffer's.
+- (nullable const char *)rgfxNeverCut
+{
+	if (!_cutsPasses)
+		return "a buffer beside it is not cut";
+	if (_enqueued)
+		return "a buffer is in its queue's order";
+	if (_encoderInfos != nil)
+		return "the status of its encoders is asked for";
+	std::lock_guard<std::mutex> hold(_stateLock);
+	return _residencySets != nil ? "it has a residency set" : nullptr;
+}
+
+RGFX_ANSWERS(RgfxEncoder *, rgfxBuilder, _encoder)
+
+// Its ops so far go to the host as a part: null where they did, else why not.
+- (nullable const char *)rgfxCut
+{
+	RgfxCmdBuffer *part = [_queue rgfxNewPart];
+	if (part == nil)
+		return "no command buffer";
+	if (const char *why = _encoder->cut(*part->_encoder))
+		return why;
+	// The part takes the builder that has the ops so far, and this buffer the new one.
+	std::swap(_encoder, part->_encoder);
+	_encoder->setCommandBuffer([self rgfxObjId]);
+	_encoder->setKeeper(&rgfxKeep, &_kept);
+	part->_encoder->setCommandBuffer([part rgfxObjId]);
+	part->_encoder->setKeeper(&rgfxKeep, &part->_kept);
+	// Each holds what the ops so far named until the host is done with it, whichever that is last.
+	part->_kept.keepAll(_kept);
+	std::swap(_uploads, part->_uploads);
+	_partUploads.push_back(part->_uploads);
+	part->_whole = self;
+	[part commit];
+	return nullptr;
+}
+
+- (nullable const char *)rgfxCutPass
+{
+	RgfxCmdBuffer *before = nil;
+	for (RgfxCmdBuffer *cb : [_queue rgfxOpenBuffers]) {
+		if (const char *why = [cb rgfxNeverCut])
+			return why;
+		if (cb == self)
+			continue;
+		if (before != nil)
+			return "two more buffers are open";
+		if (cb->_encoder->renders())
+			return "another buffer with a pass is open";
+		before = cb;
+	}
+	if (before != nil && before->_encoder->hasOps()) {
+		RgfxCommandEncoder *encoder =
+		    before->_encoder->encoderOpen() ? before->_latestEncoder : nil;
+		[encoder rgfxEndUploads];
+		if (const char *why = [before rgfxCut])
+			return why;
+		[encoder rgfxGoesOnIn:before->_encoder uploads:before->_uploads];
+	}
+	return [self rgfxCut];
+}
+
+- (void)rgfxPartDoneFrom:(CFTimeInterval)start error:(NSInteger)error
+{
+	CFTimeInterval unset = 0;
+	_partStart.compare_exchange_strong(unset, start);
+	NSInteger none = 0;
+	if (error != 0)
+		_partError.compare_exchange_strong(none, error);
+}
+
+- (void)rgfxSendsPieces
+{
+	_encoder->setPieces([_queue rgfxPiecesIn:[_queue rgfxBodyPool]]);
+}
+
+// The commit is about to return to the app, whose next wait may be for the GPU (RgfxQueueWaits).
+- (void)rgfxNoteCommitReturns
+{
+	if (_whole != nil)
+		return; // a part's returns to the draw that made it
+	if (RgfxQueueWaits *waits = [_queue rgfxWaits])
+		waits->committed(RgfxQueueWaits::now());
+}
+
+// The blocks its message and its pieces lay in go back to the queue's pool.
+- (void)rgfxGiveMessageBack
+{
 	if (_bodyPool != nullptr) {
 		_bodyPool->giveBack(_body);
 		_bodyPool = nullptr;
 	}
-	delete _encoder;
+	if (_pieceBlocks.empty())
+		return;
+	const std::shared_ptr<RgfxBodyPool> pool = [_queue rgfxBodyPool];
+	for (const RgfxMessageBlock &block : _pieceBlocks)
+		pool->giveBack(block);
+	_pieceBlocks.clear();
 }
 
 // Out of the process's command buffers in flight, once: the destroys' give-backs that waited
@@ -2183,28 +2717,20 @@ enum RgfxStage : unsigned {
     (MTLRenderPassDescriptor *)renderPassDescriptor
 {
 	[self rgfxEndAtSecondEncoder:"renderCommandEncoderWithDescriptor:"];
-	RgfxRenderPassDesc desc = {};
-	std::vector<RgfxRenderPassColorAttachment> colors;
-	uint32_t count = fillRenderPass(renderPassDescriptor, &desc, &colors);
-	RgfxRenderPassSamplePositions positions;
-	const bool programmed = fillSamplePositions(renderPassDescriptor, &positions);
-	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
+	if (!beginRenderPass(_encoder, self.device, renderPassDescriptor))
 		return nil;
-	noteRenderPassWrites(_encoder, renderPassDescriptor);
-	RgfxRenderPassVisibility visibility;
-	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
-	RgfxRenderPassRateMap rateMap;
-	const bool mapped = fillRateMap(_encoder, renderPassDescriptor, &rateMap);
-	_encoder->beginRenderPass(desc, colors.empty() ? nullptr : colors.data(), count,
-	                          programmed ? &positions : nullptr, visible ? &visibility : nullptr,
-	                          mapped ? &rateMap : nullptr);
 	RgfxRenderCommandEncoder *enc = [[RgfxRenderCommandEncoder alloc] initWithEncoder:_encoder
 	                                                                          emitEnd:YES
 	                                                                           device:self.device];
 	[enc rgfxSetCommandBuffer:self];
 	[enc rgfxSetUploads:_uploads];
 	[enc rgfxSetTileWidth:renderPassDescriptor.tileWidth height:renderPassDescriptor.tileHeight];
-	[enc rgfxSetBarrierSlot:[_queue rgfxTakeBarrierSlot] begin:YES];
+	const BOOL openGL = openGLPass(renderPassDescriptor);
+	[enc rgfxSetOpenGLPass:openGL];
+	if (openGL && _cutsPasses) {
+		if (const char *why = [enc rgfxCutsPass:renderPassDescriptor])
+			[self rgfxCutsNoPassFor:why];
+	}
 	return enc;
 }
 
@@ -2215,8 +2741,8 @@ enum RgfxStage : unsigned {
 	RgfxComputeCommandEncoder *enc = [[RgfxComputeCommandEncoder alloc] initWithEncoder:_encoder
 	                                                                             device:self.device];
 	[enc rgfxSetCommandBuffer:self];
+	_latestEncoder = enc;
 	[enc rgfxSetUploads:_uploads];
-	[enc rgfxSetBarrierSlot:[_queue rgfxTakeBarrierSlot]];
 	return enc;
 }
 
@@ -2235,9 +2761,9 @@ enum RgfxStage : unsigned {
 	RgfxComputeCommandEncoder *enc = [[RgfxComputeCommandEncoder alloc] initWithEncoder:_encoder
 	                                                                             device:self.device];
 	[enc rgfxSetCommandBuffer:self];
+	_latestEncoder = enc;
 	[enc rgfxSetUploads:_uploads];
 	[enc rgfxSetDispatchType:dispatchType];
-	[enc rgfxSetBarrierSlot:[_queue rgfxTakeBarrierSlot]];
 	return enc;
 }
 
@@ -2258,7 +2784,7 @@ enum RgfxStage : unsigned {
 	const uint64_t lumaId = rgfxWrites(_encoder, luma);
 	const uint64_t chromaId = rgfxWrites(_encoder, chroma);
 	if (codec == RGFX_VIDEO_CODEC_HEVC) {
-		RgfxVideoOpDecodeH265 b = {};
+		RgfxVideoOpDecode b = {};
 		b.bitstream_buffer_obj_id = bitstreamId;
 		b.bitstream_size = bytes;
 		b.luma_texture_obj_id = lumaId;
@@ -2266,7 +2792,7 @@ enum RgfxStage : unsigned {
 		b.output_rows = outputRows;
 		_encoder->videoDecodeH265(b, parameterSets, size);
 	} else {
-		RgfxVideoOpDecodeH264 b = {};
+		RgfxVideoOpDecode b = {};
 		b.bitstream_buffer_obj_id = bitstreamId;
 		b.bitstream_size = bytes;
 		b.luma_texture_obj_id = lumaId;
@@ -2303,7 +2829,7 @@ enum RgfxStage : unsigned {
 	RgfxBlitCommandEncoder *enc = [[RgfxBlitCommandEncoder alloc] initWithEncoder:_encoder
 	                                                                       device:self.device];
 	[enc rgfxSetCommandBuffer:self];
-	[enc rgfxSetBarrierSlot:[_queue rgfxTakeBarrierSlot]];
+	_latestEncoder = enc;
 	return enc;
 }
 
@@ -2319,28 +2845,14 @@ enum RgfxStage : unsigned {
     (MTLRenderPassDescriptor *)renderPassDescriptor
 {
 	[self rgfxEndAtSecondEncoder:"parallelRenderCommandEncoderWithDescriptor:"];
-	RgfxRenderPassDesc desc = {};
-	std::vector<RgfxRenderPassColorAttachment> colors;
-	uint32_t count = fillRenderPass(renderPassDescriptor, &desc, &colors);
-	RgfxRenderPassSamplePositions positions;
-	const bool programmed = fillSamplePositions(renderPassDescriptor, &positions);
-	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
+	if (!beginRenderPass(_encoder, self.device, renderPassDescriptor))
 		return nil;
-	noteRenderPassWrites(_encoder, renderPassDescriptor);
-	RgfxRenderPassVisibility visibility;
-	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
-	RgfxRenderPassRateMap rateMap;
-	const bool mapped = fillRateMap(_encoder, renderPassDescriptor, &rateMap);
-	_encoder->beginRenderPass(desc, colors.empty() ? nullptr : colors.data(), count,
-	                          programmed ? &positions : nullptr, visible ? &visibility : nullptr,
-	                          mapped ? &rateMap : nullptr);
 	RgfxParallelRenderCommandEncoder *enc =
 	    [[RgfxParallelRenderCommandEncoder alloc] initWithEncoder:_encoder device:self.device];
 	[enc rgfxSetCommandBuffer:self];
 	[enc rgfxSetUploads:_uploads];
 	[enc rgfxSetTileWidth:renderPassDescriptor.tileWidth height:renderPassDescriptor.tileHeight];
 	[enc rgfxSetPass:renderPassDescriptor];
-	[enc rgfxSetBarrierSlot:[_queue rgfxTakeBarrierSlot]];
 	return enc;
 }
 
@@ -2367,14 +2879,35 @@ enum RgfxStage : unsigned {
 	return YES;
 }
 
-- (BOOL)rgfxReadyToPost
+RGFX_ANSWERS(BOOL, rgfxReadyToPost, _readyToPost.load(std::memory_order_acquire))
+RGFX_ANSWERS(uint32_t, rgfxPresentWaits, _presentWaits.load(std::memory_order_acquire))
+
+- (nullable uint8_t *)rgfxStageUpload:(uint64_t)length
+                               buffer:(id<MTLBuffer> __strong *)buffer
+                               offset:(uint64_t *)offset
 {
-	return _readyToPost.load(std::memory_order_acquire);
+	RgfxUploadCursor run;
+	__unsafe_unretained id<MTLBuffer> chunk = nil;
+	if (_uploads == nullptr || !_uploads->put(run, nullptr, length, &chunk, offset))
+		return nullptr;
+	*buffer = chunk;
+	uint8_t *bytes = run.bytes + *offset;
+	_uploads->release(run);
+	return bytes;
 }
 
-- (uint32_t)rgfxPresentWaits
+- (void)rgfxCommitUpload:(RgfxTextureUploads &)uploads
 {
-	return _presentWaits.load(std::memory_order_acquire);
+	_isUpload = true;
+	std::lock_guard<std::mutex> hold(uploads.commits());
+	[self commit];
+	if (_onRing.load(std::memory_order_acquire))
+		uploads.posted([_queue rgfxObjId], _seqno);
+}
+
+- (void)rgfxNoteCpuRead
+{
+	_isCpuRead = true;
 }
 
 - (void)commitAndHold
@@ -2411,6 +2944,11 @@ enum RgfxStage : unsigned {
 			                         @"commit command buffer with uncommitted encoder");
 		_committed = YES;
 	}
+	// The rows a getBytes: read ahead are no longer the texture's, as this buffer may write it
+	// (RgfxReadAhead.hpp): told once, before the host can see the buffer, and again at its end
+	// (rgfxHostDone:).
+	if (!_isCpuRead)
+		[_queue rgfxNoteCommitted];
 	// Not enqueued before, it is now, behind every buffer enqueued before it.
 	[_queue rgfxEnqueue:self];
 	_kernelStart.store(rgfxHostTime());
@@ -2420,15 +2958,18 @@ enum RgfxStage : unsigned {
 	// sets' members as their last commits left them.
 	[self rgfxNoteResidentSurfaces];
 #endif
+	// Which of the buffers it draws are drawn from their copies in the GPU's memory.
+	RgfxChooseDrawCopies(*_encoder);
 	// The IOSurface copies the CPU changed since they last synced take the surfaces'
 	// pages before the GPU reads them; the copies this buffer writes go back at its
 	// completion.
 	rgfxIOSurfaceSyncBeforeCommit(_encoder);
 	_surfaceWrites = _encoder->takeSurfaceWrites();
+	_compiles = _encoder->takeCompiles();
 	// The cached surfaces it uses are named before its first encoder, each with the CPU's
 	// generation of it as of this commit, so the host fills each one's device cache first where
 	// the CPU wrote it since. The buffers of other queues it runs after are named at its post.
-	_surfaceUses = rgfxIOSurfaceNameUses(_encoder, _surfaceWrites);
+	_surfaceUses = rgfxIOSurfaceNameUses(_encoder, _surfaceWrites, &_surfaceRefills);
 	// The surfaces it writes are named to the kext once it is posted, and retired at its
 	// completion, which may come before the naming: the kext then keeps nothing of them.
 	RgfxRegion *writesRegion = rgfxIOSurfaceWritesRegion(_surfaceWrites);
@@ -2437,32 +2978,26 @@ enum RgfxStage : unsigned {
 	// So do the copies of app memory it uses, which take the bytes the CPU wrote since.
 	_shadowWrites = rgfxShadowsSyncIn(_encoder->takeShadowUses());
 	// Its encoders' inline bytes reach the GPU's copy of their chunks before it runs, where the
-	// chunks are Managed: named in its own stream, where its queue's device carries that out, else
-	// in range messages on the control ring ahead of it (RgfxUploads.h).
+	// chunks are Managed: named in its own stream (RgfxUploads.h).
 	if (_uploads != nullptr) {
-		if ([_queue uploadsWritten]) {
-			std::vector<RgfxUploadWritten> written;
-			_uploads->tellWritten(&written);
-			_encoder->prependUploadsWritten(written.data(), written.size());
-		} else {
-			_uploads->tellWritten();
-		}
+		const std::vector<RgfxUploadWritten> written = _uploads->tellWritten();
+		_encoder->prependUploadsWritten(written.data(), written.size());
 	}
 	// With no handler to run and nothing to write back, its records run on the thread that takes
 	// them off the ring, where nothing of the queue's waits on the completion queue: no handler
 	// can be added after the commit, so the lists are final here.
 	{
 		std::lock_guard<std::mutex> hold(_handlersLock);
-		_deliversWhereSeen = _completedHandlers.count == 0 && _scheduledHandlers.count == 0 &&
+		_deliversWhereSeen = _completedHandlers.empty() && _scheduledHandlers.empty() &&
 		                     (_surfaceWrites.empty() || rgfxIOSurfaceWritesInPlace(_surfaceWrites)) &&
 		                     _shadowWrites.empty();
 		// With no scheduled handler, its scheduling flips its status and lets its waiters go,
 		// and runs nothing of the app's: it runs where it is seen too, whatever its completion
 		// runs, so a buffer with only a completed handler pays the completion queue's wake once.
-		_schedulesWhereSeen = _scheduledHandlers.count == 0;
+		_schedulesWhereSeen = _scheduledHandlers.empty();
 		// On a quiet queue, one whose scheduling runs something of the app's asks the host to
 		// raise its CB_SCHEDULED (RGFX_OP_SCHEDULED_WANTED).
-		_wantsScheduled = _scheduledHandlers.count != 0 || _scheduledWaiters.count != 0;
+		_wantsScheduled = !_scheduledHandlers.empty() || _scheduledWaiters.count != 0;
 	}
 	// Committed before the host can see it, so a completion never finds an older status.
 	_status.store(MTLCommandBufferStatusCommitted);
@@ -2477,13 +3012,17 @@ enum RgfxStage : unsigned {
 	//
 	// What the host is done with goes back on the thread that takes a record off the ring:
 	// the buffer is submitted (commitAndWaitUntilSubmitted returns), and at its completion its
-	// queue's slot, its message's block and its inline bytes' chunks go back and its times are
-	// known, whatever handlers of the queue still run. What the app sees, its write-backs, its
-	// status, its handlers and its waiters, goes in ring order to its queue's completion queue
+	// message's block and its inline bytes' chunks go back and its times are known, whatever
+	// handlers of the queue still run. What the app sees, its write-backs, its status, its
+	// handlers, its queue's slot and its waiters, goes in ring order to its queue's completion queue
 	// (rgfxDeliver:here:), where Metal runs its handlers. Where no thread drives the ring, the
 	// thread that took it off runs that too.
 	RgfxCommandQueue *queue = _queue;
 	_reader = queue.replyReader;
+	_closed.store(true, std::memory_order_release);
+	_countedUnfinished.store(_reader != nullptr);
+	if (_reader != nullptr)
+		[queue rgfxCountUnfinished:1];
 	if (_reader != nullptr) {
 		// In flight from here to its completion: a destroy asked for from now waits for it
 		// before what its object lay over goes back (RgfxRetireGate).
@@ -2499,24 +3038,23 @@ enum RgfxStage : unsigned {
 		dispatch_group_enter(_submitted);
 		_scheduled = dispatch_group_create();
 		dispatch_group_enter(_scheduled);
-		// One commitAndWaitUntilSubmitted commits asks for its submission where the host
-		// answers it: the call then returns as the host takes it, or at the signal it or a
-		// buffer before it on its queue waits for, as Metal's does, not at its scheduling.
-		// So does every buffer of a queue that presents, so the host schedules it at its take
-		// where it waits for nothing, as Metal schedules it at its commit (PRESENT HOLD).
-		_asksSubmitted = (_waitsSubmitted || [queue rgfxPresents]) && queue.asksSubmitted;
+		// Every buffer of a queue that presents asks for its submission, so the host schedules
+		// it at its take where it waits for nothing, as Metal schedules it at its commit (PRESENT
+		// HOLD). One commitAndWaitUntilSubmitted commits may, at its post.
+		_asksSubmitted = [queue rgfxPresents];
 		// Before the ask for its submission, which the host answers at the doorbell only where
 		// it is the stream's last op.
 		if (_wantsScheduled && queue.quiet)
 			_encoder->appendScheduledWanted();
-		if (_asksSubmitted)
-			_encoder->appendSubmitted();
 	}
 	// Posted once every buffer enqueued before it is: here, or by the commit that makes the
 	// last of them ready. Either way its message goes on the ring before the commit returns,
 	// unless a buffer before it is not yet committed.
 	_readyToPost.store(true, std::memory_order_release);
 	[queue rgfxPostReady];
+	// One that waits for its submission returns after that (commitAndWaitUntilSubmitted).
+	if (!_waitsSubmitted)
+		[self rgfxNoteCommitReturns];
 }
 
 // Posts the committed buffer's message on its queue's submission ring, on the thread of the
@@ -2531,6 +3069,8 @@ enum RgfxStage : unsigned {
 	// fails, as a GPU recovery's victim.
 	if (_reader != nullptr && _reader->stopped()) {
 		_surfaceUses.clear();
+		// The refills its uses asked are asked of no one: the surfaces' blocks may be gone too.
+		_surfaceRefills.clear();
 		CFTimeInterval unset = 0;
 		_kernelEnd.compare_exchange_strong(unset, rgfxHostTime());
 		static char stoppedSite;
@@ -2541,13 +3081,57 @@ enum RgfxStage : unsigned {
 		[self rgfxFailUnposted:MTLCommandBufferErrorInternal];
 		return;
 	}
+	// Whether the host may still be compiling a pipeline this buffer runs, or one before it on its
+	// queue does.
+	_compiles.erase(std::remove_if(_compiles.begin(), _compiles.end(),
+	                               [](const RgfxPipelineCompiled &compiled) {
+		                               return compiled != nullptr &&
+		                                      compiled->load(std::memory_order_acquire);
+	                               }),
+	                _compiles.end());
+	const bool compiling = !_compiles.empty() || [queue rgfxCompiling] != 0;
+	if (!_compiles.empty()) {
+		_compilesCounted.store(true, std::memory_order_release);
+		[queue rgfxNoteCompiling];
+	}
+	// Its commitAndWaitUntilSubmitted returns as it goes on its ring, for what the call promises
+	// is set there: the posts of the process's other queues name it, and the host commits them
+	// after it (RgfxCommitOrder.hpp); its surfaces name it for the other processes, presents and
+	// CPU locks; and a CPU write told of later waits for its take (RgfxOwedTakes.hpp). Else it
+	// asks for its submission, and the call returns as the host takes it, or at its scheduling:
+	// - where it waits for an event, or is behind one on its queue that does: Metal's call then
+	//   returns at the signal (docs/graphics-kext/dgpu-oracle.md, Q7);
+	// - where it uses an IOSurface behind a compile, which a Mac's create would have waited for:
+	//   its process would hand the surface over, and what reads it next would wait on the GPU
+	//   for the compile (design.md, "Submitted");
+	// - where its queue is named by no other (RgfxCommitOrder::kSlots).
+	if (_reader != nullptr) {
+		const bool surfaces = !_surfaceUses.empty() || !_surfaceWrites.empty();
+		const bool returns = _waitsSubmitted && [queue rgfxNamesCommitOrder] &&
+		                     [queue rgfxHeldBuffers] == 0 && [self rgfxWaitsMet] &&
+		                     !(surfaces && compiling);
+		if (returns) {
+			_take = dispatch_group_create();
+			dispatch_group_enter(_take);
+			_returnsAtPost.store(true);
+		} else if (_waitsSubmitted) {
+			_asksSubmitted = true;
+		}
+		if (_asksSubmitted)
+			_encoder->appendSubmitted();
+	}
 	// Where the process names its buffers' order, the buffers of other queues it runs after, as
 	// the surfaces' blocks name them now, as it goes on its ring: a Mac orders a buffer's
 	// accesses at its submission, which waits for the buffers enqueued before it on its queue to
 	// be committed (rgfxIOSurfaceNameOrder).
+	// With them the latest upload into a texture that no call waited for, which every buffer
+	// posted after it runs after (RgfxTextureUploads.hpp).
 	std::vector<RgfxSurfaceOrderWait> order;
+	RgfxSurfaceOrderWait upload = {};
+	bool afterUpload = [queue rgfxNameUpload:&upload];
 	_surfaceReads =
-	    rgfxIOSurfaceNameOrder(_encoder, _surfaceWrites, _surfaceUses, queue.rgfxObjId, &order);
+	    rgfxIOSurfaceNameOrder(_encoder, _surfaceWrites, _surfaceUses, queue.rgfxObjId,
+	                           afterUpload || _isUpload ? &upload : nullptr, &order);
 	_surfaceUses.clear();
 	// The copies it writes, named among their writers once it is posted: its completion may
 	// clear _surfaceWrites by then.
@@ -2585,8 +3169,14 @@ enum RgfxStage : unsigned {
 				              here:schedulesWhereSeen || !reader->driven()];
 			});
 			reader->expectCompletion(seqno, [strongSelf, queue, reader, whereSeen](const RgfxCbComplete &m) {
-				[strongSelf rgfxHostDone:&m];
-				const RgfxCbComplete msg = m;
+				RgfxCbComplete ended = m;
+				if (strongSelf->_eventsAlone != 0 && m.status == RGFX_CB_OK) {
+					ended.status = RGFX_CB_INTERNAL;
+					ended.error_code = static_cast<uint32_t>(strongSelf->_eventsAlone);
+					strongSelf->_eventsRan = true;
+				}
+				const RgfxCbComplete msg = ended;
+				[strongSelf rgfxHostDone:&msg];
 				[queue rgfxDeliver:^{
 					@autoreleasepool {
 						[strongSelf rgfxDeliverCompletion:&msg];
@@ -2605,16 +3195,16 @@ enum RgfxStage : unsigned {
 	// The buffers of the process's other queues put on their rings since this queue last named
 	// them, which the host commits this one after, as Metal orders a tracked resource across
 	// queues by commit (RgfxCommitOrder.hpp); read before this one goes on its ring.
-	const std::vector<RgfxSurfaceOrderWait> commitOrder = [queue rgfxNameCommitOrder];
-	_encoder->prependCommitOrder(commitOrder.data(), commitOrder.size());
+	[queue rgfxPrependCommitOrder:_encoder];
 
 	// Post the command buffer on the queue's submission ring, waiting for room; one too
-	// large for the ring lies in a block of the queue's pool, which the ring names, held until
-	// it completes. Its size sizes the queue's next messages first.
+	// large for the ring lies in the block of the queue's pool it went to, which the ring
+	// names, held until it completes. Its size sizes the queue's next messages first.
 	// The block is the buffer's before the host can see it: its completion may come before the
 	// post returns.
 	const uint64_t messageBytes = _encoder->messageSize();
-	[queue rgfxNoteMessageBytes:messageBytes];
+	[queue rgfxNoteMessageBytes:messageBytes + _encoder->piecedBytes()];
+	_encoder->takePieceBlocks(_pieceBlocks);
 	const bool outOfLine = !_encoder->fitsRing();
 	if (outOfLine)
 		_bodyPool = [queue rgfxBodyPool];
@@ -2667,21 +3257,70 @@ enum RgfxStage : unsigned {
 			expectedAt = seqno;
 			expect(seqno);
 		};
-	const bool posted = heldPosted && writesPosted &&
-	                    _encoder->finish(&_seqno, whileWaiting, expectAt,
-	                                     outOfLine ? &_body : nullptr,
-	                                     via.control != nullptr ? &via : nullptr);
-	if (via.refused) {
+	bool posted = heldPosted && writesPosted &&
+	              _encoder->finish(&_seqno, whileWaiting, expectAt, outOfLine ? &_body : nullptr,
+	                               via.control != nullptr ? &via : nullptr);
+	// A held message the kext refused: the buffer came off its ring, and its completion is expected
+	// no more.
+	const auto noteRefused = [&] {
+		if (!via.refused)
+			return;
 		heldPosted = false;
 		if (expectedAt != 0 && _reader != nullptr)
 			_reader->forget(expectedAt);
+		expectedAt = 0;
+	};
+	noteRefused();
+	// Its uses went with it, or go nowhere, its events alone taking its place below: a refill they
+	// asked is owed again, for the next buffer that uses the surface.
+	if (!posted && !(_reader != nullptr && _reader->stopped()))
+		rgfxIOSurfaceRefillsLost(_surfaceRefills);
+	_surfaceRefills.clear();
+	// No region block for its message, or behind an object or a write the kext never took: it
+	// fails, and what waits for an event it was to signal, on this queue or another, would wait for
+	// ever, its queue stopped behind it. So its waits and signals go in its place, which the ring
+	// takes, as the host signals for a command buffer it cannot carry out: they are made in the
+	// ring's order, and it fails at their completion. It names no surface then, and writes none
+	// back. Behind what the kext refused they go with no held message, which would be refused too.
+	if (!posted && !(_reader != nullptr && _reader->stopped()) && _encoder->leaveEvents()) {
+		const bool noBlock = heldPosted && writesPosted;
+		static char blockSite, untakenSite;
+		if (rgfxLogFirst(noBlock ? &blockSite : &untakenSite))
+			rgfxLogLine(@"RGFX: command buffer 0x%llx: %@: its events alone are signalled, and it "
+			            @"fails with MTLCommandBufferError%@",
+			            (unsigned long long)[self rgfxObjId],
+			            noBlock ? [NSString stringWithFormat:@"no region block for its %llu bytes",
+			                                                 (unsigned long long)messageBytes]
+			                    : @"an object made before it, or a write into one, never reached the "
+			                      @"device",
+			            noBlock ? @"OutOfMemory" : @"Internal");
+		_surfaceWritesRegion = nullptr;
+		writesRegion = nullptr;
+		written.clear();
+		read.clear();
+		order.clear();
+		// The orders it named went with its other ops: the queue's next buffer names them again.
+		[queue rgfxCancelCommitOrder];
+		afterUpload = false;
+		if (noBlock) {
+			_eventsAlone = MTLCommandBufferErrorOutOfMemory;
+			posted = _encoder->finish(&_seqno, whileWaiting, expectAt, nullptr,
+			                          via.control != nullptr ? &via : nullptr);
+			noteRefused();
+		}
+		if (!posted && !(heldPosted && writesPosted)) {
+			_eventsAlone = MTLCommandBufferErrorInternal;
+			posted = _encoder->finish(&_seqno, whileWaiting, expectAt);
+		}
 	}
 	// On its ring: the posts of other queues from here name it (RgfxCommitOrder::posted).
 	if (posted) {
 		[queue rgfxNotePosted:_seqno];
+		if (afterUpload)
+			[queue rgfxNamedUpload:upload.seqno];
 		_onRing.store(true, std::memory_order_release);
-	} else if (!commitOrder.empty()) {
-		[queue rgfxCancelCommitOrder:commitOrder];
+	} else {
+		[queue rgfxCancelCommitOrder];
 	}
 	if (posted) {
 		{
@@ -2713,6 +3352,14 @@ enum RgfxStage : unsigned {
 	// the record then finds the buffer submitted already.
 	if (posted && _asksSubmitted && _reader != nullptr && _reader->holdsSubmitted(_seqno))
 		[self rgfxReachSubmitted];
+	if (posted && _returnsAtPost.load()) {
+		if (RgfxSerializer *serializer = [self serializer]) {
+			RgfxCmdBuffer *strongSelf = self;
+			serializer->owedTakes().add([self rgfxObjId], [strongSelf] { [strongSelf rgfxWaitTaken]; },
+			                            [strongSelf] { return strongSelf->_taken.load(); });
+		}
+		[self rgfxLetSubmittedGo];
+	}
 	// On its ring, and held by nothing as far as this process knows: a thread that waits for it
 	// to be scheduled may ask for its record now, and one that already waits is asked for here
 	// (rgfxAskScheduled). A held buffer is scheduled past its waits, so no ask is posted for it.
@@ -2730,6 +3377,8 @@ enum RgfxStage : unsigned {
 		              here:NO];
 	}
 	if (!posted) {
+		// The host may not have read its pieces yet: their blocks wait for a later buffer.
+		_encoder->leavePieceBlocks(_pieceBlocks);
 		// No block for it: the buffer fails as Metal's does when memory runs out. Behind a
 		// create or a write into an object the kext never took (its control ring stayed full, or
 		// the device stopped), or where the device stopped as it waited for room on its ring
@@ -2802,7 +3451,7 @@ enum RgfxStage : unsigned {
 	}
 	_surfaceWrites.clear();
 	_surfaceReads.clear();
-	_shadowWrites.clear();
+	rgfxShadowsLetGo(_shadowWrites);
 	_surfaceWritesRegion = nullptr;
 }
 
@@ -2879,30 +3528,11 @@ static NSError *rgfxInvalidInputError()
 }
 #endif
 
-// What the host is done with at the buffer's completion, on the thread that took it off the
-// ring, before its record goes to the queue's completion queue: it is submitted where it was
-// not yet (its CB_COMPLETE stands for both); its writes of surfaces all in place retire; the
-// queue's slot goes back, so a handler that makes the next buffer never waits for handlers
-// behind it; its message's block and its inline bytes' chunks go back, whether some found none
-// noted for its status; and its times are taken.
 // Whether every event it waits on is at its value as this process knows it: a shared event's
 // value as the host posted it and the CPU set it, a plain event's as the host finished the
 // buffers that signalled it (RgfxEvent's rgfxSignalledValue). A wait it cannot read is not met.
-- (BOOL)rgfxWaitsMet
-{
-	for (const auto &wait : _eventWaits) {
-		uint64_t now = 0;
-		if ([wait.first isKindOfClass:[RgfxSharedEvent class]])
-			now = [(RgfxSharedEvent *)wait.first signaledValue];
-		else if ([wait.first isKindOfClass:[RgfxEvent class]])
-			now = [(RgfxEvent *)wait.first rgfxSignalledValue];
-		if (now < wait.second)
-			return NO;
-	}
-	return YES;
-}
+RGFX_ANSWERS(BOOL, rgfxWaitsMet, [self rgfxWaitsMetBefore:_eventWaits.size()])
 
-#if defined(__arm64__)
 // Whether the first `count` events it waits on are at their values, as rgfxWaitsMet reads them.
 - (BOOL)rgfxWaitsMetBefore:(size_t)count
 {
@@ -2919,6 +3549,7 @@ static NSError *rgfxInvalidInputError()
 	return YES;
 }
 
+#if defined(__arm64__)
 // At its post, the scheduled signals its queue's submission reaches there, in the order
 // encoded: where no buffer posted before it on its queue is held, each whose waits encoded before
 // it are met as this process knows them (rgfxWaitsMetBefore:). The rest are set at its
@@ -3000,14 +3631,31 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	        msg->error_code == static_cast<uint32_t>(MTLCommandBufferErrorOutOfMemory));
 }
 
+// What the host is done with at the buffer's completion, on the thread that took it off the
+// ring, before its record goes to the queue's completion queue: it is submitted where it was
+// not yet (its CB_COMPLETE stands for both); its writes of surfaces all in place retire; its
+// message's block and its inline bytes' chunks go back, whether some found none noted for its
+// status; and its times are taken. Its queue's slot waits for its handlers
+// (rgfxDeliverCompletion:).
 - (void)rgfxHostDone:(const RgfxCbComplete *)msg
 {
 	// Failed at the device's stop (RgfxReplyReader::stop), or taken as it stopped.
 	if (_reader != nullptr && _reader->stopped())
 		[self rgfxLetRegionWorkGo];
+	if (!_isCpuRead)
+		[_queue rgfxNoteDone];
 	[self rgfxNoteStage:kRgfxStageCompletionInterrupt];
 	[self rgfxNoteStage:kRgfxStageKernelComplete];
 	[self rgfxReachSubmitted];
+	// It ran to its end, so every pipeline it names is compiled.
+	if (msg->status == RGFX_CB_OK) {
+		for (const RgfxPipelineCompiled &compiled : _compiles) {
+			if (compiled != nullptr)
+				compiled->store(true, std::memory_order_release);
+		}
+	}
+	if (_compilesCounted.exchange(false, std::memory_order_acq_rel))
+		[_queue rgfxNoteCompiled];
 	// The slots of its surfaces that still name it are free: a buffer that named it would wait
 	// for nothing. Where its accesses are yet to be named, they are emptied once they are.
 	if ((_surfaceSlots.fetch_or(kRgfxSlotsFinished, std::memory_order_acq_rel) &
@@ -3018,21 +3666,36 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	// The plain events it signalled are at their values, where the host ran it: completed, or
 	// failed only to tell the app it named an object whose create the host refused, the rest of
 	// its work and its signals carried out (docs/graphics-kext/design.md, "Guest input the host
-	// refuses"), with InvalidResource, or OutOfMemory's code under Internal. Not one failed here,
-	// unposted, nor one its reader's stop failed with Internal's code.
-	if (!_failedUnposted && rgfxHostRanSignals(msg)) {
+	// refuses"), with InvalidResource, or OutOfMemory's code under Internal; or where the buffer's
+	// events alone went to it and it ran them. Not one failed here, unposted, nor one its reader's
+	// stop failed with Internal's code.
+	if (!_failedUnposted && (_eventsRan || rgfxHostRanSignals(msg))) {
 		for (const auto &signal : _plainSignals)
 			[signal.first rgfxNoteSignalled:signal.second];
 	}
+	// So are the events it waited for, whoever signalled them. The host posts a signal of another
+	// queue's buffer with that buffer's records, which may come after this one's; on Metal the
+	// value is there once a buffer that waited for it has completed. That record then finds the
+	// value reached and its listeners told.
+	if (msg->status == RGFX_CB_OK) {
+		for (const auto &wait : _eventWaits) {
+			if ([wait.first isKindOfClass:[RgfxSharedEvent class]])
+				[(RgfxSharedEvent *)wait.first rgfxRaiseTo:wait.second];
+			else if ([wait.first isKindOfClass:[RgfxEvent class]])
+				[(RgfxEvent *)wait.first rgfxNoteSignalled:wait.second];
+		}
+	}
+	_writesBackInFlight = msg->status == RGFX_CB_OK && !_eventWaits.empty() &&
+	                      RgfxShadowsInFlight::all().any.load(std::memory_order_acquire);
 	_uploadsFailed = _uploads != nullptr && _uploads->failed();
-	if (_uploads != nullptr) {
+	// A part's are its whole's too.
+	if (_whole != nil)
+		_uploads = nullptr;
+	else if (_uploads != nullptr)
 		_uploads->giveBack();
-	}
-	// The host read the message out of its block before it ran the buffer.
-	if (_bodyPool != nullptr) {
-		_bodyPool->giveBack(_body);
-		_bodyPool = nullptr;
-	}
+	_partUploads.clear();
+	// The host read the message and the pieces out of their blocks before it ran the buffer.
+	[self rgfxGiveMessageBack];
 	// A buffer that writes only surfaces in place has its results in their pages now that the
 	// device has completed it: its writes retire here, so a CPU lock waiting for them goes on
 	// at once, not behind the queue's earlier handlers. The retire is also that lock's wake: the
@@ -3065,7 +3728,7 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	// the GPU's writes as the buffer is done, as on Metal's shared memory. Its delivery waits for
 	// them.
 	if (_writtenBack == nil &&
-	    (!_shadowWrites.empty() ||
+	    (!_shadowWrites.empty() || _writesBackInFlight ||
 	     (!_surfaceWrites.empty() && !rgfxIOSurfaceWritesInPlace(_surfaceWrites)))) {
 		dispatch_semaphore_t writtenBack = dispatch_semaphore_create(0);
 		_writtenBack = writtenBack;
@@ -3080,8 +3743,20 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	// earlier handlers; else once the copies are written back (rgfxWriteBackCopies).
 	if (_writtenBack == nil)
 		_kept.land();
-	[self rgfxGiveSlotBack];
 	[self rgfxNoteGPUTimes:msg];
+	if (_whole != nil) {
+		// Told as its record is taken, before the whole's own.
+		const NSInteger code = msg->error_code != 0 ? static_cast<NSInteger>(msg->error_code)
+		                                            : MTLCommandBufferErrorInternal;
+		[_whole rgfxPartDoneFrom:_gpuStart.load()
+		                   error:msg->status != RGFX_CB_OK ? code
+		                         : _uploadsFailed          ? MTLCommandBufferErrorOutOfMemory
+		                                                   : 0];
+	}
+	if (_countedUnfinished.exchange(false))
+		[_queue rgfxCountUnfinished:-1];
+	if (RgfxQueueWaits *waits = [_queue rgfxWaits])
+		waits->completes(RgfxQueueWaits::wall());
 	// The host is done with it, a failure included: what destroys asked for while it was in
 	// flight lay over may go to new objects.
 	[self rgfxLeaveFlight];
@@ -3112,12 +3787,14 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 }
 
 // Writes back what this buffer wrote of its copies, on its queue's write-back queue: its
-// surfaces' copies, then the app memory under its no-copy buffers; the resources it kept are
-// then out of flight.
+// surfaces' copies, then the app memory under its no-copy buffers, and under those of the buffers
+// in flight where it waited for an event; the resources it kept are then out of flight.
 - (void)rgfxWriteBackCopies
 {
 	rgfxIOSurfaceWriteBack(_surfaceWrites);
 	_surfaceWrites.clear();
+	if (_writesBackInFlight)
+		rgfxShadowsWriteBackInFlight();
 	rgfxShadowsWriteBack(_shadowWrites);
 	_kept.land();
 }
@@ -3154,11 +3831,17 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	// The resources it kept are out of flight before it is seen complete, where its take did
 	// not do it.
 	_kept.land();
+	// One with a part that failed fails as the part did, whatever became of the rest.
+	const NSInteger partError = _partError.load();
+	if (partError != 0) {
+		_cbError = [self rgfxNamingEncoders:rgfxCommandBufferError(partError)];
+		_status.store(MTLCommandBufferStatusError);
+	} else
 	// A buffer some of whose inline bytes found no chunk ran without those bindings, so it fails;
 	// so does one with a scheduled signal of a nil event, as Metal's does.
 #if defined(__arm64__)
 	if (msg->status == RGFX_CB_OK && _invalidInput) {
-		_cbError = rgfxInvalidInputError();
+		_cbError = [self rgfxNamingEncoders:rgfxInvalidInputError()];
 		_status.store(MTLCommandBufferStatusError);
 	} else
 #endif
@@ -3168,34 +3851,36 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 		if (rgfxLogFirst(&site))
 			rgfxLogLine(@"RGFX: a command buffer's inline bytes (set*Bytes:) found no room in the "
 			            @"device's memory; it fails as out of memory");
-		_cbError = rgfxCommandBufferError(MTLCommandBufferErrorOutOfMemory);
+		_cbError = [self rgfxNamingEncoders:rgfxCommandBufferError(MTLCommandBufferErrorOutOfMemory)];
 		_status.store(MTLCommandBufferStatusError);
 	} else if (msg->status == RGFX_CB_OK) {
 		_status.store(MTLCommandBufferStatusCompleted);
 	} else {
 		// The host preserved the raw MTLCommandBufferError code behind the status; it
 		// travels back as the error Metal gives for it.
-		_cbError = rgfxCommandBufferError(static_cast<NSInteger>(msg->error_code));
+		_cbError = [self rgfxNamingEncoders:rgfxCommandBufferError(static_cast<NSInteger>(msg->error_code))];
 		_status.store(MTLCommandBufferStatusError);
 	}
 	[self rgfxNoteStage:kRgfxStageCompletionHandlerEnqueue];
 	[self rgfxNoteStage:kRgfxStageCompletionHandlerExecution];
-	for (MTLCommandBufferHandler block in _completedHandlers) {
-		block(self);
-	}
-	[_completedHandlers removeAllObjects];
-	// What it kept goes after its handlers, which may still name it, and before its waiters
-	// wake, as Metal's buffer lets its retained references go; the blocks
-	// __waitUntilCompletedAsync: was given run between the two, as Metal's do. The destroys
-	// those releases hold arm their timer once the waiters are let go (RgfxRingLaterArms).
-	RgfxRingLaterArms arms;
-	_kept.clear();
-	[self rgfxLetResidencySetsGo];
-	[self rgfxRunWaiters:_completedWaiters done:&_completedWaitersDone];
+	_completedHandlers.run(self);
+	// Its handlers have run: its queue's slot goes back, so the buffers whose handlers are still to
+	// run, and what they keep, are never more than maxCommandBufferCount (rgfxTakeSlot). Then the
+	// blocks __waitUntilCompletedAsync: was given run, then its waits return, whose threads may
+	// make the next buffer.
+	[self rgfxGiveSlotBack];
+	[self rgfxRunWaiters:&_completedWaiters done:&_completedWaitersDone];
 	if (_done != nil && !_left.exchange(true)) {
 		dispatch_group_leave(_done);
 		dispatch_group_leave(_queueCommitted);
 	}
+	// What it kept goes last, as its handlers may still name it and a wait does not stand for the
+	// releases, as Metal's does not (measured on the M3 Max, oracle_released: a buffer of 2000
+	// resources lets the last go about 1 ms after the wait returned). It goes here, before the
+	// queue's next record runs, so an app that waits for each buffer has no more than one buffer's
+	// objects still to go.
+	_kept.clear();
+	[self rgfxLetResidencySetsGo];
 }
 
 // The buffer is scheduled (its CB_SCHEDULED, or its completion where none came first), once:
@@ -3223,23 +3908,30 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	MTLCommandBufferStatus committed = MTLCommandBufferStatusCommitted;
 	_status.compare_exchange_strong(committed, MTLCommandBufferStatusScheduled);
 	[self rgfxNoteStage:kRgfxStageSubmitToHW];
-	for (MTLCommandBufferHandler block in _scheduledHandlers) {
-		block(self);
-	}
-	[_scheduledHandlers removeAllObjects];
-	[self rgfxRunWaiters:_scheduledWaiters done:&_scheduledWaitersDone];
+	_scheduledHandlers.run(self);
+	[self rgfxRunWaiters:&_scheduledWaiters done:&_scheduledWaitersDone];
 	_scheduledRan.store(true);
 	if (_scheduled != nil && !_scheduledLeft.exchange(true))
 		dispatch_group_leave(_scheduled);
 }
 
 // The buffer is submitted (its CB_SUBMITTED, or its scheduling where none came first), once:
-// commitAndWaitUntilSubmitted returns. Its status stays Committed until it is scheduled, as
-// Metal's may at that return (measured on the M3 Max, an AMD 5300M and an Intel 630,
-// docs/graphics-kext/dgpu-oracle.md, Q7). The resources it keeps are in flight from here
+// commitAndWaitUntilSubmitted returns, where it did not at the post (_returnsAtPost). Its status
+// stays Committed until it is scheduled, as Metal's may at that return (measured on the M3 Max, an
+// AMD 5300M and an Intel 630, docs/graphics-kext/dgpu-oracle.md, Q7). The resources it keeps are in flight from here
 // (RgfxKept::begin), counted before anyone sees it submitted: a caller that finds it not yet
 // submitted waits, in begin, for one counting them.
 - (void)rgfxReachSubmitted
+{
+	[self rgfxLetSubmittedGo];
+	if (!_returnsAtPost.load() || _taken.exchange(true))
+		return;
+	if (RgfxSerializer *serializer = [self serializer])
+		serializer->owedTakes().taken([self rgfxObjId]);
+	dispatch_group_leave(_take);
+}
+
+- (void)rgfxLetSubmittedGo
 {
 	if (!_submittedReached.load(std::memory_order_acquire)) {
 		_kept.begin();
@@ -3267,7 +3959,9 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 		start = end - static_cast<CFTimeInterval>(msg->gpu_end_ns - msg->gpu_start_ns) / 1e9;
 		start = std::max(start, _kernelEnd.load());
 	}
-	_gpuStart.store(start);
+	// It ran from its first part's start (rgfxPartDoneFrom:error:).
+	const CFTimeInterval partStart = _partStart.load();
+	_gpuStart.store(partStart != 0 ? partStart : start);
 	_gpuEnd.store(end);
 }
 
@@ -3281,7 +3975,7 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 // (rgfxDeliverCompletion:). A handler added after the commit, before or after the buffer
 // completes, ends the process with Metal's words, as Metal does on the M3 Max, an AMD 5300M and
 // an Intel 630: so does presentDrawable: after the commit, which adds a scheduled handler.
-- (void)addCompletedHandler:(MTLCommandBufferHandler)block
+- (void)addCompletedHandler:(__unsafe_unretained MTLCommandBufferHandler)block
 {
 	if (block == nil)
 		return;
@@ -3289,10 +3983,10 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	if (_committed)
 		RgfxMetalAssertionFailed("-[_MTLCommandBuffer addCompletedHandler:]",
 		                         @"Completed handler provided after commit call");
-	[_completedHandlers addObject:[block copy]];
+	_completedHandlers.add(block);
 }
 
-- (void)addScheduledHandler:(MTLCommandBufferHandler)block
+- (void)addScheduledHandler:(__unsafe_unretained MTLCommandBufferHandler)block
 {
 	if (block == nil)
 		return;
@@ -3300,12 +3994,13 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	if (_committed)
 		RgfxMetalAssertionFailed("-[_MTLCommandBuffer addScheduledHandler:]",
 		                         @"Scheduled handler provided after commit call");
-	[_scheduledHandlers addObject:[block copy]];
+	_scheduledHandlers.add(block);
 }
 
-// The command-buffer SPI SkyLight's compositor and VideoToolbox call: commits, then waits until
-// the buffer is submitted (its CB_SUBMITTED where it asked for one, else its CB_SCHEDULED,
-// rgfxReachSubmitted), not until it runs, as Metal's does; YES unless it failed by then. A CPU
+// The command-buffer SPI SkyLight's compositor, VideoToolbox and Apple's OpenGL renderer call:
+// commits, then waits until the buffer is submitted: on its queue's ring where nothing holds it
+// (rgfxPost), else at its CB_SUBMITTED, or its CB_SCHEDULED where that comes first
+// (rgfxReachSubmitted); not until it runs, as Metal's does; YES unless it failed by then. A CPU
 // lock of a surface the buffer writes, in any process, waits for the GPU's writes from the
 // commit on (the kext's surface locks, RgfxIOSurface.h).
 - (BOOL)commitAndWaitUntilSubmitted
@@ -3314,7 +4009,14 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 		_waitsSubmitted = YES;
 	[self commit];
 	[self rgfxWaitFor:_submitted reached:&_submittedReached];
+	[self rgfxNoteCommitReturns];
 	return self.status != MTLCommandBufferStatusError;
+}
+
+- (void)rgfxWaitTaken
+{
+	[self rgfxAskScheduled];
+	[self rgfxWaitFor:_take reached:&_taken];
 }
 
 - (void)waitUntilScheduled
@@ -3325,10 +4027,9 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	[self rgfxWaitFor:_scheduled reached:&_scheduledRan];
 }
 
-// A thread waits for the committed buffer to be scheduled: where its queue's device answers
-// RGFX_CMD_SCHEDULED_ASK (asksScheduled), and the buffer did not ask for its submission, whose
-// records the host posts at its take where it may, and is not yet scheduled, the host is asked
-// for its CB_SCHEDULED, once, after its message: here where the message is on its ring, else by
+// A thread waits for the committed buffer to be scheduled: where the buffer did not ask for its
+// submission, whose records the host posts at its take where it may, and is not yet scheduled, the
+// host is asked for its CB_SCHEDULED (RGFX_CMD_SCHEDULED_ASK), once, after its message: here where the message is on its ring, else by
 // its post (rgfxPost), whichever comes second. Metal makes a buffer that waits for nothing
 // Scheduled within a fraction of a millisecond of its commit (measured on the M3 Max, an AMD
 // 5300M and Apple's paravirtualized device: 0.05 to 0.2 ms, behind a 120 ms buffer too); the host
@@ -3341,8 +4042,7 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 // then raises the record once posted, or at the ask where it is posted already.
 - (void)rgfxAskScheduled
 {
-	if (_reader == nullptr || (_asksSubmitted && !_queue.quiet) || !_queue.asksScheduled ||
-	    _scheduledReached.load())
+	if (_reader == nullptr || (_asksSubmitted && !_queue.quiet) || _scheduledReached.load())
 		return;
 	const uint32_t prior = _scheduledAsk.fetch_or(kRgfxAskWanted, std::memory_order_acq_rel);
 	if ((prior & (kRgfxAskWanted | kRgfxAskPosted)) == kRgfxAskPosted)
@@ -3437,7 +4137,7 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	RgfxReplyReader *const reader = _reader;
 	const std::atomic<bool> &reached = _submittedReached;
 	const uint64_t seqno = _seqno;
-	const RgfxSubmittedWaitEnd end = rgfxWaitSubmitted(
+	const bool found = rgfxWaitSubmitted(
 	    *kext.asleepAt, RgfxCompletionThread::kAwake,
 	    [&] { return reached.load(std::memory_order_acquire) || !reader->driven(); },
 	    [&] {
@@ -3462,21 +4162,8 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 		    }
 		    return RgfxSubmittedWoke::kStop;
 	    });
-	if (end.found)
+	if (found)
 		[self rgfxReachSubmitted];
-	const uint64_t wakes = end.wakes;
-	const bool found = end.found;
-	RgfxSubmittedWaitCounts c;
-	if (g_submittedWaits.note(wakes, found, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), &c)) {
-		struct timespec at = {};
-		clock_gettime(CLOCK_REALTIME, &at);
-		rgfxLogLine(@"RGFX submitted waits at %lld.%03ld s: %llu waits, %llu wakes in the kext (%.2f "
-		            @"a wait), %llu found their record themselves",
-		            static_cast<long long>(at.tv_sec), at.tv_nsec / 1000000,
-		            (unsigned long long)c.waits, (unsigned long long)c.wakes,
-		            c.waits != 0 ? static_cast<double>(c.wakes) / static_cast<double>(c.waits) : 0.0,
-		            (unsigned long long)c.found);
-	}
 }
 
 // The event of a command buffer's event op, which the buffer keeps while it runs: its id, or 0
@@ -3512,14 +4199,31 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	                         [NSString stringWithFormat:@"%s with uncommitted encoder", call]);
 }
 
+// Neither member sends the buffer the other. Metal's GPU capture layer, which a process that can
+// capture loads (MTL_CAPTURE_ENABLED, or Xcode's), puts a method of its own in place of the
+// device's command buffer class's encodeWaitForEvent:value:, one that sends the buffer
+// encodeWaitForEvent:value:timeout: (observed under macOS 27.0.1, tests/metal_tools_tests.mm).
+// Where that sent encodeWaitForEvent:value: back, the two sent each other for ever: at an app's
+// first wait, and in a capture at the wait the layer itself encodes in each command buffer. The
+// timeout, in the SPI's, bounds the wait, which this one's does not.
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value
+{
+	[self rgfxEncodeWaitForEvent:event value:value];
+}
+
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(uint32_t)timeout
+{
+	[self rgfxEncodeWaitForEvent:event value:value];
+}
+
+- (void)rgfxEncodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value
 {
 	[self rgfxEndAtOpenEncoder:"encodeWaitForEvent:value:"];
 	// The work encoded after this waits, on the host's GPU, until the event reaches `value`:
 	// signalled by another command buffer, or, for a shared event, set by the CPU.
 	uint64_t obj = [self rgfxEventOf:event op:"encodeWaitForEvent" value:value];
 	if (obj != 0 && _encoder != nullptr) {
-		_encoder->waitEvent(obj, value);
+		_encoder->put(RGFX_OP_WAIT_EVENT, RgfxOpEvent{.event_obj_id = obj, .value = value});
 		_eventWaits.emplace_back(event, value);
 	}
 }
@@ -3533,7 +4237,7 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	// which its queue's reader hands to the device's).
 	uint64_t obj = [self rgfxEventOf:event op:"encodeSignalEvent" value:value];
 	if (obj != 0 && _encoder != nullptr) {
-		_encoder->signalEvent(obj, value);
+		_encoder->put(RGFX_OP_SIGNAL_EVENT, RgfxOpEvent{.event_obj_id = obj, .value = value});
 		if ([(id)event isKindOfClass:[RgfxEvent class]])
 			_plainSignals.emplace_back((RgfxEvent *)event, value);
 	}
@@ -3597,14 +4301,8 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 
 // --- MTLCommandBuffer state --------------------------------------------------
 
-- (id<MTLCommandQueue>)commandQueue
-{
-	return _queue;
-}
-- (BOOL)retainedReferences
-{
-	return _retained;
-}
+RGFX_ANSWERS(id<MTLCommandQueue>, commandQueue, _queue)
+RGFX_ANSWERS(BOOL, retainedReferences, _retained)
 // On a quiet queue, a committed buffer whose CB_SCHEDULED is on its ring, not yet taken, reads
 // Scheduled: the record raised nothing, and reaches the process at the next that does.
 - (MTLCommandBufferStatus)status
@@ -3615,60 +4313,52 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 		return MTLCommandBufferStatusScheduled;
 	return status;
 }
-- (NSError *)error
-{
-	return _cbError;
-}
-- (MTLCommandBufferErrorOption)errorOptions
-{
-	return _errorOptions;
-}
+RGFX_ANSWERS(NSError *, error, _cbError)
+RGFX_ANSWERS(MTLCommandBufferErrorOption, errorOptions, _errorOptions)
 - (void)rgfxSetErrorOptions:(MTLCommandBufferErrorOption)options
 {
 	_errorOptions = options;
+	_encoderInfos = (options & MTLCommandBufferErrorOptionEncoderExecutionStatus) != 0 ? [NSMutableArray array] : nil;
+}
+- (RgfxEncoderInfo *)rgfxNewEncoderInfo
+{
+	if (_encoderInfos == nil)
+		return nil;
+	RgfxEncoderInfo *info = [RgfxEncoderInfo new];
+	[_encoderInfos addObject:info];
+	return info;
+}
+// `error` with the buffer's encoders where they were asked for. The host reports no status per
+// encoder, so of several each is Unknown, which MTLCommandBuffer.h has for that; a buffer's only
+// encoder is Affected, as the AMD 5300M and the Intel 630 answer one past the watchdog
+// (docs/graphics-kext/dgpu-oracle.md, Q8).
+- (NSError *)rgfxNamingEncoders:(NSError *)error
+{
+	if (_encoderInfos == nil)
+		return error;
+	if (_encoderInfos.count == 1)
+		_encoderInfos[0].errorState = MTLCommandEncoderErrorStateAffected;
+	NSMutableDictionary *info = [NSMutableDictionary dictionaryWithDictionary:error.userInfo];
+	info[MTLCommandBufferEncoderInfoErrorKey] = [_encoderInfos copy];
+	return [NSError errorWithDomain:error.domain code:error.code userInfo:info];
 }
 // What setLogs: gave, else an empty container.
-- (id<MTLLogContainer>)logs
-{
-	return _logs != nil ? _logs : [[RgfxLogContainer alloc] init];
-}
+RGFX_ANSWERS(id<MTLLogContainer>, logs, _logs != nil ? _logs : [[RgfxLogContainer alloc] init])
 // The times (rgfxNoteGPUTimes:), 0 until the buffer has them.
-- (CFTimeInterval)kernelStartTime
-{
-	return _kernelStart.load();
-}
-- (CFTimeInterval)kernelEndTime
-{
-	return _kernelEnd.load();
-}
-- (CFTimeInterval)GPUStartTime
-{
-	return _gpuStart.load();
-}
-- (CFTimeInterval)GPUEndTime
-{
-	return _gpuEnd.load();
-}
+RGFX_ANSWERS(CFTimeInterval, kernelStartTime, _kernelStart.load())
+RGFX_ANSWERS(CFTimeInterval, kernelEndTime, _kernelEnd.load())
+RGFX_ANSWERS(CFTimeInterval, GPUStartTime, _gpuStart.load())
+RGFX_ANSWERS(CFTimeInterval, GPUEndTime, _gpuEnd.load())
 // Its trace id (RgfxInterop.h), taken as it was made.
-- (uint64_t)globalTraceObjectID
-{
-	return _traceId;
-}
-
-- (NSString *)label
-{
-	return _cbLabel;
-}
+RGFX_ANSWERS(uint64_t, globalTraceObjectID, _traceId)
+RGFX_ANSWERS(NSString *, label, _cbLabel)
 - (void)setLabel:(NSString *)label
 {
 	_cbLabel = [label copy];
 }
 
 // What the client asked of the buffer's content protection, as set.
-- (uint64_t)protectionOptions
-{
-	return _protectionOptions;
-}
+RGFX_ANSWERS(uint64_t, protectionOptions, _protectionOptions)
 
 // The command-buffer SPI WindowServer's CoreDisplay calls before it fills a display surface.
 // The device protects no content, so the options are kept and change nothing; options asking
@@ -3686,7 +4376,6 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 
 - (void)pushDebugGroup:(NSString *)string
 {
-	(void)string;
 }
 - (void)popDebugGroup
 {
@@ -3828,7 +4517,6 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 // encodeSignalEvent:value:.
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value agentMask:(uint64_t)agentMask
 {
-	(void)agentMask;
 	[self encodeSignalEvent:event value:value];
 }
 
@@ -3871,6 +4559,17 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 }
 #endif
 
+// Whether the buffer has been committed, whatever became of it since: a member of Metal's base
+// command buffer that no protocol names, which Metal's validation layer asks as the app waits for
+// the buffer (measured on the M3 Max under macOS 27.0.1: NO for a fresh buffer and an enqueued
+// one, YES once committed).
+RGFX_ANSWERS(BOOL, isCommitted, _status.load() >= MTLCommandBufferStatusCommitted)
+
+// Whether the buffer gathers statistics: NO, as the device gathers none. A member of Metal's base
+// command buffer too, which the validation layer's command queue asks of each buffer the device's
+// queue makes (measured on the M3 Max under macOS 27.0.1: NO for a fresh buffer).
+RGFX_ANSWERS(BOOL, isStatEnabled, NO)
+
 // Statistics, as the queue's.
 - (void)setStatEnabled:(BOOL)enabled
 {
@@ -3879,11 +4578,9 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 }
 - (void)setStatLocations:(NSUInteger)locations
 {
-	(void)locations;
 }
 - (void)setStatOptions:(NSUInteger)options
 {
-	(void)options;
 }
 
 // Returns with nothing changed, before commit and after completion.
@@ -3910,16 +4607,16 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 // a block given later runs at once (__waitUntilScheduledAsync:, __waitUntilCompletedAsync:). A record runs on the
 // completion thread only where it runs nothing of the app's (rgfxDeliver:here:), so there the
 // blocks go to the queue's completion queue instead.
-- (void)rgfxRunWaiters:(NSMutableArray *)waiters done:(bool *)done
+- (void)rgfxRunWaiters:(NSMutableArray *__strong *)waiters done:(bool *)done
 {
 	NSArray *blocks = nil;
 	{
 		std::lock_guard<std::mutex> hold(_handlersLock);
 		*done = true;
-		if (waiters.count == 0)
+		if (*waiters == nil)
 			return;
-		blocks = [waiters copy];
-		[waiters removeAllObjects];
+		blocks = *waiters;
+		*waiters = nil;
 	}
 	RgfxCmdBuffer *buffer = self;
 	dispatch_block_t run = ^{
@@ -3943,6 +4640,8 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	{
 		std::lock_guard<std::mutex> hold(_handlersLock);
 		if (!_scheduledWaitersDone) {
+			if (_scheduledWaiters == nil)
+				_scheduledWaiters = [NSMutableArray array];
 			[_scheduledWaiters addObject:[block copy]];
 			waits = true;
 			committed = _committed;
@@ -3966,6 +4665,8 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	{
 		std::lock_guard<std::mutex> hold(_handlersLock);
 		if (!_completedWaitersDone) {
+			if (_completedWaiters == nil)
+				_completedWaiters = [NSMutableArray array];
 			[_completedWaiters addObject:[block copy]];
 			return;
 		}
@@ -3977,13 +4678,11 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 // buffer runs; the device has no such command.
 - (void)addPurgedResource:(id)resource
 {
-	(void)resource;
 	RGFX_UNSUPPORTED("purging a resource as a command buffer runs");
 }
 
 - (void)addPurgedHeap:(id)heap
 {
-	(void)heap;
 	RGFX_UNSUPPORTED("purging a heap as a command buffer runs");
 }
 
@@ -3991,7 +4690,6 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 // itself doesNotRecognizeSelector:), and so does its wait for the submission, which commits so.
 - (void)commitWithDeadline:(uint64_t)deadline
 {
-	(void)deadline;
 	[self doesNotRecognizeSelector:_cmd];
 }
 
@@ -4005,13 +4703,9 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 // the device makes no log state (newLogStateWithDescriptor:error:).
 - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor
 {
-	(void)descriptor;
 }
 
-- (id)deadlineProfile
-{
-	return nil;
-}
+RGFX_ANSWERS(id, deadlineProfile, nil)
 
 // No debug buffer: Metal's base answers none, of length 0.
 - (void *)debugBufferContentsWithLength:(NSUInteger *)length
@@ -4024,14 +4718,12 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 // A tool's hook that corrupts the buffer's kernel commands on purpose.
 - (void)doCorruptCBSPI:(NSUInteger)how
 {
-	(void)how;
 	RGFX_UNSUPPORTED("corrupting a command buffer on purpose");
 }
 
 // Metal's IOAccel buffer encodes a kernel command that aborts it where the event is signalled.
 - (void)encodeConditionalAbortEvent:(id<MTLEvent>)event
 {
-	(void)event;
 	RGFX_UNSUPPORTED("aborting a command buffer on an event");
 }
 
@@ -4039,7 +4731,6 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 // its words.
 - (void)encodeDashboardTagForResourceGroup:(id)group
 {
-	(void)group;
 	RgfxMetalAssertionFailed("-[_MTLCommandBuffer encodeDashboardTagForResourceGroup:]",
 	                         @"-[_MTLCommandBuffer encodeDashboardTagForResourceGroup:] not "
 	                         @"supported on this device");
@@ -4050,10 +4741,6 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
                                           value:(uint64_t)value
                                        forIndex:(NSUInteger)index
 {
-	(void)group;
-	(void)dashboard;
-	(void)value;
-	(void)index;
 	RgfxMetalAssertionFailed(
 	    "-[_MTLCommandBuffer encodeDashboardFinalizeForResourceGroup:dashboard:value:forIndex:]",
 	    @"-[_MTLCommandBuffer encodeDashboardFinalizeForResourceGroup:dashboard:value:forIndex:] "
@@ -4066,11 +4753,6 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
                                         indices:(const NSUInteger *)indices
                                           count:(NSUInteger)count
 {
-	(void)group;
-	(void)dashboard;
-	(void)values;
-	(void)indices;
-	(void)count;
 	RgfxMetalAssertionFailed("-[_MTLCommandBuffer "
 	                         "encodeDashboardFinalizeForResourceGroup:dashboard:values:indices:count:]",
 	                         @"-[_MTLCommandBuffer "
@@ -4078,15 +4760,8 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	                         @"not supported on this device");
 }
 
-- (NSUInteger)getListIndex
-{
-	return 0;
-}
-
-- (BOOL)isProfilingEnabled
-{
-	return _profilingEnabled.load();
-}
+RGFX_ANSWERS(NSUInteger, getListIndex, 0)
+RGFX_ANSWERS(BOOL, isProfilingEnabled, _profilingEnabled.load())
 
 - (void)setProfilingEnabled:(BOOL)enabled
 {
@@ -4124,20 +4799,14 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 	return [results copy];
 }
 
-- (id)privateData
-{
-	return _privateData;
-}
+RGFX_ANSWERS(id, privateData, _privateData)
 
 - (void)setPrivateData:(id)privateData
 {
 	_privateData = privateData;
 }
 
-- (NSUInteger)privateDataOffset
-{
-	return _privateDataOffset;
-}
+RGFX_ANSWERS(NSUInteger, privateDataOffset, _privateDataOffset)
 
 - (void)setPrivateDataOffset:(NSUInteger)offset
 {
@@ -4145,10 +4814,7 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 }
 
 // Not retained, as Metal's base keeps it.
-- (id)privateLoggingBuffer
-{
-	return _privateLoggingBuffer;
-}
+RGFX_ANSWERS(id, privateLoggingBuffer, _privateLoggingBuffer)
 
 - (void)setPrivateLoggingBuffer:(id)buffer
 {
@@ -4163,14 +4829,9 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 // Which tasks the buffer's work is for, which Metal's IOAccel buffer takes and does nothing with.
 - (void)setResponsibleTaskIDs:(const int *)taskIDs count:(NSUInteger)count
 {
-	(void)taskIDs;
-	(void)count;
 }
 
-- (BOOL)sharedIndirectionTable
-{
-	return _sharedIndirectionTable;
-}
+RGFX_ANSWERS(BOOL, sharedIndirectionTable, _sharedIndirectionTable)
 
 - (void)setSharedIndirectionTable:(BOOL)shared
 {
@@ -4181,8 +4842,6 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 // each, and the device samples no counters.
 - (id)sampledBlitCommandEncoder:(uintptr_t)programInfoBuffer capacity:(NSUInteger)capacity
 {
-	(void)programInfoBuffer;
-	(void)capacity;
 	return nil;
 }
 
@@ -4190,17 +4849,12 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
                             programInfoBuffer:(uintptr_t)programInfoBuffer
                                      capacity:(NSUInteger)capacity
 {
-	(void)descriptor;
-	(void)programInfoBuffer;
-	(void)capacity;
 	return nil;
 }
 
 - (id)sampledComputeCommandEncoderWithProgramInfoBuffer:(uintptr_t)programInfoBuffer
                                                capacity:(NSUInteger)capacity
 {
-	(void)programInfoBuffer;
-	(void)capacity;
 	return nil;
 }
 
@@ -4208,9 +4862,6 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
                                programInfoBuffer:(uintptr_t)programInfoBuffer
                                         capacity:(NSUInteger)capacity
 {
-	(void)descriptor;
-	(void)programInfoBuffer;
-	(void)capacity;
 	return nil;
 }
 
@@ -4218,9 +4869,6 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
                                  programInfoBuffer:(uintptr_t)programInfoBuffer
                                           capacity:(NSUInteger)capacity
 {
-	(void)dispatchType;
-	(void)programInfoBuffer;
-	(void)capacity;
 	return nil;
 }
 
@@ -4228,17 +4876,12 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
                               programInfoBuffer:(uintptr_t)programInfoBuffer
                                        capacity:(NSUInteger)capacity
 {
-	(void)descriptor;
-	(void)programInfoBuffer;
-	(void)capacity;
 	return nil;
 }
 
 - (id)sampledAccelerationStructureCommandEncoder:(uintptr_t)programInfoBuffer
                                         capacity:(NSUInteger)capacity
 {
-	(void)programInfoBuffer;
-	(void)capacity;
 	return nil;
 }
 
@@ -4246,9 +4889,6 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
                                              programInfoBuffer:(uintptr_t)programInfoBuffer
                                                       capacity:(NSUInteger)capacity
 {
-	(void)descriptor;
-	(void)programInfoBuffer;
-	(void)capacity;
 	return nil;
 }
 
@@ -4270,7 +4910,7 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 @end
 
 // =============================================================================
-// RgfxRenderCommandEncoder
+// RgfxCommandEncoder
 // =============================================================================
 
 // The encoders' methods take the objects they are given unretained, as Metal's do: the caller
@@ -4278,78 +4918,17 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 // retain and release of each argument is spent on every call.
 #pragma clang attribute push(__attribute__((objc_externally_retained)), apply_to = objc_method)
 
-@implementation RgfxRenderCommandEncoder {
-	RgfxEncoder *_enc; // borrowed: the command buffer's encoder, or the segment below
-	// A parallel pass's sub-encoder's own stream, which the pass joins into its command buffer's
-	// at its end (RgfxEncoder::SegmentOf); null for an encoder of its own pass.
-	std::unique_ptr<RgfxEncoder> _segment;
-	BOOL _emitEnd;
-	id _pipeline; // the last pipeline set, whose functions' arguments are below
-	__weak id<MTLDevice> _device;
-	// Its command buffer, held from the encoder's making until its endEncoding, as Metal's encoders
-	// hold theirs (measured on the M3 Max, an AMD 5300M and an Intel 630): `_enc` is the buffer's.
-	// `_commandBuffer` answers commandBuffer, nil once an ended encoder's buffer is gone.
-	__weak id<MTLCommandBuffer> _commandBuffer;
-	id<MTLCommandBuffer> _commandBufferHold;
-	uint64_t _traceId;
-	NSString *_encLabel;
-	std::shared_ptr<RgfxUploadArena> _uploads; // the command buffer's, for inline bytes
-	RgfxUploadCursor _uploadCursor;              // the run of it this encoder fills
-	NSUInteger _tileWidth, _tileHeight;          // the pass descriptor's tile size
-	RgfxBarrierSlot _barrier;                    // its queue barrier fence (QUEUE BARRIERS)
-	BOOL _barrierWaited;                         // a barrier has waited for the earlier encoders
-	RgfxSurfaceBindings _vertexSurfaces;         // the textures over IOSurfaces bound, by stage
-	RgfxSurfaceBindings _fragmentSurfaces;
-	RgfxSurfaceBindings _objectSurfaces;
-	RgfxSurfaceBindings _meshSurfaces;
-	// The pipeline's functions' arguments, by stage, borrowed from `_pipeline`, which holds them.
-	RgfxStageArguments _air;
-	// Whether the host makes mesh pipelines, so the object and mesh stages' commands are sent.
-	BOOL _meshes;
-	// The index the encoder's indexed strips restart at since setPrimitiveRestartEnabled:YES
-	// index:, where `_restartSet` (else their index type's all-ones index, as before any call).
-	BOOL _restartSet;
-	NSUInteger _restartIndex;
-}
+@implementation RgfxCommandEncoder
 
-- (void)rgfxNoteDrawWrites
-{
-	_vertexSurfaces.noteWrites(_enc, _air.vertex);
-	_fragmentSurfaces.noteWrites(_enc, _air.fragment);
-	_objectSurfaces.noteWrites(_enc, _air.object);
-	_meshSurfaces.noteWrites(_enc, _air.mesh);
-}
+RGFX_LOG_UNRECOGNIZED
 
-- (void)rgfxSetUploads:(std::shared_ptr<RgfxUploadArena>)uploads
-{
-	_uploads = std::move(uploads);
-}
-
-- (void)rgfxSetTileWidth:(NSUInteger)width height:(NSUInteger)height
-{
-	_tileWidth = width;
-	_tileHeight = height;
-}
-
-- (void)rgfxSetBarrierSlot:(const RgfxBarrierSlot &)slot begin:(BOOL)begin
-{
-	_barrier = slot;
-	if (begin && slot.waitOwn && slot.fences[slot.slot] != 0)
-		_enc->renderWaitForFence(slot.fences[slot.slot], kRgfxBarrierRenderStages);
-}
-
-- (instancetype)initWithEncoder:(RgfxEncoder *)enc
-                        emitEnd:(BOOL)emitEnd
-                         device:(id<MTLDevice>)device
+- (instancetype)initWithEncoder:(RgfxEncoder *)enc device:(id<MTLDevice>)device
 {
 	self = [super init];
 	if (self) {
 		_enc = enc;
-		_emitEnd = emitEnd;
 		_device = device;
 		_traceId = RgfxNextTraceObjectId();
-		_meshes = [(id)device respondsToSelector:@selector(rgfxMakesMeshPipelines)] &&
-		          [(id<RgfxMeshPipelineDevice>)device rgfxMakesMeshPipelines];
 	}
 	return self;
 }
@@ -4358,6 +4937,7 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 {
 	_commandBuffer = commandBuffer;
 	_commandBufferHold = commandBuffer;
+	_info = [(RgfxCmdBuffer *)commandBuffer rgfxNewEncoderInfo];
 }
 
 // An encoder let go without its end ends the process with Metal's words, as Metal does on the M3
@@ -4373,62 +4953,358 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
 		                         @"Command encoder released without endEncoding");
 }
 
+// The buffer that made the encoder, until its endEncoding, then nil, as Metal's encoders answer it
+// (SPI, sent by MPS and SkyLight; measured on the M3 Max under macOS 27.0.1, each kind of encoder).
+// Metal's validation layer asks it of the last encoder a buffer made as the buffer makes the next,
+// and ends the process where it is not nil: "encoding in progress". A parallel pass's sub-encoder
+// answers its pass's buffer: Metal's answers a buffer of its own on the same queue (measured on the
+// M3 Max), which the bundle does not make.
+RGFX_ANSWERS(id<MTLCommandBuffer>, commandBuffer, _commandBuffer)
+
+// The encoder's trace id (RgfxInterop.h).
+RGFX_ANSWERS(uint64_t, globalTraceObjectID, _traceId)
+RGFX_ANSWERS(id<MTLDevice>, device, _device)
+RGFX_ANSWERS(NSString *, label, _encLabel)
+
+- (void)setLabel:(NSString *)label
+{
+	_encLabel = [label copy];
+	_info.label = _encLabel;
+}
+
+- (void)insertDebugSignpost:(NSString *)string
+{
+	[_info rgfxAddSignpost:string];
+}
+
+- (void)pushDebugGroup:(NSString *)string
+{
+}
+
+- (void)popDebugGroup
+{
+}
+
+// The op at each call (QUEUE BARRIERS). A parallel pass writes it into its own stream, before every
+// sub-encoder's commands, and a sub-encoder of one into its segment, at its place among its
+// commands.
+- (void)barrierAfterQueueStages:(MTLStages)afterQueueStages beforeStages:(MTLStages)beforeStages
+{
+	_enc->put(RGFX_OP_QUEUE_BARRIER,
+	          RgfxOpQueueBarrier{.after_stages = static_cast<uint64_t>(afterQueueStages),
+	                             .before_stages = static_cast<uint64_t>(beforeStages)});
+}
+
+// Each kind of encoder ends its own pass.
+- (void)endEncoding
+{
+}
+
+- (void)rgfxEndUploads
+{
+}
+
+- (void)rgfxGoesOnIn:(RgfxEncoder *)enc uploads:(const std::shared_ptr<RgfxUploadArena> &)uploads
+{
+	_enc = enc;
+}
+
+// Ends the encoding and answers no program address table, as Metal's base encoders do (read
+// from code, _MTLCommandEncoder and _MTLParallelRenderCommandEncoder, macOS 27.0.1).
+- (nullable id)endEncodingAndRetrieveProgramAddressTable
+{
+	[self endEncoding];
+	return nil;
+}
+
+// Metal's base encoders raise an unrecognized selector for this (they send themselves
+// doesNotRecognizeSelector:; _MTLCommandEncoder and _MTLParallelRenderCommandEncoder, macOS
+// 27.0.1), and so does this.
+- (void)insertSplit
+{
+	[self doesNotRecognizeSelector:_cmd];
+}
+
+@end
+
+// =============================================================================
+// RgfxRenderCommandEncoder
+// =============================================================================
+
+// A render pass's store actions, which a render encoder and a parallel pass each set.
+#define RGFX_STORE_ACTIONS                                                                         \
+- (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex   \
+{                                                                                                  \
+	_enc->put(RGFX_OP_RENDER_SET_COLOR_STORE_ACTION,                                               \
+	          RgfxOpSetColorStoreAction{.store_action = static_cast<uint64_t>(storeAction),        \
+	                                    .color_attachment_index = colorAttachmentIndex});          \
+}                                                                                                  \
+- (void)setDepthStoreAction:(MTLStoreAction)storeAction                                            \
+{                                                                                                  \
+	_enc->put(RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION,                                               \
+	          RgfxOpSetStoreAction{.store_action = static_cast<uint64_t>(storeAction)});           \
+}                                                                                                  \
+- (void)setStencilStoreAction:(MTLStoreAction)storeAction                                          \
+{                                                                                                  \
+	_enc->put(RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION,                                             \
+	          RgfxOpSetStoreAction{.store_action = static_cast<uint64_t>(storeAction)});           \
+}                                                                                                  \
+/* The host's stores have no options, so nothing of them is sent. */                               \
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions                       \
+                           atIndex:(NSUInteger)colorAttachmentIndex                                \
+{                                                                                                  \
+}                                                                                                  \
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions                     \
+{                                                                                                  \
+}                                                                                                  \
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions                       \
+{                                                                                                  \
+}
+
+// The bindings the vertex, fragment and tile stages set alike, by the ops of `STAGE`: buffers,
+// textures and samplers by range, a sampler, and a buffer's new offset. A stage's textures over
+// IOSurfaces are noted in `surfaces` (null: none is, as the tile stage's never draw). The object and
+// mesh stages, which the host may not make, have their own.
+#define RGFX_STAGE_BINDINGS(Stage, STAGE, surfaces)                                                \
+- (void)set##Stage##BufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index                      \
+{                                                                                                  \
+	_enc->put(RGFX_OP_RENDER_SET_##STAGE##_BUFFER_OFFSET,                                          \
+	          RgfxOpSetBufferOffset{.offset = offset, .index = index});                            \
+}                                                                                                  \
+- (void)set##Stage##Buffers:(const id<MTLBuffer> __nullable [__nonnull])buffers                    \
+                    offsets:(const NSUInteger *)offsets                                            \
+                  withRange:(NSRange)range                                                         \
+{                                                                                                  \
+	rgfxSetBuffers(_enc, RGFX_OP_RENDER_SET_##STAGE##_BUFFERS, buffers, offsets, range);           \
+}                                                                                                  \
+- (void)set##Stage##Textures:(const id<MTLTexture> __nullable [__nonnull])textures                 \
+                   withRange:(NSRange)range                                                        \
+{                                                                                                  \
+	rgfxSetTextures(_enc, RGFX_OP_RENDER_SET_##STAGE##_TEXTURES, surfaces, textures, range);       \
+}                                                                                                  \
+- (void)set##Stage##SamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index            \
+{                                                                                                  \
+	rgfxSetSampler(_enc, RGFX_OP_RENDER_SET_##STAGE##_SAMPLER_STATES, sampler, index);             \
+}                                                                                                  \
+- (void)set##Stage##SamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers       \
+                        withRange:(NSRange)range                                                   \
+{                                                                                                  \
+	rgfxSetSamplers(_enc, RGFX_OP_RENDER_SET_##STAGE##_SAMPLER_STATES, samplers, range);           \
+}                                                                                                  \
+- (void)set##Stage##SamplerState:(id<MTLSamplerState>)sampler                                      \
+                     lodMinClamp:(float)lodMinClamp                                                \
+                     lodMaxClamp:(float)lodMaxClamp                                                \
+                         atIndex:(NSUInteger)index                                                 \
+{                                                                                                  \
+	rgfxSetClampedSampler(_enc, RGFX_OP_RENDER_SET_##STAGE##_SAMPLER_STATES_LOD_CLAMPS, sampler,   \
+	                      lodMinClamp, lodMaxClamp, index);                                        \
+}                                                                                                  \
+- (void)set##Stage##SamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers       \
+                     lodMinClamps:(const float *)lodMinClamps                                      \
+                     lodMaxClamps:(const float *)lodMaxClamps                                      \
+                        withRange:(NSRange)range                                                   \
+{                                                                                                  \
+	rgfxSetClampedSamplers(_enc, RGFX_OP_RENDER_SET_##STAGE##_SAMPLER_STATES_LOD_CLAMPS, samplers, \
+	                       lodMinClamps, lodMaxClamps, range);                                     \
+}
+
+// Ends a member of the object or mesh stage where the host makes no mesh pipeline (`_meshes`):
+// it does nothing, and logs that it is unsupported where `asks`.
+#define RGFX_UNSUPPORTED_WITHOUT_MESHES(asks)                                                      \
+	do {                                                                                           \
+		if (!_meshes) {                                                                            \
+			if (asks)                                                                              \
+				RGFX_UNSUPPORTED(kNoMeshes);                                                       \
+			return;                                                                                \
+		}                                                                                          \
+	} while (0)
+
+@implementation RgfxRenderCommandEncoder {
+	// A parallel pass's sub-encoder's own stream, which the pass joins into its command buffer's
+	// at its end (RgfxEncoder::SegmentOf); null for an encoder of its own pass.
+	std::unique_ptr<RgfxEncoder> _segment;
+	BOOL _emitEnd;
+	id _pipeline; // the last pipeline set, whose functions' arguments are below
+	std::shared_ptr<RgfxUploadArena> _uploads; // the command buffer's, for inline bytes
+	RgfxUploadCursor _uploadCursor;              // the run of it this encoder fills
+	NSUInteger _tileWidth, _tileHeight;          // the pass descriptor's tile size
+	RgfxSurfaceBindings _vertexSurfaces;         // the textures over IOSurfaces bound, by stage
+	RgfxSurfaceBindings _fragmentSurfaces;
+	RgfxSurfaceBindings _objectSurfaces;
+	RgfxSurfaceBindings _meshSurfaces;
+	// The pipeline's functions' arguments, by stage, borrowed from `_pipeline`, which holds them.
+	RgfxStageArguments _air;
+	// The vertex buffers bound that may be drawn from a copy (RgfxMayDrawCopy), borrowed, and a bit
+	// for each one's index.
+	uint32_t _drawnSlots;
+	__unsafe_unretained RgfxBuffer *_drawn[32];
+	// Whether the host makes mesh pipelines, so the object and mesh stages' commands are sent.
+	BOOL _meshes;
+	// Whether its pass is in OpenGL's mode, where a restart that is not enabled is off.
+	BOOL _openGLPass;
+	// The restart the encoder's indexed draws have: the op last sent, or a new encoder's.
+	BOOL _restartEnabled;
+	NSUInteger _restartIndex;
+	// PASSES IN PARTS: the bytes of its buffer's stream from which a draw looks whether to cut the
+	// pass, the last value where none is to, and the surfaces the pass draws to, borrowed, as its
+	// buffer keeps their textures.
+	uint64_t _cutAt;
+	IOSurfaceRef _drawnSurfaces[kRgfxPassColors + 2];
+	size_t _drawnSurfaceCount;
+}
+
+// The ops a part has at the least, and how many more a pass that may not be cut yet gathers before
+// it looks again. A long OpenGL frame has some hundred KB of them, a short one is under the first.
+static constexpr uint64_t kCutOps = 32 * 1024;
+static constexpr uint64_t kCutLook = 8 * 1024;
+
+- (nullable const char *)rgfxCutsPass:(MTLRenderPassDescriptor *)d
+{
+	const auto refuses = [self](MTLRenderPassAttachmentDescriptor *a) -> const char * {
+		const id<MTLTexture> t = a.texture;
+		if (t == nil)
+			return nullptr;
+		if (a.resolveTexture != nil)
+			return "an attachment resolves";
+		if (t.storageMode == MTLStorageModeMemoryless)
+			return "an attachment is in no memory";
+		if ([(id)t respondsToSelector:@selector(canGenerateMipmapLevels)] &&
+		    [(id<RgfxMipmapLevels>)t canGenerateMipmapLevels])
+			return "the CPU may fill an attachment's levels";
+		if (const IOSurfaceRef surface = t.iosurface)
+			_drawnSurfaces[_drawnSurfaceCount++] = surface;
+		return nullptr;
+	};
+	const auto colors = RgfxEntriesOf(d.colorAttachments);
+	for (uint32_t i = 0; i < kRgfxPassColors; i++) {
+		if (const char *why = refuses(colors[i]))
+			return why;
+	}
+	if (const char *why = refuses(d.depthAttachment))
+		return why;
+	if (const char *why = refuses(d.stencilAttachment))
+		return why;
+	_cutAt = std::max(kCutOps, _enc->streamBytes() + kCutLook);
+	return nullptr;
+}
+
+// Before a draw, from `_cutAt` on: the ops so far go to the host where they may.
+- (void)rgfxCutPass
+{
+	_cutAt = _enc->streamBytes() + kCutLook;
+	RgfxCmdBuffer *cb = (RgfxCmdBuffer *)_commandBufferHold;
+	if (![cb rgfxPartRunsNow])
+		return;
+	for (size_t i = 0; i < _drawnSurfaceCount; i++) {
+		if (IOSurfaceIsInUse(_drawnSurfaces[i]))
+			return;
+	}
+	[self rgfxEndUploads];
+	if (const char *why = [cb rgfxCutPass]) {
+		_cutAt = UINT64_MAX;
+		[cb rgfxCutsNoPassFor:why];
+		return;
+	}
+	[self rgfxGoesOnIn:[cb rgfxBuilder] uploads:[cb rgfxUploads]];
+	_cutAt = _enc->streamBytes() + kCutOps;
+	static char site;
+	if (rgfxLogFirst(&site))
+		rgfxLogLine(@"RGFX: an OpenGL pass goes to the host in parts");
+}
+
+- (void)rgfxEndUploads
+{
+	_uploads->release(_uploadCursor);
+}
+
+- (void)rgfxGoesOnIn:(RgfxEncoder *)enc uploads:(const std::shared_ptr<RgfxUploadArena> &)uploads
+{
+	_enc = enc;
+	_uploads = uploads;
+}
+
+// The vertex buffers of `slots` that may be drawn from a copy, no more: their draws may write them.
+- (void)rgfxEndDrawCopiesAt:(uint32_t)slots
+{
+	for (uint32_t left = slots & _drawnSlots; left != 0; left &= left - 1)
+		RgfxEndDrawCopies(_drawn[__builtin_ctz(left)]);
+	_drawnSlots &= ~slots;
+}
+
+- (void)rgfxNoteDrawWrites
+{
+	if (__builtin_expect(_enc->streamBytes() >= _cutAt, 0))
+		[self rgfxCutPass];
+	if (__builtin_expect((_drawnSlots & _air.vertexMayWrite) != 0, 0))
+		[self rgfxEndDrawCopiesAt:_air.vertexMayWrite];
+	_vertexSurfaces.noteWrites(_enc, _air.vertex);
+	_fragmentSurfaces.noteWrites(_enc, _air.fragment);
+	_objectSurfaces.noteWrites(_enc, _air.object);
+	_meshSurfaces.noteWrites(_enc, _air.mesh);
+}
+
+- (void)rgfxNoteIndirectWrites
+{
+	// The commands of an indirect command buffer have pipelines of their own.
+	if (__builtin_expect(_drawnSlots != 0, 0))
+		[self rgfxEndDrawCopiesAt:UINT32_MAX];
+	_vertexSurfaces.noteIndirectWrites(_enc);
+	_fragmentSurfaces.noteIndirectWrites(_enc);
+	_objectSurfaces.noteIndirectWrites(_enc);
+	_meshSurfaces.noteIndirectWrites(_enc);
+}
+
+- (void)rgfxSetUploads:(std::shared_ptr<RgfxUploadArena>)uploads
+{
+	_uploads = std::move(uploads);
+}
+
+- (void)rgfxSetTileWidth:(NSUInteger)width height:(NSUInteger)height
+{
+	_tileWidth = width;
+	_tileHeight = height;
+}
+
+- (void)rgfxSetOpenGLPass:(BOOL)openGL
+{
+	_openGLPass = openGL;
+}
+
+- (instancetype)initWithEncoder:(RgfxEncoder *)enc
+                        emitEnd:(BOOL)emitEnd
+                         device:(id<MTLDevice>)device
+{
+	self = [super initWithEncoder:enc device:device];
+	if (self) {
+		_emitEnd = emitEnd;
+		_meshes = [(id)device respondsToSelector:@selector(rgfxMakesMeshPipelines)] &&
+		          [(id<RgfxMeshPipelineDevice>)device rgfxMakesMeshPipelines];
+		_restartIndex = kRgfxRestartAtAllOnes;
+		_cutAt = UINT64_MAX;
+	}
+	return self;
+}
+
+- (void)rgfxSetCommandBuffer:(id<MTLCommandBuffer>)commandBuffer
+{
+	_commandBuffer = commandBuffer;
+	_commandBufferHold = commandBuffer;
+	// A parallel pass's sub-encoder is of its pass, which is the buffer's encoder.
+	if (_emitEnd)
+		_info = [(RgfxCmdBuffer *)commandBuffer rgfxNewEncoderInfo];
+}
+
 - (void)rgfxAdoptSegment:(std::unique_ptr<RgfxEncoder>)segment
 {
 	_segment = std::move(segment);
 	_enc = _segment.get();
 }
 
-- (RgfxEncoder *)rgfxSegment
-{
-	return _segment.get();
-}
-
-// The command buffer that made the encoder, as Metal's encoders answer it (SPI, sent by MPS and
-// SkyLight). A parallel pass's sub-encoder answers its pass's buffer: Metal's answers a buffer of
-// its own on the same queue (measured on the M3 Max), which the bundle does not make.
-- (id<MTLCommandBuffer>)commandBuffer
-{
-	return _commandBuffer;
-}
-
-// The encoder's trace id (RgfxInterop.h).
-- (uint64_t)globalTraceObjectID
-{
-	return _traceId;
-}
-
-RGFX_LOG_UNRECOGNIZED
-
-- (id<MTLDevice>)device
-{
-	return _device;
-}
-- (NSString *)label
-{
-	return _encLabel;
-}
-- (void)setLabel:(NSString *)label
-{
-	_encLabel = [label copy];
-}
-- (void)insertDebugSignpost:(NSString *)string
-{
-	(void)string;
-}
-- (void)pushDebugGroup:(NSString *)string
-{
-	(void)string;
-}
-- (void)popDebugGroup
-{
-}
+RGFX_ANSWERS(RgfxEncoder *, rgfxSegment, _segment.get())
 
 - (void)endEncoding
 {
 	if (_emitEnd) {
-		if (_barrier.fences[_barrier.slot] != 0)
-			_enc->renderUpdateFence(_barrier.fences[_barrier.slot], kRgfxBarrierRenderStages);
 		_enc->endEncoder();
 	}
 	_vertexSurfaces.clear();
@@ -4439,6 +5315,7 @@ RGFX_LOG_UNRECOGNIZED
 	if (_uploads != nullptr)
 		_uploads->release(_uploadCursor);
 	// Last: the buffer may go with it, and its RgfxEncoder with it.
+	_commandBuffer = nil;
 	_commandBufferHold = nil;
 }
 
@@ -4448,6 +5325,7 @@ RGFX_LOG_UNRECOGNIZED
 {
 	if (pipelineState != _pipeline) {
 		_pipeline = pipelineState;
+		rgfxNoteCompile(_enc, pipelineState);
 		if ([(id)pipelineState isKindOfClass:[RgfxRenderPipelineState class]])
 			_air = [(RgfxRenderPipelineState *)pipelineState rgfxStageArguments];
 		else
@@ -4457,11 +5335,14 @@ RGFX_LOG_UNRECOGNIZED
 		_objectSurfaces.pipelineChanged();
 		_meshSurfaces.pipelineChanged();
 	}
-	_enc->renderSetRenderPipelineState(rgfxNamed(_enc, pipelineState));
+	_enc->put(RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
+	          RgfxOpSetPipelineState{.pipeline_obj_id = rgfxNamed(_enc, pipelineState)});
 }
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState
 {
-	_enc->renderSetDepthStencilState(rgfxNamed(_enc, depthStencilState));
+	_enc->put(RGFX_OP_RENDER_SET_DEPTH_STENCIL_STATE,
+	          RgfxOpSetDepthStencilState{
+	              .depth_stencil_state_obj_id = rgfxNamed(_enc, depthStencilState)});
 }
 - (void)setViewport:(MTLViewport)viewport
 {
@@ -4470,7 +5351,7 @@ RGFX_LOG_UNRECOGNIZED
 }
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count
 {
-	std::vector<RgfxViewportElem> elems(count);
+	std::vector<RgfxOpViewport> elems(count);
 	for (NSUInteger i = 0; i < count; i++) {
 		elems[i].origin_x_bits = f64bits(viewports[i].originX);
 		elems[i].origin_y_bits = f64bits(viewports[i].originY);
@@ -4483,11 +5364,13 @@ RGFX_LOG_UNRECOGNIZED
 }
 - (void)setScissorRect:(MTLScissorRect)rect
 {
-	_enc->renderSetScissorRect(rect.x, rect.y, rect.width, rect.height);
+	_enc->put(RGFX_OP_RENDER_SET_SCISSOR_RECT,
+	          RgfxOpScissorRect{.x = rect.x, .y = rect.y, .width = rect.width,
+	                            .height = rect.height});
 }
 - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count
 {
-	std::vector<RgfxScissorRectElem> elems(count);
+	std::vector<RgfxOpScissorRect> elems(count);
 	for (NSUInteger i = 0; i < count; i++) {
 		elems[i].x = scissorRects[i].x;
 		elems[i].y = scissorRects[i].y;
@@ -4499,11 +5382,14 @@ RGFX_LOG_UNRECOGNIZED
 }
 - (void)setCullMode:(MTLCullMode)cullMode
 {
-	_enc->renderSetCullMode(static_cast<uint64_t>(cullMode));
+	_enc->put(RGFX_OP_RENDER_SET_CULL_MODE,
+	          RgfxOpSetCullMode{.cull_mode = static_cast<uint64_t>(cullMode)});
 }
 - (void)setFrontFacingWinding:(MTLWinding)frontFacingWinding
 {
-	_enc->renderSetFrontFacingWinding(static_cast<uint64_t>(frontFacingWinding));
+	_enc->put(RGFX_OP_RENDER_SET_FRONT_FACING_WINDING,
+	          RgfxOpSetFrontFacingWinding{
+	              .front_facing_winding = static_cast<uint64_t>(frontFacingWinding)});
 }
 - (void)setDepthCleared
 {
@@ -4513,11 +5399,13 @@ RGFX_LOG_UNRECOGNIZED
 }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode
 {
-	_enc->renderSetTriangleFillMode(static_cast<uint64_t>(fillMode));
+	_enc->put(RGFX_OP_RENDER_SET_TRIANGLE_FILL_MODE,
+	          RgfxOpSetTriangleFillMode{.fill_mode = static_cast<uint64_t>(fillMode)});
 }
 - (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode
 {
-	_enc->renderSetDepthClipModeSpi(static_cast<uint64_t>(depthClipMode));
+	_enc->put(RGFX_OP_RENDER_SET_DEPTH_CLIP_MODE_SPI,
+	          RgfxOpSetMode{.mode = static_cast<uint64_t>(depthClipMode)});
 }
 - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp
 {
@@ -4529,16 +5417,21 @@ RGFX_LOG_UNRECOGNIZED
 }
 - (void)setStencilReferenceValue:(uint32_t)referenceValue
 {
-	_enc->renderSetStencilReferenceValues(referenceValue, referenceValue);
+	_enc->put(RGFX_OP_RENDER_SET_STENCIL_FRONT_REFERENCE_VALUE,
+	          RgfxOpSetStencilFrontReferenceValue{.front_reference_value = referenceValue,
+	                                              .back_reference_value = referenceValue});
 }
 - (void)setStencilFrontReferenceValue:(uint32_t)frontReferenceValue
                    backReferenceValue:(uint32_t)backReferenceValue
 {
-	_enc->renderSetStencilReferenceValues(frontReferenceValue, backReferenceValue);
+	_enc->put(RGFX_OP_RENDER_SET_STENCIL_FRONT_REFERENCE_VALUE,
+	          RgfxOpSetStencilFrontReferenceValue{.front_reference_value = frontReferenceValue,
+	                                              .back_reference_value = backReferenceValue});
 }
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset
 {
-	_enc->renderSetVisibilityResultMode(static_cast<uint64_t>(mode), offset);
+	_enc->put(RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE,
+	          RgfxOpSetVisibilityResultMode{.mode = static_cast<uint64_t>(mode), .offset = offset});
 }
 - (void)setVertexAmplificationCount:(NSUInteger)count
                        viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings
@@ -4554,54 +5447,28 @@ RGFX_LOG_UNRECOGNIZED
 
 // --- store actions -----------------------------------------------------------
 
-- (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex
-{
-	_enc->renderSetColorStoreAction(static_cast<uint64_t>(storeAction), colorAttachmentIndex);
-}
-- (void)setDepthStoreAction:(MTLStoreAction)storeAction
-{
-	_enc->renderSetDepthStoreAction(static_cast<uint64_t>(storeAction));
-}
-- (void)setStencilStoreAction:(MTLStoreAction)storeAction
-{
-	_enc->renderSetStencilStoreAction(static_cast<uint64_t>(storeAction));
-}
-- (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
-                           atIndex:(NSUInteger)colorAttachmentIndex
-{
-	_enc->renderSetColorStoreActionOptions(static_cast<uint64_t>(storeActionOptions),
-	                                       colorAttachmentIndex);
-}
-- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
-{
-	_enc->renderSetStencilStoreActionOptions(static_cast<uint64_t>(storeActionOptions));
-}
-- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
-{
-	_enc->renderSetDepthStoreActionOptions(static_cast<uint64_t>(storeActionOptions));
-}
+RGFX_STORE_ACTIONS
 
 // --- vertex bindings ---------------------------------------------------------
 
+RGFX_STAGE_BINDINGS(Vertex, VERTEX, &_vertexSurfaces)
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	_enc->renderSetVertexBuffer(rgfxBinds(_enc, buffer), offset, index);
-}
-- (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
-{
-	_enc->renderSetVertexBufferOffset(offset, index);
-}
-- (void)setVertexBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
-                 offsets:(const NSUInteger *)offsets
-               withRange:(NSRange)range
-{
-	std::vector<RgfxBufferBinding> b(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
-		b[i].offset = offsets[i];
+	// A buffer that may be drawn from a copy is read here, and its draws tell which write it
+	// (rgfxNoteDrawWrites). An index past the 32 draws from no copy.
+	const bool copies = RgfxMayDrawCopy(buffer) && index < 32;
+	const uint64_t at = copies ? _enc->streamBytes() : 0;
+	_enc->put(RGFX_OP_RENDER_SET_VERTEX_BUFFER,
+	          RgfxOpSetBuffer{.buffer_obj_id = copies ? rgfxReads(_enc, buffer) : rgfxBinds(_enc, buffer),
+	                          .offset = offset, .index = index});
+	if (copies) {
+		_drawnSlots |= 1u << index;
+		_drawn[index] = (RgfxBuffer *)buffer;
+		RgfxNoteDrawn(*_enc, _drawn[index],
+		              at + RGFX_OP_BODY_OFFSET + offsetof(RgfxOpSetBuffer, buffer_obj_id));
+	} else if (index < 32) {
+		_drawnSlots &= ~(1u << index);
 	}
-	_enc->renderSetVertexBuffers(range.location, b.empty() ? nullptr : b.data(),
-	                             static_cast<uint32_t>(range.length));
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer
                  offset:(NSUInteger)offset
@@ -4612,261 +5479,70 @@ RGFX_LOG_UNRECOGNIZED
 	e.buffer_obj_id = rgfxBinds(_enc, buffer);
 	e.offset = offset;
 	e.stride = stride;
-	_enc->renderSetVertexBuffersAttributeStrides(index, &e, 1);
+	_enc->setBindings(RGFX_OP_RENDER_SET_VERTEX_BUFFERS_ATTRIBUTE_STRIDES, index, &e, 1);
 }
 - (void)setVertexBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
                  offsets:(const NSUInteger *)offsets
         attributeStrides:(const NSUInteger *)strides
                withRange:(NSRange)range
 {
-	std::vector<RgfxBufferStrideBinding> b(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
-		b[i].offset = offsets[i];
-		b[i].stride = strides[i];
-	}
-	_enc->renderSetVertexBuffersAttributeStrides(range.location, b.empty() ? nullptr : b.data(),
-	                                             static_cast<uint32_t>(range.length));
+	rgfxSetStridedBuffers(_enc, RGFX_OP_RENDER_SET_VERTEX_BUFFERS_ATTRIBUTE_STRIDES, buffers,
+	                      offsets, strides, range);
 }
 - (void)setVertexBufferOffset:(NSUInteger)offset
               attributeStride:(NSUInteger)stride
                       atIndex:(NSUInteger)index
 {
-	_enc->renderSetVertexBufferOffsetAttributeStride(offset, stride, index);
+	_enc->put(RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET_ATTRIBUTE_STRIDE,
+	          RgfxOpSetBufferOffsetStride{.offset = offset, .stride = stride, .index = index});
 }
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
-	bool overSurface = false;
-	RgfxTextureBinding e = {};
-	e.texture_obj_id = rgfxBinds(_enc, texture, &overSurface);
-	_vertexSurfaces.bind(index, texture, overSurface);
-	_enc->renderSetVertexTextures(index, &e, 1);
-}
-- (void)setVertexTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
-{
-	std::vector<RgfxTextureBinding> t(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		bool overSurface = false;
-		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
-		_vertexSurfaces.bind(range.location + i, textures[i], overSurface);
-	}
-	_enc->renderSetVertexTextures(range.location, t.empty() ? nullptr : t.data(),
-	                              static_cast<uint32_t>(range.length));
-}
-- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
-{
-	RgfxSamplerBinding e = {};
-	e.sampler_obj_id = rgfxNamed(_enc, sampler);
-	_enc->renderSetVertexSamplerStates(index, &e, 1);
-}
-- (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
-                     withRange:(NSRange)range
-{
-	std::vector<RgfxSamplerBinding> s(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
-	}
-	_enc->renderSetVertexSamplerStates(range.location, s.empty() ? nullptr : s.data(),
-	                                   static_cast<uint32_t>(range.length));
-}
-- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler
-                  lodMinClamp:(float)lodMinClamp
-                  lodMaxClamp:(float)lodMaxClamp
-                      atIndex:(NSUInteger)index
-{
-	RgfxSamplerLodBinding e = {};
-	e.sampler_obj_id = rgfxNamed(_enc, sampler);
-	std::memcpy(&e.lod_min_clamp_bits, &lodMinClamp, 4);
-	std::memcpy(&e.lod_max_clamp_bits, &lodMaxClamp, 4);
-	_enc->renderSetVertexSamplerStatesLodClamps(index, &e, 1);
-}
-- (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
-                  lodMinClamps:(const float *)lodMinClamps
-                  lodMaxClamps:(const float *)lodMaxClamps
-                     withRange:(NSRange)range
-{
-	std::vector<RgfxSamplerLodBinding> s(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
-		std::memcpy(&s[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
-		std::memcpy(&s[i].lod_max_clamp_bits, &lodMaxClamps[i], 4);
-	}
-	_enc->renderSetVertexSamplerStatesLodClamps(range.location, s.empty() ? nullptr : s.data(),
-	                                            static_cast<uint32_t>(range.length));
+	rgfxSetTexture(_enc, RGFX_OP_RENDER_SET_VERTEX_TEXTURES, &_vertexSurfaces, texture, index);
 }
 
 // --- fragment bindings -------------------------------------------------------
 
+RGFX_STAGE_BINDINGS(Fragment, FRAGMENT, &_fragmentSurfaces)
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	_enc->renderSetFragmentBuffer(rgfxBinds(_enc, buffer), offset, index);
-}
-- (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
-{
-	_enc->renderSetFragmentBufferOffset(offset, index);
-}
-- (void)setFragmentBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
-                   offsets:(const NSUInteger *)offsets
-                 withRange:(NSRange)range
-{
-	std::vector<RgfxBufferBinding> b(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
-		b[i].offset = offsets[i];
-	}
-	_enc->renderSetFragmentBuffers(range.location, b.empty() ? nullptr : b.data(),
-	                               static_cast<uint32_t>(range.length));
+	_enc->put(RGFX_OP_RENDER_SET_FRAGMENT_BUFFER,
+	          RgfxOpSetBuffer{.buffer_obj_id = rgfxBinds(_enc, buffer), .offset = offset,
+	                          .index = index});
 }
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
 	bool overSurface = false;
 	const uint64_t obj = rgfxBinds(_enc, texture, &overSurface);
 	_fragmentSurfaces.bind(index, texture, overSurface);
-	_enc->renderSetFragmentTexture(obj, index);
-}
-- (void)setFragmentTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
-{
-	std::vector<RgfxTextureBinding> t(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		bool overSurface = false;
-		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
-		_fragmentSurfaces.bind(range.location + i, textures[i], overSurface);
-	}
-	_enc->renderSetFragmentTextures(range.location, t.empty() ? nullptr : t.data(),
-	                                static_cast<uint32_t>(range.length));
-}
-- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
-{
-	RgfxSamplerBinding e = {};
-	e.sampler_obj_id = rgfxNamed(_enc, sampler);
-	_enc->renderSetFragmentSamplerStates(index, &e, 1);
-}
-- (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
-                       withRange:(NSRange)range
-{
-	std::vector<RgfxSamplerBinding> s(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
-	}
-	_enc->renderSetFragmentSamplerStates(range.location, s.empty() ? nullptr : s.data(),
-	                                     static_cast<uint32_t>(range.length));
-}
-- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler
-                    lodMinClamp:(float)lodMinClamp
-                    lodMaxClamp:(float)lodMaxClamp
-                        atIndex:(NSUInteger)index
-{
-	RgfxSamplerLodBinding e = {};
-	e.sampler_obj_id = rgfxNamed(_enc, sampler);
-	std::memcpy(&e.lod_min_clamp_bits, &lodMinClamp, 4);
-	std::memcpy(&e.lod_max_clamp_bits, &lodMaxClamp, 4);
-	_enc->renderSetFragmentSamplerStatesLodClamps(index, &e, 1);
-}
-- (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
-                    lodMinClamps:(const float *)lodMinClamps
-                    lodMaxClamps:(const float *)lodMaxClamps
-                       withRange:(NSRange)range
-{
-	std::vector<RgfxSamplerLodBinding> s(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
-		std::memcpy(&s[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
-		std::memcpy(&s[i].lod_max_clamp_bits, &lodMaxClamps[i], 4);
-	}
-	_enc->renderSetFragmentSamplerStatesLodClamps(range.location, s.empty() ? nullptr : s.data(),
-	                                             static_cast<uint32_t>(range.length));
+	_enc->put(RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
+	          RgfxOpSetTexture{.texture_obj_id = obj, .index = index});
 }
 
 // --- tile bindings -----------------------------------------------------------
 
+RGFX_STAGE_BINDINGS(Tile, TILE, nullptr)
 - (void)setTileBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	RgfxBufferBinding e = {};
-	e.buffer_obj_id = rgfxBinds(_enc, buffer);
-	e.offset = offset;
-	_enc->renderSetTileBuffers(index, &e, 1);
-}
-- (void)setTileBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
-{
-	_enc->renderSetTileBufferOffset(offset, index);
-}
-- (void)setTileBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
-               offsets:(const NSUInteger *)offsets
-             withRange:(NSRange)range
-{
-	std::vector<RgfxBufferBinding> b(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
-		b[i].offset = offsets[i];
-	}
-	_enc->renderSetTileBuffers(range.location, b.empty() ? nullptr : b.data(),
-	                           static_cast<uint32_t>(range.length));
+	rgfxSetBuffer(_enc, RGFX_OP_RENDER_SET_TILE_BUFFERS, buffer, offset, index);
 }
 - (void)setTileTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
-	RgfxTextureBinding e = {};
-	e.texture_obj_id = rgfxBinds(_enc, texture);
-	_enc->renderSetTileTextures(index, &e, 1);
-}
-- (void)setTileTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
-{
-	std::vector<RgfxTextureBinding> t(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		t[i].texture_obj_id = rgfxBinds(_enc, textures[i]);
-	}
-	_enc->renderSetTileTextures(range.location, t.empty() ? nullptr : t.data(),
-	                            static_cast<uint32_t>(range.length));
-}
-- (void)setTileSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
-{
-	RgfxSamplerBinding e = {};
-	e.sampler_obj_id = rgfxNamed(_enc, sampler);
-	_enc->renderSetTileSamplerStates(index, &e, 1);
-}
-- (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range
-{
-	std::vector<RgfxSamplerBinding> s(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
-	}
-	_enc->renderSetTileSamplerStates(range.location, s.empty() ? nullptr : s.data(),
-	                                 static_cast<uint32_t>(range.length));
-}
-- (void)setTileSamplerState:(id<MTLSamplerState>)sampler
-                lodMinClamp:(float)lodMinClamp
-                lodMaxClamp:(float)lodMaxClamp
-                    atIndex:(NSUInteger)index
-{
-	RgfxSamplerLodBinding e = {};
-	e.sampler_obj_id = rgfxNamed(_enc, sampler);
-	std::memcpy(&e.lod_min_clamp_bits, &lodMinClamp, 4);
-	std::memcpy(&e.lod_max_clamp_bits, &lodMaxClamp, 4);
-	_enc->renderSetTileSamplerStatesLodClamps(index, &e, 1);
-}
-- (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
-                lodMinClamps:(const float *)lodMinClamps
-                lodMaxClamps:(const float *)lodMaxClamps
-                   withRange:(NSRange)range
-{
-	std::vector<RgfxSamplerLodBinding> s(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
-		std::memcpy(&s[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
-		std::memcpy(&s[i].lod_max_clamp_bits, &lodMaxClamps[i], 4);
-	}
-	_enc->renderSetTileSamplerStatesLodClamps(range.location, s.empty() ? nullptr : s.data(),
-	                                         static_cast<uint32_t>(range.length));
+	rgfxSetTexture(_enc, RGFX_OP_RENDER_SET_TILE_TEXTURES, nullptr, texture, index);
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length
                             offset:(NSUInteger)offset
                            atIndex:(NSUInteger)index
 {
-	_enc->renderSetThreadgroupMemoryLength(length, offset, index);
+	_enc->put(RGFX_OP_RENDER_SET_THREADGROUP_MEMORY_LENGTH,
+	          RgfxOpSetThreadgroupMemoryLength{.length = length, .offset = offset, .index = index});
 }
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile
 {
-	_enc->renderDispatchThreadsPerTile(threadsPerTile.width, threadsPerTile.height,
-	                                   threadsPerTile.depth);
+	_enc->put(RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE,
+	          RgfxOpDispatchThreadsPerTile{.width = threadsPerTile.width,
+	                                       .height = threadsPerTile.height,
+	                                       .depth = threadsPerTile.depth});
 }
 
 // --- tessellation ------------------------------------------------------------
@@ -4875,7 +5551,10 @@ RGFX_LOG_UNRECOGNIZED
                              offset:(NSUInteger)offset
                      instanceStride:(NSUInteger)instanceStride
 {
-	_enc->renderSetTessellationFactorBuffer(rgfxReads(_enc, buffer), offset, instanceStride);
+	_enc->put(RGFX_OP_RENDER_SET_TESSELLATION_FACTOR_BUFFER,
+	          RgfxOpSetTessellationFactorBuffer{.buffer_obj_id = rgfxReads(_enc, buffer),
+	                                            .offset = offset,
+	                                            .instance_stride = instanceStride});
 }
 - (void)setTessellationFactorScale:(float)scale
 {
@@ -4889,7 +5568,9 @@ RGFX_LOG_UNRECOGNIZED
            vertexCount:(NSUInteger)vertexCount
 {
 	[self rgfxNoteDrawWrites];
-	_enc->renderDrawPrimitives(static_cast<uint64_t>(primitiveType), vertexStart, vertexCount);
+	_enc->put(RGFX_OP_RENDER_DRAW_PRIMITIVES,
+	          RgfxOpDrawPrimitives{.primitive_type = static_cast<uint64_t>(primitiveType),
+	                               .vertex_start = vertexStart, .vertex_count = vertexCount});
 }
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
            vertexStart:(NSUInteger)vertexStart
@@ -4897,8 +5578,11 @@ RGFX_LOG_UNRECOGNIZED
          instanceCount:(NSUInteger)instanceCount
 {
 	[self rgfxNoteDrawWrites];
-	_enc->renderDrawPrimitivesInstances(static_cast<uint64_t>(primitiveType), vertexStart,
-	                                    vertexCount, instanceCount);
+	_enc->put(RGFX_OP_RENDER_DRAW_PRIMITIVES_INSTANCES,
+	          RgfxOpDrawPrimitivesInstances{.primitive_type = static_cast<uint64_t>(primitiveType),
+	                                        .vertex_start = vertexStart,
+	                                        .vertex_count = vertexCount,
+	                                        .instance_count = instanceCount});
 }
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
            vertexStart:(NSUInteger)vertexStart
@@ -4907,16 +5591,22 @@ RGFX_LOG_UNRECOGNIZED
           baseInstance:(NSUInteger)baseInstance
 {
 	[self rgfxNoteDrawWrites];
-	_enc->renderDrawPrimitivesBase(static_cast<uint64_t>(primitiveType), vertexStart, vertexCount,
-	                               instanceCount, baseInstance);
+	_enc->put(RGFX_OP_RENDER_DRAW_PRIMITIVES_BASE,
+	          RgfxOpDrawPrimitivesBase{.primitive_type = static_cast<uint64_t>(primitiveType),
+	                                   .vertex_start = vertexStart, .vertex_count = vertexCount,
+	                                   .instance_count = instanceCount,
+	                                   .base_instance = baseInstance});
 }
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
         indirectBuffer:(id<MTLBuffer>)indirectBuffer
   indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
 	[self rgfxNoteDrawWrites];
-	_enc->renderDrawPrimitivesIndirect(static_cast<uint64_t>(primitiveType),
-	                                   rgfxReads(_enc, indirectBuffer), indirectBufferOffset);
+	_enc->put(RGFX_OP_RENDER_DRAW_PRIMITIVES_INDIRECT,
+	          RgfxOpDrawPrimitivesIndirect{
+	              .primitive_type = static_cast<uint64_t>(primitiveType),
+	              .indirect_buffer_obj_id = rgfxReads(_enc, indirectBuffer),
+	              .indirect_buffer_offset = indirectBufferOffset});
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
                    indexCount:(NSUInteger)indexCount
@@ -4925,9 +5615,13 @@ RGFX_LOG_UNRECOGNIZED
             indexBufferOffset:(NSUInteger)indexBufferOffset
 {
 	[self rgfxNoteDrawWrites];
-	_enc->renderDrawIndexedPrimitives(static_cast<uint64_t>(primitiveType), indexCount,
-	                                  static_cast<uint64_t>(indexType), rgfxReads(_enc, indexBuffer),
-	                                  indexBufferOffset);
+	rgfxNoteIndices(_enc, indexBuffer, offsetof(RgfxOpDrawIndexedPrimitives, index_buffer_obj_id));
+	_enc->put(RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES,
+	          RgfxOpDrawIndexedPrimitives{.primitive_type = static_cast<uint64_t>(primitiveType),
+	                                      .index_count = indexCount,
+	                                      .index_type = static_cast<uint64_t>(indexType),
+	                                      .index_buffer_obj_id = rgfxReads(_enc, indexBuffer),
+	                                      .index_buffer_offset = indexBufferOffset});
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
                    indexCount:(NSUInteger)indexCount
@@ -4937,9 +5631,13 @@ RGFX_LOG_UNRECOGNIZED
                 instanceCount:(NSUInteger)instanceCount
 {
 	[self rgfxNoteDrawWrites];
-	_enc->renderDrawIndexedPrimitivesInstances(static_cast<uint64_t>(primitiveType), indexCount,
-	                                           static_cast<uint64_t>(indexType), rgfxReads(_enc, indexBuffer),
-	                                           indexBufferOffset, instanceCount);
+	rgfxNoteIndices(_enc, indexBuffer, offsetof(RgfxOpDrawIndexedPrimitivesInstances, index_buffer_obj_id));
+	_enc->put(RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INSTANCES,
+	          RgfxOpDrawIndexedPrimitivesInstances{
+	              .primitive_type = static_cast<uint64_t>(primitiveType), .index_count = indexCount,
+	              .index_type = static_cast<uint64_t>(indexType),
+	              .index_buffer_obj_id = rgfxReads(_enc, indexBuffer),
+	              .index_buffer_offset = indexBufferOffset, .instance_count = instanceCount});
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
                    indexCount:(NSUInteger)indexCount
@@ -4951,10 +5649,14 @@ RGFX_LOG_UNRECOGNIZED
                  baseInstance:(NSUInteger)baseInstance
 {
 	[self rgfxNoteDrawWrites];
-	_enc->renderDrawIndexedPrimitivesBase(static_cast<uint64_t>(primitiveType), indexCount,
-	                                      static_cast<uint64_t>(indexType), rgfxReads(_enc, indexBuffer),
-	                                      indexBufferOffset, instanceCount,
-	                                      static_cast<int64_t>(baseVertex), baseInstance);
+	rgfxNoteIndices(_enc, indexBuffer, offsetof(RgfxOpDrawIndexedPrimitivesBase, index_buffer_obj_id));
+	_enc->put(RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_BASE,
+	          RgfxOpDrawIndexedPrimitivesBase{
+	              .primitive_type = static_cast<uint64_t>(primitiveType), .index_count = indexCount,
+	              .index_type = static_cast<uint64_t>(indexType),
+	              .index_buffer_obj_id = rgfxReads(_enc, indexBuffer),
+	              .index_buffer_offset = indexBufferOffset, .instance_count = instanceCount,
+	              .base_vertex = static_cast<int64_t>(baseVertex), .base_instance = baseInstance});
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
                     indexType:(MTLIndexType)indexType
@@ -4964,10 +5666,14 @@ RGFX_LOG_UNRECOGNIZED
          indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
 	[self rgfxNoteDrawWrites];
-	_enc->renderDrawIndexedPrimitivesIndirect(static_cast<uint64_t>(primitiveType),
-	                                          static_cast<uint64_t>(indexType), rgfxReads(_enc, indexBuffer),
-	                                          indexBufferOffset, rgfxReads(_enc, indirectBuffer),
-	                                          indirectBufferOffset);
+	_enc->put(RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INDIRECT,
+	          RgfxOpDrawIndexedPrimitivesIndirect{
+	              .primitive_type = static_cast<uint64_t>(primitiveType),
+	              .index_type = static_cast<uint64_t>(indexType),
+	              .index_buffer_obj_id = rgfxReads(_enc, indexBuffer),
+	              .index_buffer_offset = indexBufferOffset,
+	              .indirect_buffer_obj_id = rgfxReads(_enc, indirectBuffer),
+	              .indirect_buffer_offset = indirectBufferOffset});
 }
 
 // --- patches -----------------------------------------------------------------
@@ -4981,9 +5687,12 @@ RGFX_LOG_UNRECOGNIZED
               baseInstance:(NSUInteger)baseInstance
 {
 	[self rgfxNoteDrawWrites];
-	_enc->renderDrawPatches(numberOfPatchControlPoints, patchStart, patchCount,
-	                        rgfxReads(_enc, patchIndexBuffer), patchIndexBufferOffset, instanceCount,
-	                        baseInstance);
+	_enc->put(RGFX_OP_RENDER_DRAW_PATCHES,
+	          RgfxOpDrawPatches{.number_of_patch_control_points = numberOfPatchControlPoints,
+	                            .patch_start = patchStart, .patch_count = patchCount,
+	                            .patch_index_buffer_obj_id = rgfxReads(_enc, patchIndexBuffer),
+	                            .patch_index_buffer_offset = patchIndexBufferOffset,
+	                            .instance_count = instanceCount, .base_instance = baseInstance});
 }
 - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
           patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
@@ -4992,9 +5701,13 @@ RGFX_LOG_UNRECOGNIZED
       indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
 	[self rgfxNoteDrawWrites];
-	_enc->renderDrawPatchesIndirect(numberOfPatchControlPoints, rgfxReads(_enc, patchIndexBuffer),
-	                                patchIndexBufferOffset, rgfxReads(_enc, indirectBuffer),
-	                                indirectBufferOffset);
+	_enc->put(RGFX_OP_RENDER_DRAW_PATCHES_INDIRECT,
+	          RgfxOpDrawPatchesIndirect{
+	              .number_of_patch_control_points = numberOfPatchControlPoints,
+	              .patch_index_buffer_obj_id = rgfxReads(_enc, patchIndexBuffer),
+	              .patch_index_buffer_offset = patchIndexBufferOffset,
+	              .indirect_buffer_obj_id = rgfxReads(_enc, indirectBuffer),
+	              .indirect_buffer_offset = indirectBufferOffset});
 }
 - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
                      patchStart:(NSUInteger)patchStart
@@ -5007,10 +5720,15 @@ RGFX_LOG_UNRECOGNIZED
                    baseInstance:(NSUInteger)baseInstance
 {
 	[self rgfxNoteDrawWrites];
-	_enc->renderDrawIndexedPatches(numberOfPatchControlPoints, patchStart, patchCount,
-	                               rgfxReads(_enc, patchIndexBuffer), patchIndexBufferOffset,
-	                               rgfxReads(_enc, controlPointIndexBuffer),
-	                               controlPointIndexBufferOffset, instanceCount, baseInstance);
+	_enc->put(RGFX_OP_RENDER_DRAW_INDEXED_PATCHES,
+	          RgfxOpDrawIndexedPatches{
+	              .number_of_patch_control_points = numberOfPatchControlPoints,
+	              .patch_start = patchStart, .patch_count = patchCount,
+	              .patch_index_buffer_obj_id = rgfxReads(_enc, patchIndexBuffer),
+	              .patch_index_buffer_offset = patchIndexBufferOffset,
+	              .control_point_index_buffer_obj_id = rgfxReads(_enc, controlPointIndexBuffer),
+	              .control_point_index_buffer_offset = controlPointIndexBufferOffset,
+	              .instance_count = instanceCount, .base_instance = baseInstance});
 }
 - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
                patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
@@ -5021,21 +5739,30 @@ RGFX_LOG_UNRECOGNIZED
            indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
 	[self rgfxNoteDrawWrites];
-	_enc->renderDrawIndexedPatchesIndirect(numberOfPatchControlPoints, rgfxReads(_enc, patchIndexBuffer),
-	                                       patchIndexBufferOffset, rgfxReads(_enc, controlPointIndexBuffer),
-	                                       controlPointIndexBufferOffset, rgfxReads(_enc, indirectBuffer),
-	                                       indirectBufferOffset);
+	_enc->put(RGFX_OP_RENDER_DRAW_INDEXED_PATCHES_INDIRECT,
+	          RgfxOpDrawIndexedPatchesIndirect{
+	              .number_of_patch_control_points = numberOfPatchControlPoints,
+	              .patch_index_buffer_obj_id = rgfxReads(_enc, patchIndexBuffer),
+	              .patch_index_buffer_offset = patchIndexBufferOffset,
+	              .control_point_index_buffer_obj_id = rgfxReads(_enc, controlPointIndexBuffer),
+	              .control_point_index_buffer_offset = controlPointIndexBufferOffset,
+	              .indirect_buffer_obj_id = rgfxReads(_enc, indirectBuffer),
+	              .indirect_buffer_offset = indirectBufferOffset});
 }
 
 // --- fences / residency / ICB ------------------------------------------------
 
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages
 {
-	_enc->renderUpdateFence(rgfxNamed(_enc, fence), static_cast<uint64_t>(stages));
+	_enc->put(RGFX_OP_RENDER_UPDATE_FENCE,
+	          RgfxOpFenceStages{.fence_obj_id = rgfxNamed(_enc, fence),
+	                            .stages = static_cast<uint64_t>(stages)});
 }
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages
 {
-	_enc->renderWaitForFence(rgfxNamed(_enc, fence), static_cast<uint64_t>(stages));
+	_enc->put(RGFX_OP_RENDER_WAIT_FOR_FENCE,
+	          RgfxOpFenceStages{.fence_obj_id = rgfxNamed(_enc, fence),
+	                            .stages = static_cast<uint64_t>(stages)});
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
 {
@@ -5140,15 +5867,25 @@ RGFX_LOG_UNRECOGNIZED
                       withRange:(NSRange)executionRange
 {
 	executionRange = RgfxIcbClamp(indirectCommandBuffer, executionRange);
-	_enc->renderExecuteCommandsInBuffer(rgfxNamed(_enc, indirectCommandBuffer), executionRange.location,
-	                                    executionRange.length);
+	[self rgfxNoteIndirectWrites];
+	_enc->noteCompile(nullptr);
+	_enc->put(RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER,
+	          RgfxOpExecuteCommandsInBuffer{
+	              .indirect_command_buffer_obj_id = rgfxNamed(_enc, indirectCommandBuffer),
+	              .range_location = executionRange.location,
+	              .range_length = executionRange.length});
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuffer
                  indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
            indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
-	_enc->renderExecuteCommandsIndirect(rgfxNamed(_enc, indirectCommandbuffer), rgfxReads(_enc, indirectRangeBuffer),
-	                                    indirectBufferOffset);
+	[self rgfxNoteIndirectWrites];
+	_enc->noteCompile(nullptr);
+	_enc->put(RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT,
+	          RgfxOpExecuteCommandsIndirect{
+	              .indirect_command_buffer_obj_id = rgfxNamed(_enc, indirectCommandbuffer),
+	              .indirect_range_buffer_obj_id = rgfxReads(_enc, indirectRangeBuffer),
+	              .indirect_buffer_offset = indirectBufferOffset});
 }
 
 // --- inline bytes ------------------------------------------------------------
@@ -5160,7 +5897,9 @@ RGFX_LOG_UNRECOGNIZED
 	__unsafe_unretained id<MTLBuffer> buffer = nil;
 	uint64_t offset = 0;
 	if (rgfxPutBytes(_uploads.get(), _uploadCursor, bytes, length, &buffer, &offset))
-		_enc->renderSetVertexBuffer(rgfxBinds(_enc, buffer), offset, index);
+		_enc->put(RGFX_OP_RENDER_SET_VERTEX_BUFFER,
+		          RgfxOpSetBuffer{.buffer_obj_id = rgfxBinds(_enc, buffer), .offset = offset,
+		                          .index = index});
 }
 - (void)setVertexBytes:(const void *)bytes
                 length:(NSUInteger)length
@@ -5177,7 +5916,9 @@ RGFX_LOG_UNRECOGNIZED
 	__unsafe_unretained id<MTLBuffer> buffer = nil;
 	uint64_t offset = 0;
 	if (rgfxPutBytes(_uploads.get(), _uploadCursor, bytes, length, &buffer, &offset))
-		_enc->renderSetFragmentBuffer(rgfxBinds(_enc, buffer), offset, index);
+		_enc->put(RGFX_OP_RENDER_SET_FRAGMENT_BUFFER,
+		          RgfxOpSetBuffer{.buffer_obj_id = rgfxBinds(_enc, buffer), .offset = offset,
+		                          .index = index});
 }
 - (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
@@ -5193,8 +5934,10 @@ RGFX_LOG_UNRECOGNIZED
                    afterStages:(MTLRenderStages)after
                   beforeStages:(MTLRenderStages)before
 {
-	_enc->renderMemoryBarrierWithScope(static_cast<uint64_t>(scope), static_cast<uint64_t>(after),
-	                                   static_cast<uint64_t>(before));
+	_enc->put(RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE,
+	          RgfxOpMemoryBarrierWithScope{.scope = static_cast<uint64_t>(scope),
+	                                       .after = static_cast<uint64_t>(after),
+	                                       .before = static_cast<uint64_t>(before)});
 }
 
 // The wire's render barrier names scopes, not resources: the barrier covers the scope of every
@@ -5207,7 +5950,7 @@ RGFX_LOG_UNRECOGNIZED
 {
 	MTLBarrierScope scope = 0;
 	for (NSUInteger i = 0; i < count; i++) {
-		if ([resources[i] conformsToProtocol:@protocol(MTLTexture)])
+		if (rgfxResourceKind(resources[i]) == RGFX_RESOURCE_KIND_TEXTURE)
 			scope |= MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets;
 		else
 			scope |= MTLBarrierScopeBuffers;
@@ -5254,24 +5997,6 @@ RGFX_LOG_UNRECOGNIZED
 	if (mapping != nil)
 		RGFX_UNSUPPORTED("color attachment mapping (no op on the wire)");
 }
-// The op at each call where the queue's barriers are their op; else waits for every encoder made
-// before this one on the queue (QUEUE BARRIERS), whatever the stages: once is enough, as no earlier
-// encoder is added after. A parallel pass's sub-encoder writes the op into its segment, at its
-// place among its commands.
-- (void)barrierAfterQueueStages:(MTLStages)afterQueueStages beforeStages:(MTLStages)beforeStages
-{
-	if (_barrier.op) {
-		_enc->queueBarrier(static_cast<uint64_t>(afterQueueStages),
-		                   static_cast<uint64_t>(beforeStages));
-		return;
-	}
-	if (_barrierWaited)
-		return;
-	_barrierWaited = YES;
-	rgfxWaitForEarlierEncoders(_barrier, [&](RgfxObjId fence) {
-		_enc->renderWaitForFence(fence, kRgfxBarrierRenderStages);
-	});
-}
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
                  atSampleIndex:(NSUInteger)sampleIndex
                    withBarrier:(BOOL)barrier
@@ -5290,10 +6015,7 @@ RGFX_LOG_UNRECOGNIZED
     threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
       threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup
 {
-	if (!_meshes) {
-		RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(true);
 	[self rgfxNoteDrawWrites];
 	const uint64_t grid[3] = {threadgroupsPerGrid.width, threadgroupsPerGrid.height,
 	                          threadgroupsPerGrid.depth};
@@ -5308,10 +6030,7 @@ RGFX_LOG_UNRECOGNIZED
     threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
       threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup
 {
-	if (!_meshes) {
-		RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(true);
 	[self rgfxNoteDrawWrites];
 	const uint64_t grid[3] = {threadsPerGrid.width, threadsPerGrid.height, threadsPerGrid.depth};
 	const uint64_t object[3] = {threadsPerObjectThreadgroup.width,
@@ -5326,10 +6045,7 @@ RGFX_LOG_UNRECOGNIZED
                    threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
                      threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup
 {
-	if (!_meshes) {
-		RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(true);
 	[self rgfxNoteDrawWrites];
 	const uint64_t object[3] = {threadsPerObjectThreadgroup.width,
 	                            threadsPerObjectThreadgroup.height,
@@ -5342,47 +6058,25 @@ RGFX_LOG_UNRECOGNIZED
 
 - (void)setObjectBuffer:(nullable id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	if (!_meshes) {
-		if (buffer != nil)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	RgfxBufferBinding e = {};
-	e.buffer_obj_id = rgfxBinds(_enc, buffer);
-	e.offset = offset;
-	_enc->renderSetObjectBuffers(index, &e, 1);
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(buffer != nil);
+	rgfxSetBuffer(_enc, RGFX_OP_RENDER_SET_OBJECT_BUFFERS, buffer, offset, index);
 }
 - (void)setObjectBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	if (!_meshes) {
-		RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	_enc->renderSetObjectBufferOffset(offset, index);
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(true);
+	_enc->put(RGFX_OP_RENDER_SET_OBJECT_BUFFER_OFFSET,
+	          RgfxOpSetBufferOffset{.offset = offset, .index = index});
 }
 - (void)setObjectBuffers:(const id<MTLBuffer> __nullable[__nonnull])buffers
                 offsets:(const NSUInteger[__nonnull])offsets
               withRange:(NSRange)range
 {
-	if (!_meshes) {
-		if (range.length != 0)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	std::vector<RgfxBufferBinding> b(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
-		b[i].offset = offsets[i];
-	}
-	_enc->renderSetObjectBuffers(range.location, b.empty() ? nullptr : b.data(),
-	                             static_cast<uint32_t>(range.length));
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(range.length != 0);
+	rgfxSetBuffers(_enc, RGFX_OP_RENDER_SET_OBJECT_BUFFERS, buffers, offsets, range);
 }
 - (void)setObjectBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	if (!_meshes) {
-		RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(true);
 	__unsafe_unretained id<MTLBuffer> buffer = nil;
 	uint64_t offset = 0;
 	if (rgfxPutBytes(_uploads.get(), _uploadCursor, bytes, length, &buffer, &offset))
@@ -5390,136 +6084,64 @@ RGFX_LOG_UNRECOGNIZED
 }
 - (void)setObjectSamplerState:(nullable id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
-	if (!_meshes) {
-		if (sampler != nil)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	RgfxSamplerBinding e = {};
-	e.sampler_obj_id = rgfxNamed(_enc, sampler);
-	_enc->renderSetObjectSamplerStates(index, &e, 1);
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(sampler != nil);
+	rgfxSetSampler(_enc, RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES, sampler, index);
 }
 - (void)setObjectSamplerState:(nullable id<MTLSamplerState>)sampler
                   lodMinClamp:(float)lodMinClamp
                   lodMaxClamp:(float)lodMaxClamp
                       atIndex:(NSUInteger)index
 {
-	if (!_meshes) {
-		if (sampler != nil)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	RgfxSamplerLodBinding e = {};
-	e.sampler_obj_id = rgfxNamed(_enc, sampler);
-	std::memcpy(&e.lod_min_clamp_bits, &lodMinClamp, 4);
-	std::memcpy(&e.lod_max_clamp_bits, &lodMaxClamp, 4);
-	_enc->renderSetObjectSamplerStatesLodClamps(index, &e, 1);
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(sampler != nil);
+	rgfxSetClampedSampler(_enc, RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES_LOD_CLAMPS, sampler,
+	                      lodMinClamp, lodMaxClamp, index);
 }
 - (void)setObjectSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])samplers
                   lodMinClamps:(const float[__nonnull])lodMinClamps
                   lodMaxClamps:(const float[__nonnull])lodMaxClamps
                      withRange:(NSRange)range
 {
-	if (!_meshes) {
-		if (range.length != 0)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	std::vector<RgfxSamplerLodBinding> b(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		b[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
-		std::memcpy(&b[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
-		std::memcpy(&b[i].lod_max_clamp_bits, &lodMaxClamps[i], 4);
-	}
-	_enc->renderSetObjectSamplerStatesLodClamps(range.location, b.empty() ? nullptr : b.data(),
-	                                            static_cast<uint32_t>(range.length));
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(range.length != 0);
+	rgfxSetClampedSamplers(_enc, RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES_LOD_CLAMPS, samplers,
+	                       lodMinClamps, lodMaxClamps, range);
 }
 - (void)setObjectSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])samplers
                      withRange:(NSRange)range
 {
-	if (!_meshes) {
-		if (range.length != 0)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	std::vector<RgfxSamplerBinding> b(range.length);
-	for (NSUInteger i = 0; i < range.length; i++)
-		b[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
-	_enc->renderSetObjectSamplerStates(range.location, b.empty() ? nullptr : b.data(),
-	                                   static_cast<uint32_t>(range.length));
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(range.length != 0);
+	rgfxSetSamplers(_enc, RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES, samplers, range);
 }
 - (void)setObjectTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
-	if (!_meshes) {
-		if (texture != nil)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	bool overSurface = false;
-	RgfxTextureBinding e = {};
-	e.texture_obj_id = rgfxBinds(_enc, texture, &overSurface);
-	_objectSurfaces.bind(index, texture, overSurface);
-	_enc->renderSetObjectTextures(index, &e, 1);
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(texture != nil);
+	rgfxSetTexture(_enc, RGFX_OP_RENDER_SET_OBJECT_TEXTURES, &_objectSurfaces, texture, index);
 }
 - (void)setObjectTextures:(const id<MTLTexture> __nullable[__nonnull])textures withRange:(NSRange)range
 {
-	if (!_meshes) {
-		if (range.length != 0)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	std::vector<RgfxTextureBinding> t(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		bool overSurface = false;
-		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
-		_objectSurfaces.bind(range.location + i, textures[i], overSurface);
-	}
-	_enc->renderSetObjectTextures(range.location, t.empty() ? nullptr : t.data(),
-	                              static_cast<uint32_t>(range.length));
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(range.length != 0);
+	rgfxSetTextures(_enc, RGFX_OP_RENDER_SET_OBJECT_TEXTURES, &_objectSurfaces, textures, range);
 }
 - (void)setMeshBuffer:(nullable id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	if (!_meshes) {
-		if (buffer != nil)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	RgfxBufferBinding e = {};
-	e.buffer_obj_id = rgfxBinds(_enc, buffer);
-	e.offset = offset;
-	_enc->renderSetMeshBuffers(index, &e, 1);
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(buffer != nil);
+	rgfxSetBuffer(_enc, RGFX_OP_RENDER_SET_MESH_BUFFERS, buffer, offset, index);
 }
 - (void)setMeshBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	if (!_meshes) {
-		RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	_enc->renderSetMeshBufferOffset(offset, index);
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(true);
+	_enc->put(RGFX_OP_RENDER_SET_MESH_BUFFER_OFFSET,
+	          RgfxOpSetBufferOffset{.offset = offset, .index = index});
 }
 - (void)setMeshBuffers:(const id<MTLBuffer> __nullable[__nonnull])buffers
                 offsets:(const NSUInteger[__nonnull])offsets
               withRange:(NSRange)range
 {
-	if (!_meshes) {
-		if (range.length != 0)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	std::vector<RgfxBufferBinding> b(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
-		b[i].offset = offsets[i];
-	}
-	_enc->renderSetMeshBuffers(range.location, b.empty() ? nullptr : b.data(),
-	                           static_cast<uint32_t>(range.length));
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(range.length != 0);
+	rgfxSetBuffers(_enc, RGFX_OP_RENDER_SET_MESH_BUFFERS, buffers, offsets, range);
 }
 - (void)setMeshBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	if (!_meshes) {
-		RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(true);
 	__unsafe_unretained id<MTLBuffer> buffer = nil;
 	uint64_t offset = 0;
 	if (rgfxPutBytes(_uploads.get(), _uploadCursor, bytes, length, &buffer, &offset))
@@ -5527,101 +6149,49 @@ RGFX_LOG_UNRECOGNIZED
 }
 - (void)setMeshSamplerState:(nullable id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
-	if (!_meshes) {
-		if (sampler != nil)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	RgfxSamplerBinding e = {};
-	e.sampler_obj_id = rgfxNamed(_enc, sampler);
-	_enc->renderSetMeshSamplerStates(index, &e, 1);
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(sampler != nil);
+	rgfxSetSampler(_enc, RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES, sampler, index);
 }
 - (void)setMeshSamplerState:(nullable id<MTLSamplerState>)sampler
                   lodMinClamp:(float)lodMinClamp
                   lodMaxClamp:(float)lodMaxClamp
                       atIndex:(NSUInteger)index
 {
-	if (!_meshes) {
-		if (sampler != nil)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	RgfxSamplerLodBinding e = {};
-	e.sampler_obj_id = rgfxNamed(_enc, sampler);
-	std::memcpy(&e.lod_min_clamp_bits, &lodMinClamp, 4);
-	std::memcpy(&e.lod_max_clamp_bits, &lodMaxClamp, 4);
-	_enc->renderSetMeshSamplerStatesLodClamps(index, &e, 1);
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(sampler != nil);
+	rgfxSetClampedSampler(_enc, RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES_LOD_CLAMPS, sampler,
+	                      lodMinClamp, lodMaxClamp, index);
 }
 - (void)setMeshSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])samplers
                   lodMinClamps:(const float[__nonnull])lodMinClamps
                   lodMaxClamps:(const float[__nonnull])lodMaxClamps
                      withRange:(NSRange)range
 {
-	if (!_meshes) {
-		if (range.length != 0)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	std::vector<RgfxSamplerLodBinding> b(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		b[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
-		std::memcpy(&b[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
-		std::memcpy(&b[i].lod_max_clamp_bits, &lodMaxClamps[i], 4);
-	}
-	_enc->renderSetMeshSamplerStatesLodClamps(range.location, b.empty() ? nullptr : b.data(),
-	                                          static_cast<uint32_t>(range.length));
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(range.length != 0);
+	rgfxSetClampedSamplers(_enc, RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES_LOD_CLAMPS, samplers,
+	                       lodMinClamps, lodMaxClamps, range);
 }
 - (void)setMeshSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])samplers
                      withRange:(NSRange)range
 {
-	if (!_meshes) {
-		if (range.length != 0)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	std::vector<RgfxSamplerBinding> b(range.length);
-	for (NSUInteger i = 0; i < range.length; i++)
-		b[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
-	_enc->renderSetMeshSamplerStates(range.location, b.empty() ? nullptr : b.data(),
-	                                 static_cast<uint32_t>(range.length));
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(range.length != 0);
+	rgfxSetSamplers(_enc, RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES, samplers, range);
 }
 - (void)setMeshTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
-	if (!_meshes) {
-		if (texture != nil)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	bool overSurface = false;
-	RgfxTextureBinding e = {};
-	e.texture_obj_id = rgfxBinds(_enc, texture, &overSurface);
-	_meshSurfaces.bind(index, texture, overSurface);
-	_enc->renderSetMeshTextures(index, &e, 1);
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(texture != nil);
+	rgfxSetTexture(_enc, RGFX_OP_RENDER_SET_MESH_TEXTURES, &_meshSurfaces, texture, index);
 }
 - (void)setMeshTextures:(const id<MTLTexture> __nullable[__nonnull])textures withRange:(NSRange)range
 {
-	if (!_meshes) {
-		if (range.length != 0)
-			RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	std::vector<RgfxTextureBinding> t(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		bool overSurface = false;
-		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
-		_meshSurfaces.bind(range.location + i, textures[i], overSurface);
-	}
-	_enc->renderSetMeshTextures(range.location, t.empty() ? nullptr : t.data(),
-	                            static_cast<uint32_t>(range.length));
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(range.length != 0);
+	rgfxSetTextures(_enc, RGFX_OP_RENDER_SET_MESH_TEXTURES, &_meshSurfaces, textures, range);
 }
 
 - (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	if (!_meshes) {
-		RGFX_UNSUPPORTED(kNoMeshes);
-		return;
-	}
-	_enc->renderSetObjectThreadgroupMemoryLength(length, index);
+	RGFX_UNSUPPORTED_WITHOUT_MESHES(true);
+	_enc->put(RGFX_OP_RENDER_SET_OBJECT_THREADGROUP_MEMORY_LENGTH,
+	          RgfxOpSetThreadgroupLength{.length = length, .index = index});
 }
 
 - (void)rgfxSetMeshPipelines:(BOOL)meshes
@@ -5629,8 +6199,9 @@ RGFX_LOG_UNRECOGNIZED
 	_meshes = meshes;
 }
 
-// Ray tracing and function tables: the device makes no acceleration structure, intersection
-// or visible function table, so only nil reaches these.
+// Ray tracing and function tables: the device makes no acceleration structure or intersection
+// function table, so only nil reaches those, and carries no visible function table for a render
+// stage (a compute pipeline's are RgfxFunctionTable.h's).
 - (void)setVertexAccelerationStructure:(nullable id<MTLAccelerationStructure>)accelerationStructure
                        atBufferIndex:(NSUInteger)bufferIndex
 {
@@ -5808,32 +6379,14 @@ RGFX_LOG_UNRECOGNIZED
 
 // NO, as Metal's IOAccel encoder answers (MTLIOAccelRenderCommandEncoder, macOS
 // 27.0.1).
-- (BOOL)isMemorylessRender
-{
-	return NO;
-}
+RGFX_ANSWERS(BOOL, isMemorylessRender, NO)
 
-// Ends the encoding and answers no program address table, as Metal's base encoder does (read
-// from code, _MTLCommandEncoder, macOS 27.0.1).
-- (nullable id)endEncodingAndRetrieveProgramAddressTable
-{
-	[self endEncoding];
-	return nil;
-}
-
-// Metal's base encoder raises an unrecognized selector for these (it sends itself
+// Metal's base encoder raises an unrecognized selector for this (it sends itself
 // doesNotRecognizeSelector:; _MTLCommandEncoder and MTLIOAccelRenderCommandEncoder,
 // macOS 27.0.1), and so does this.
 - (void)setToolsDispatchBufferSPI:(NSUInteger)buffer
                           atIndex:(NSUInteger)index
                            stages:(NSUInteger)stages
-{
-	(void)buffer;
-	(void)index;
-	(void)stages;
-	[self doesNotRecognizeSelector:_cmd];
-}
-- (void)insertSplit
 {
 	[self doesNotRecognizeSelector:_cmd];
 }
@@ -5842,8 +6395,6 @@ RGFX_LOG_UNRECOGNIZED
 // wire, so it is refused, and the draws amplify as that set them.
 - (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value
 {
-	(void)mode;
-	(void)value;
 	RGFX_UNSUPPORTED("a vertex amplification mode");
 }
 
@@ -5851,7 +6402,6 @@ RGFX_LOG_UNRECOGNIZED
 // the pass to the host whole, so it reports no split and never calls one.
 - (void)addSplitHandler:(void (^)(void))handler
 {
-	(void)handler;
 }
 
 // --- what QuartzCore, SkyLight and MPS send a render encoder beyond its protocol -----
@@ -5880,23 +6430,28 @@ RGFX_LOG_UNRECOGNIZED
 // encoder answers it (measured, macOS 26.7.1; the AMD Radeon Pro 5300M's answers neither this nor
 // setProvokingVertexMode:). Enabled, a strip drawn after it restarts at `index` alone, 16- and
 // 32-bit alike, and draws its index type's all-ones index as a vertex; not enabled, at that
-// all-ones index again, as with no call, whatever `index` is. The host draws the index the op
-// carries in either case, so a call that is not enabled carries the all-ones index, and only where
-// an enabled one came before it. The GL renderer sends this before its draws, not enabled on the
-// 630 whatever GL's restart state, and restarts GL's strips itself; where an encoder answers
-// neither, it writes "setPrimitiveRestartEnabled:index: unsupported!" to stderr once a process.
+// all-ones index again, as with no call, whatever `index` is. The GL renderer sends this before
+// its draws. With the settings the 630 is given it is not enabled whatever GL's restart state, and
+// the renderer restarts GL's strips itself; where an encoder answers neither, it writes
+// "setPrimitiveRestartEnabled:index: unsupported!" to stderr once a process.
+//
+// An odd behaviour: in a pass in OpenGL's mode (openGLPass, above), which the GL renderer sets on
+// each of its passes, a restart is OpenGL's, as the M3 Max's encoder has it (measured, macOS
+// 27.0.1): an enabled one is of lists too, which the host draws (RGFX_PASS_FLAG_OPENGL_MODE), and
+// one that is not enabled is off, so the all-ones index is a vertex. Held by
+// test_restart_in_opengl_pass (tests/protocol_tests.mm) and by gl_cases' restart-list and
+// restart-off.
+//
+// A call that leaves the encoder's restart as it is posts nothing.
 - (void)setPrimitiveRestartEnabled:(BOOL)enabled index:(NSUInteger)index
 {
-	if (enabled) {
-		if (_restartSet && _restartIndex == index)
-			return;
-		_enc->renderSetPrimitiveRestartEnabled(index, true);
-		_restartSet = YES;
-		_restartIndex = index;
-	} else if (_restartSet) {
-		_enc->renderSetPrimitiveRestartEnabled(kRgfxRestartAtAllOnes, false);
-		_restartSet = NO;
-	}
+	if (!enabled)
+		index = _openGLPass ? kRgfxRestartNever : kRgfxRestartAtAllOnes;
+	if (_restartEnabled == !!enabled && _restartIndex == index)
+		return;
+	_enc->renderSetPrimitiveRestartEnabled(index, enabled);
+	_restartEnabled = !!enabled;
+	_restartIndex = index;
 }
 
 // The vertex a primitive's flat inputs come from, which the host's encoder draws: mode 0 the
@@ -5904,7 +6459,7 @@ RGFX_LOG_UNRECOGNIZED
 // line's second), as the Intel UHD 630's encoder answers it (measured, macOS 26.7.1).
 - (void)setProvokingVertexMode:(NSUInteger)mode
 {
-	_enc->renderSetProvokingVertexMode(mode);
+	_enc->put(RGFX_OP_RENDER_SET_PROVOKING_VERTEX_MODE, RgfxOpSetMode{.mode = mode});
 }
 
 // A tile dispatch over part of the tiles. The wire has its op
@@ -5913,8 +6468,6 @@ RGFX_LOG_UNRECOGNIZED
 // the bundle refuses it and sends nothing.
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile inRegion:(MTLRegion)region
 {
-	(void)threadsPerTile;
-	(void)region;
 	RGFX_UNSUPPORTED("tile dispatches over a region");
 }
 
@@ -5954,30 +6507,12 @@ RGFX_LOG_UNRECOGNIZED
 // =============================================================================
 
 @implementation RgfxComputeCommandEncoder {
-	RgfxEncoder *_enc;
-	__weak id<MTLDevice> _device;
-	// Its command buffer, held from the encoder's making until its endEncoding, as Metal's encoders
-	// hold theirs (measured on the M3 Max, an AMD 5300M and an Intel 630): `_enc` is the buffer's.
-	// `_commandBuffer` answers commandBuffer, nil once an ended encoder's buffer is gone.
-	__weak id<MTLCommandBuffer> _commandBuffer;
-	id<MTLCommandBuffer> _commandBufferHold;
-	uint64_t _traceId;
-	NSString *_encLabel;
 	std::shared_ptr<RgfxUploadArena> _uploads; // the command buffer's, for inline bytes
 	RgfxUploadCursor _uploadCursor;             // the run of it this encoder fills
 	MTLDispatchType _dispatchType;              // the pass's; Serial, Metal's default, unless set
-	RgfxBarrierSlot _barrier;                   // its queue barrier fence (QUEUE BARRIERS)
-	BOOL _barrierWaited;
 	RgfxSurfaceBindings _surfaces;              // the textures over IOSurfaces bound
 	id _pipeline;                                // the last pipeline set, whose arguments are _air
 	std::shared_ptr<const RgfxAirFunction> _air; // the pipeline's function's arguments
-}
-
-- (void)rgfxSetBarrierSlot:(const RgfxBarrierSlot &)slot
-{
-	_barrier = slot;
-	if (slot.waitOwn && slot.fences[slot.slot] != 0)
-		_enc->computeWaitForFence(slot.fences[slot.slot]);
 }
 
 - (void)rgfxSetUploads:(std::shared_ptr<RgfxUploadArena>)uploads
@@ -5990,86 +6525,28 @@ RGFX_LOG_UNRECOGNIZED
 	_dispatchType = dispatchType;
 }
 
-- (MTLDispatchType)dispatchType
+RGFX_ANSWERS(MTLDispatchType, dispatchType, _dispatchType)
+
+- (void)rgfxEndUploads
 {
-	return _dispatchType;
+	_uploads->release(_uploadCursor);
 }
 
-- (instancetype)initWithEncoder:(RgfxEncoder *)enc device:(id<MTLDevice>)device
+- (void)rgfxGoesOnIn:(RgfxEncoder *)enc uploads:(const std::shared_ptr<RgfxUploadArena> &)uploads
 {
-	self = [super init];
-	if (self) {
-		_enc = enc;
-		_device = device;
-		_traceId = RgfxNextTraceObjectId();
-	}
-	return self;
+	_enc = enc;
+	_uploads = uploads;
 }
 
-- (void)rgfxSetCommandBuffer:(id<MTLCommandBuffer>)commandBuffer
-{
-	_commandBuffer = commandBuffer;
-	_commandBufferHold = commandBuffer;
-}
-
-// An encoder let go without its end ends the process with Metal's words, as the render encoder's
-// dealloc says.
-- (void)dealloc
-{
-	if (_commandBufferHold != nil)
-		RgfxMetalAssertionFailed("-[_MTLCommandEncoder dealloc]",
-		                         @"Command encoder released without endEncoding");
-}
-
-// The command buffer that made the encoder, as Metal's encoders answer it (SPI, sent by MPS and
-// SkyLight). A parallel pass's sub-encoder answers its pass's buffer: Metal's answers a buffer of
-// its own on the same queue (measured on the M3 Max), which the bundle does not make.
-- (id<MTLCommandBuffer>)commandBuffer
-{
-	return _commandBuffer;
-}
-
-// The encoder's trace id (RgfxInterop.h).
-- (uint64_t)globalTraceObjectID
-{
-	return _traceId;
-}
-
-RGFX_LOG_UNRECOGNIZED
-
-- (id<MTLDevice>)device
-{
-	return _device;
-}
-- (NSString *)label
-{
-	return _encLabel;
-}
-- (void)setLabel:(NSString *)label
-{
-	_encLabel = [label copy];
-}
-- (void)insertDebugSignpost:(NSString *)string
-{
-	(void)string;
-}
-- (void)pushDebugGroup:(NSString *)string
-{
-	(void)string;
-}
-- (void)popDebugGroup
-{
-}
 - (void)endEncoding
 {
-	if (_barrier.fences[_barrier.slot] != 0)
-		_enc->computeUpdateFence(_barrier.fences[_barrier.slot]);
 	_enc->endEncoder();
 	_surfaces.clear();
 	// What is left of its run of the inline bytes' chunk, for the buffer's next encoder.
 	if (_uploads != nullptr)
 		_uploads->release(_uploadCursor);
 	// Last: the buffer may go with it, and its RgfxEncoder with it.
+	_commandBuffer = nil;
 	_commandBufferHold = nil;
 }
 
@@ -6077,175 +6554,161 @@ RGFX_LOG_UNRECOGNIZED
 {
 	if (state != _pipeline) {
 		_pipeline = state;
+		rgfxNoteCompile(_enc, state);
 		_air = [(id)state isKindOfClass:[RgfxComputePipelineState class]]
 		           ? [(RgfxComputePipelineState *)state rgfxAirFunction]
 		           : nullptr;
 		_surfaces.pipelineChanged();
 	}
-	_enc->computeSetComputePipelineState(rgfxNamed(_enc, state));
+	_enc->put(RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE,
+	          RgfxOpSetPipelineState{.pipeline_obj_id = rgfxNamed(_enc, state)});
 }
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	RgfxComputeBufferBinding e = {};
-	e.buffer_obj_id = rgfxBinds(_enc, buffer);
-	e.offset = offset;
-	_enc->computeSetBuffers(index, &e, 1);
+	rgfxSetBuffer(_enc, RGFX_OP_COMPUTE_SET_BUFFERS, buffer, offset, index);
 }
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	_enc->computeSetBufferOffset(offset, index);
+	_enc->put(RGFX_OP_COMPUTE_SET_BUFFER_OFFSET,
+	          RgfxOpSetBufferOffset{.offset = offset, .index = index});
 }
 - (void)setBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
            offsets:(const NSUInteger *)offsets
          withRange:(NSRange)range
 {
-	std::vector<RgfxComputeBufferBinding> b(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
-		b[i].offset = offsets[i];
-	}
-	_enc->computeSetBuffers(range.location, b.empty() ? nullptr : b.data(),
-	                        static_cast<uint32_t>(range.length));
+	rgfxSetBuffers(_enc, RGFX_OP_COMPUTE_SET_BUFFERS, buffers, offsets, range);
 }
 - (void)setBuffer:(id<MTLBuffer>)buffer
           offset:(NSUInteger)offset
  attributeStride:(NSUInteger)stride
          atIndex:(NSUInteger)index
 {
-	RgfxComputeBufferStrideBinding e = {};
+	RgfxBufferStrideBinding e = {};
 	e.buffer_obj_id = rgfxBinds(_enc, buffer);
 	e.offset = offset;
 	e.stride = stride;
-	_enc->computeSetBuffersAttributeStrides(index, &e, 1);
+	_enc->setBindings(RGFX_OP_COMPUTE_SET_BUFFERS_ATTRIBUTE_STRIDES, index, &e, 1);
 }
 - (void)setBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
            offsets:(const NSUInteger *)offsets
   attributeStrides:(const NSUInteger *)strides
          withRange:(NSRange)range
 {
-	std::vector<RgfxComputeBufferStrideBinding> b(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
-		b[i].offset = offsets[i];
-		b[i].stride = strides[i];
-	}
-	_enc->computeSetBuffersAttributeStrides(range.location, b.empty() ? nullptr : b.data(),
-	                                        static_cast<uint32_t>(range.length));
+	rgfxSetStridedBuffers(_enc, RGFX_OP_COMPUTE_SET_BUFFERS_ATTRIBUTE_STRIDES, buffers, offsets,
+	                      strides, range);
 }
 - (void)setBufferOffset:(NSUInteger)offset
         attributeStride:(NSUInteger)stride
                 atIndex:(NSUInteger)index
 {
-	_enc->computeSetBufferOffsetAttributeStride(offset, stride, index);
+	_enc->put(RGFX_OP_COMPUTE_SET_BUFFER_OFFSET_ATTRIBUTE_STRIDE,
+	          RgfxOpSetBufferOffsetStride{.offset = offset, .stride = stride, .index = index});
 }
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
 	bool overSurface = false;
 	const uint64_t obj = rgfxBinds(_enc, texture, &overSurface);
 	_surfaces.bind(index, texture, overSurface);
-	_enc->computeSetTexture(obj, index);
+	_enc->put(RGFX_OP_COMPUTE_SET_TEXTURE, RgfxOpSetTexture{.texture_obj_id = obj, .index = index});
 }
 - (void)setTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
 {
-	std::vector<RgfxComputeTextureBinding> t(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		bool overSurface = false;
-		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
-		_surfaces.bind(range.location + i, textures[i], overSurface);
-	}
-	_enc->computeSetTextures(range.location, t.empty() ? nullptr : t.data(),
-	                         static_cast<uint32_t>(range.length));
+	rgfxSetTextures(_enc, RGFX_OP_COMPUTE_SET_TEXTURES, &_surfaces, textures, range);
 }
 - (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
-	RgfxComputeSamplerBinding e = {};
-	e.sampler_obj_id = rgfxNamed(_enc, sampler);
-	_enc->computeSetSamplerStates(index, &e, 1);
+	rgfxSetSampler(_enc, RGFX_OP_COMPUTE_SET_SAMPLER_STATES, sampler, index);
 }
 - (void)setSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range
 {
-	std::vector<RgfxComputeSamplerBinding> s(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
-	}
-	_enc->computeSetSamplerStates(range.location, s.empty() ? nullptr : s.data(),
-	                              static_cast<uint32_t>(range.length));
+	rgfxSetSamplers(_enc, RGFX_OP_COMPUTE_SET_SAMPLER_STATES, samplers, range);
 }
 - (void)setSamplerState:(id<MTLSamplerState>)sampler
             lodMinClamp:(float)lodMinClamp
             lodMaxClamp:(float)lodMaxClamp
                 atIndex:(NSUInteger)index
 {
-	RgfxComputeSamplerLodBinding e = {};
-	e.sampler_obj_id = rgfxNamed(_enc, sampler);
-	std::memcpy(&e.lod_min_clamp_bits, &lodMinClamp, 4);
-	std::memcpy(&e.lod_max_clamp_bits, &lodMaxClamp, 4);
-	_enc->computeSetSamplerStatesLodClamps(index, &e, 1);
+	rgfxSetClampedSampler(_enc, RGFX_OP_COMPUTE_SET_SAMPLER_STATES_LOD_CLAMPS, sampler, lodMinClamp,
+	                      lodMaxClamp, index);
 }
 - (void)setSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
             lodMinClamps:(const float *)lodMinClamps
             lodMaxClamps:(const float *)lodMaxClamps
                withRange:(NSRange)range
 {
-	std::vector<RgfxComputeSamplerLodBinding> s(range.length);
-	for (NSUInteger i = 0; i < range.length; i++) {
-		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
-		std::memcpy(&s[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
-		std::memcpy(&s[i].lod_max_clamp_bits, &lodMaxClamps[i], 4);
-	}
-	_enc->computeSetSamplerStatesLodClamps(range.location, s.empty() ? nullptr : s.data(),
-	                                       static_cast<uint32_t>(range.length));
+	rgfxSetClampedSamplers(_enc, RGFX_OP_COMPUTE_SET_SAMPLER_STATES_LOD_CLAMPS, samplers,
+	                       lodMinClamps, lodMaxClamps, range);
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	_enc->computeSetThreadgroupMemoryLength(length, index);
+	_enc->put(RGFX_OP_COMPUTE_SET_THREADGROUP_MEMORY_LENGTH,
+	          RgfxOpSetThreadgroupLength{.length = length, .index = index});
 }
 - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height
 {
-	_enc->computeSetImageblockWidth(width, height);
+	_enc->put(RGFX_OP_COMPUTE_SET_IMAGEBLOCK_WIDTH,
+	          RgfxComputeOpSetImageblockWidth{.width = width, .height = height});
 }
 - (void)setStageInRegion:(MTLRegion)region
 {
-	_enc->computeSetStageInRegion(region.origin.x, region.origin.y, region.origin.z,
-	                              region.size.width, region.size.height, region.size.depth);
+	_enc->put(RGFX_OP_COMPUTE_SET_STAGE_IN_REGION,
+	          RgfxComputeOpSetStageInRegion{.origin_x = region.origin.x,
+	                                        .origin_y = region.origin.y,
+	                                        .origin_z = region.origin.z, .width = region.size.width,
+	                                        .height = region.size.height,
+	                                        .depth = region.size.depth});
 }
 - (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
                       indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
-	_enc->computeSetStageInRegionIndirect(rgfxReads(_enc, indirectBuffer), indirectBufferOffset);
+	_enc->put(RGFX_OP_COMPUTE_SET_STAGE_IN_REGION_INDIRECT,
+	          RgfxComputeOpSetStageInRegionIndirect{
+	              .indirect_buffer_obj_id = rgfxReads(_enc, indirectBuffer),
+	              .indirect_buffer_offset = indirectBufferOffset});
 }
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
        threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
 {
 	_surfaces.noteWrites(_enc, _air.get());
-	_enc->computeDispatchThreadgroups(threadgroupsPerGrid.width, threadgroupsPerGrid.height,
-	                                  threadgroupsPerGrid.depth, threadsPerThreadgroup.width,
-	                                  threadsPerThreadgroup.height, threadsPerThreadgroup.depth);
+	_enc->put(RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS,
+	          RgfxComputeOpDispatchThreadgroups{.threadgroups_width = threadgroupsPerGrid.width,
+	                                            .threadgroups_height = threadgroupsPerGrid.height,
+	                                            .threadgroups_depth = threadgroupsPerGrid.depth,
+	                                            .threads_width = threadsPerThreadgroup.width,
+	                                            .threads_height = threadsPerThreadgroup.height,
+	                                            .threads_depth = threadsPerThreadgroup.depth});
 }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
                           indirectBufferOffset:(NSUInteger)indirectBufferOffset
                          threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
 {
 	_surfaces.noteWrites(_enc, _air.get());
-	_enc->computeDispatchThreadgroupsIndirect(rgfxReads(_enc, indirectBuffer), indirectBufferOffset,
-	                                          threadsPerThreadgroup.width,
-	                                          threadsPerThreadgroup.height,
-	                                          threadsPerThreadgroup.depth);
+	_enc->put(RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS_INDIRECT,
+	          RgfxComputeOpDispatchThreadgroupsIndirect{
+	              .indirect_buffer_obj_id = rgfxReads(_enc, indirectBuffer),
+	              .indirect_buffer_offset = indirectBufferOffset,
+	              .threads_width = threadsPerThreadgroup.width,
+	              .threads_height = threadsPerThreadgroup.height,
+	              .threads_depth = threadsPerThreadgroup.depth});
 }
 - (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
 {
 	_surfaces.noteWrites(_enc, _air.get());
-	_enc->computeDispatchThreads(threadsPerGrid.width, threadsPerGrid.height, threadsPerGrid.depth,
-	                             threadsPerThreadgroup.width, threadsPerThreadgroup.height,
-	                             threadsPerThreadgroup.depth);
+	_enc->put(RGFX_OP_COMPUTE_DISPATCH_THREADS,
+	          RgfxComputeOpDispatchThreads{.grid_width = threadsPerGrid.width,
+	                                       .grid_height = threadsPerGrid.height,
+	                                       .grid_depth = threadsPerGrid.depth,
+	                                       .threads_width = threadsPerThreadgroup.width,
+	                                       .threads_height = threadsPerThreadgroup.height,
+	                                       .threads_depth = threadsPerThreadgroup.depth});
 }
 - (void)updateFence:(id<MTLFence>)fence
 {
-	_enc->computeUpdateFence(rgfxNamed(_enc, fence));
+	_enc->put(RGFX_OP_COMPUTE_UPDATE_FENCE, RgfxOpFence{.fence_obj_id = rgfxNamed(_enc, fence)});
 }
 - (void)waitForFence:(id<MTLFence>)fence
 {
-	_enc->computeWaitForFence(rgfxNamed(_enc, fence));
+	_enc->put(RGFX_OP_COMPUTE_WAIT_FOR_FENCE, RgfxOpFence{.fence_obj_id = rgfxNamed(_enc, fence)});
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
 {
@@ -6270,13 +6733,13 @@ RGFX_LOG_UNRECOGNIZED
 }
 - (void)useHeap:(id<MTLHeap>)heap
 {
-	RgfxComputeHeapBinding e = {};
+	RgfxHeapBinding e = {};
 	e.heap_obj_id = rgfxNamed(_enc, heap);
 	_enc->computeUseHeaps(&e, 1);
 }
 - (void)useHeaps:(const id<MTLHeap> __nonnull[__nonnull])heaps count:(NSUInteger)count
 {
-	std::vector<RgfxComputeHeapBinding> h(count);
+	std::vector<RgfxHeapBinding> h(count);
 	for (NSUInteger i = 0; i < count; i++) {
 		h[i].heap_obj_id = rgfxNamed(_enc, heaps[i]);
 	}
@@ -6284,7 +6747,8 @@ RGFX_LOG_UNRECOGNIZED
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope
 {
-	_enc->computeMemoryBarrierScope(static_cast<uint64_t>(scope));
+	_enc->put(RGFX_OP_COMPUTE_MEMORY_BARRIER_SCOPE,
+	          RgfxComputeOpMemoryBarrierScope{.scope = static_cast<uint64_t>(scope)});
 }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __nonnull[__nonnull])resources
                              count:(NSUInteger)count
@@ -6302,15 +6766,24 @@ RGFX_LOG_UNRECOGNIZED
                       withRange:(NSRange)executionRange
 {
 	executionRange = RgfxIcbClamp(indirectCommandBuffer, executionRange);
-	_enc->computeExecuteCommandsInBuffer(rgfxNamed(_enc, indirectCommandBuffer), executionRange.location,
-	                                     executionRange.length);
+	_surfaces.noteIndirectWrites(_enc);
+	_enc->noteCompile(nullptr);
+	_enc->put(RGFX_OP_COMPUTE_EXECUTE_COMMANDS_IN_BUFFER,
+	          RgfxComputeOpExecuteCommandsInBuffer{
+	              .indirect_command_buffer_obj_id = rgfxNamed(_enc, indirectCommandBuffer),
+	              .location = executionRange.location, .length = executionRange.length});
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuffer
                  indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
            indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
-	_enc->computeExecuteCommandsIndirect(rgfxNamed(_enc, indirectCommandbuffer), rgfxReads(_enc, indirectRangeBuffer),
-	                                     indirectBufferOffset);
+	_surfaces.noteIndirectWrites(_enc);
+	_enc->noteCompile(nullptr);
+	_enc->put(RGFX_OP_COMPUTE_EXECUTE_COMMANDS_INDIRECT,
+	          RgfxComputeOpExecuteCommandsIndirect{
+	              .indirect_commandbuffer_obj_id = rgfxNamed(_enc, indirectCommandbuffer),
+	              .indirect_range_buffer_obj_id = rgfxReads(_enc, indirectRangeBuffer),
+	              .indirect_buffer_offset = indirectBufferOffset});
 }
 
 // --- inline bytes ------------------------------------------------------------
@@ -6321,10 +6794,7 @@ RGFX_LOG_UNRECOGNIZED
 	__unsafe_unretained id<MTLBuffer> buffer = nil;
 	uint64_t offset = 0;
 	if (rgfxPutBytes(_uploads.get(), _uploadCursor, bytes, length, &buffer, &offset)) {
-		RgfxComputeBufferBinding e = {};
-		e.buffer_obj_id = rgfxBinds(_enc, buffer);
-		e.offset = offset;
-		_enc->computeSetBuffers(index, &e, 1);
+		rgfxSetBuffer(_enc, RGFX_OP_COMPUTE_SET_BUFFERS, buffer, offset, index);
 	}
 }
 - (void)setBytes:(const void *)bytes
@@ -6369,7 +6839,9 @@ RGFX_LOG_UNRECOGNIZED
 - (void)setVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)visibleFunctionTable
                   atBufferIndex:(NSUInteger)bufferIndex
 {
-	_enc->computeSetVisibleFunctionTable(rgfxNamed(_enc, visibleFunctionTable), bufferIndex);
+	_enc->put(RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLE,
+	          RgfxComputeOpSetVisibleFunctionTable{
+	              .table_obj_id = rgfxNamed(_enc, visibleFunctionTable), .index = bufferIndex});
 }
 - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable[__nonnull])visibleFunctionTables
                  withBufferRange:(NSRange)range
@@ -6379,28 +6851,14 @@ RGFX_LOG_UNRECOGNIZED
 	std::vector<RgfxComputeVisibleFunctionTableBinding> t(range.length);
 	for (NSUInteger i = 0; i < range.length; i++)
 		t[i].table_obj_id = rgfxNamed(_enc, visibleFunctionTables[i]);
-	_enc->computeSetVisibleFunctionTables(range.location, t.data(),
-	                                      static_cast<uint32_t>(range.length));
+	_enc->setBindings(RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLES, range.location, t.data(),
+	                  static_cast<uint32_t>(range.length));
 }
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
                  atSampleIndex:(NSUInteger)sampleIndex
                    withBarrier:(BOOL)barrier
 {
 	RGFX_UNSUPPORTED("counter sampling");
-}
-// The op at each call where the queue's barriers are their op; else waits for every encoder made
-// before this one on the queue (QUEUE BARRIERS).
-- (void)barrierAfterQueueStages:(MTLStages)afterQueueStages beforeStages:(MTLStages)beforeStages
-{
-	if (_barrier.op) {
-		_enc->queueBarrier(static_cast<uint64_t>(afterQueueStages),
-		                   static_cast<uint64_t>(beforeStages));
-		return;
-	}
-	if (_barrierWaited)
-		return;
-	_barrierWaited = YES;
-	rgfxWaitForEarlierEncoders(_barrier, [&](RgfxObjId fence) { _enc->computeWaitForFence(fence); });
 }
 
 // --- what MPS sends a compute encoder beyond its protocol ----------------------------
@@ -6439,19 +6897,12 @@ RGFX_LOG_UNRECOGNIZED
               comparison:(MTLCompareFunction)comparison
           referenceValue:(uint32_t)referenceValue
 {
-	(void)buffer;
-	(void)offset;
-	(void)comparison;
-	(void)referenceValue;
 	RGFX_UNSUPPORTED("GPU-side loops (the host's runtime has no command predication)");
 }
 
 // Metal answers YES closing a loop encodeStartWhile: opened, and NO with none open; no loop is
 // ever open here.
-- (BOOL)encodeEndWhile
-{
-	return NO;
-}
+RGFX_ANSWERS(BOOL, encodeEndWhile, NO)
 
 // --- MTLComputeCommandEncoderSPI ----------------------------------------------------------
 // The members of Metal's compute-encoder SPI that the AMD 5300M's and the Intel 630's encoders
@@ -6467,10 +6918,6 @@ RGFX_LOG_UNRECOGNIZED
             comparison:(MTLCompareFunction)comparison
         referenceValue:(uint32_t)referenceValue
 {
-	(void)buffer;
-	(void)offset;
-	(void)comparison;
-	(void)referenceValue;
 	RGFX_UNSUPPORTED("GPU-side conditionals (the host's runtime has no command predication)");
 }
 - (void)encodeStartElse
@@ -6486,29 +6933,20 @@ RGFX_LOG_UNRECOGNIZED
               comparison:(MTLCompareFunction)comparison
           referenceValue:(uint32_t)referenceValue
 {
-	(void)buffer;
-	(void)offset;
-	(void)comparison;
-	(void)referenceValue;
 	RGFX_UNSUPPORTED("GPU-side loops (the host's runtime has no command predication)");
 	return NO;
 }
 // NO, as for encodeEndWhile: no conditional is ever open here.
-- (BOOL)encodeEndIf
-{
-	return NO;
-}
+RGFX_ANSWERS(BOOL, encodeEndIf, NO)
 
 // How the GPU spreads a dispatch's threadgroups over its cores: Metal's base encoder does
 // nothing with either (_MTLCommandEncoder, macOS 27.0.1), and nor does this; the
 // host's GPU spreads them.
 - (void)setThreadgroupDistributionMode:(NSInteger)mode
 {
-	(void)mode;
 }
 - (void)setThreadgroupDistributionModeWithClusterGroupIndex:(uint32_t)index
 {
-	(void)index;
 }
 
 // Metal's base encoder raises an unrecognized selector for these (it sends itself
@@ -6516,16 +6954,9 @@ RGFX_LOG_UNRECOGNIZED
 // macOS 27.0.1), and so does this.
 - (void)setThreadgroupPackingDisabled:(BOOL)disabled
 {
-	(void)disabled;
 	[self doesNotRecognizeSelector:_cmd];
 }
 - (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index
-{
-	(void)buffer;
-	(void)index;
-	[self doesNotRecognizeSelector:_cmd];
-}
-- (void)insertSplit
 {
 	[self doesNotRecognizeSelector:_cmd];
 }
@@ -6534,14 +6965,6 @@ RGFX_LOG_UNRECOGNIZED
 - (nullable id)newKernelDebugInfo
 {
 	RGFX_UNSUPPORTED("a shader's debug info");
-	return nil;
-}
-
-// Ends the encoding and answers no program address table, as Metal's base encoder does (read
-// from code, _MTLCommandEncoder, macOS 27.0.1).
-- (nullable id)endEncodingAndRetrieveProgramAddressTable
-{
-	[self endEncoding];
 	return nil;
 }
 
@@ -6558,98 +6981,13 @@ struct RgfxTensorSlice {
 	__unsafe_unretained id field_08;
 };
 
-@implementation RgfxBlitCommandEncoder {
-	RgfxEncoder *_enc;
-	__weak id<MTLDevice> _device;
-	// Its command buffer, held from the encoder's making until its endEncoding, as Metal's encoders
-	// hold theirs (measured on the M3 Max, an AMD 5300M and an Intel 630): `_enc` is the buffer's.
-	// `_commandBuffer` answers commandBuffer, nil once an ended encoder's buffer is gone.
-	__weak id<MTLCommandBuffer> _commandBuffer;
-	id<MTLCommandBuffer> _commandBufferHold;
-	uint64_t _traceId;
-	NSString *_encLabel;
-	RgfxBarrierSlot _barrier; // its queue barrier fence (QUEUE BARRIERS)
-	BOOL _barrierWaited;
-}
+@implementation RgfxBlitCommandEncoder
 
-- (void)rgfxSetBarrierSlot:(const RgfxBarrierSlot &)slot
-{
-	_barrier = slot;
-	if (slot.waitOwn && slot.fences[slot.slot] != 0)
-		_enc->blitWaitForFence(slot.fences[slot.slot]);
-}
-
-- (instancetype)initWithEncoder:(RgfxEncoder *)enc device:(id<MTLDevice>)device
-{
-	self = [super init];
-	if (self) {
-		_enc = enc;
-		_device = device;
-		_traceId = RgfxNextTraceObjectId();
-	}
-	return self;
-}
-
-- (void)rgfxSetCommandBuffer:(id<MTLCommandBuffer>)commandBuffer
-{
-	_commandBuffer = commandBuffer;
-	_commandBufferHold = commandBuffer;
-}
-
-// An encoder let go without its end ends the process with Metal's words, as the render encoder's
-// dealloc says.
-- (void)dealloc
-{
-	if (_commandBufferHold != nil)
-		RgfxMetalAssertionFailed("-[_MTLCommandEncoder dealloc]",
-		                         @"Command encoder released without endEncoding");
-}
-
-// The command buffer that made the encoder, as Metal's encoders answer it (SPI, sent by MPS and
-// SkyLight). A parallel pass's sub-encoder answers its pass's buffer: Metal's answers a buffer of
-// its own on the same queue (measured on the M3 Max), which the bundle does not make.
-- (id<MTLCommandBuffer>)commandBuffer
-{
-	return _commandBuffer;
-}
-
-// The encoder's trace id (RgfxInterop.h).
-- (uint64_t)globalTraceObjectID
-{
-	return _traceId;
-}
-
-RGFX_LOG_UNRECOGNIZED
-
-- (id<MTLDevice>)device
-{
-	return _device;
-}
-- (NSString *)label
-{
-	return _encLabel;
-}
-- (void)setLabel:(NSString *)label
-{
-	_encLabel = [label copy];
-}
-- (void)insertDebugSignpost:(NSString *)string
-{
-	(void)string;
-}
-- (void)pushDebugGroup:(NSString *)string
-{
-	(void)string;
-}
-- (void)popDebugGroup
-{
-}
 - (void)endEncoding
 {
-	if (_barrier.fences[_barrier.slot] != 0)
-		_enc->blitUpdateFence(_barrier.fences[_barrier.slot]);
 	_enc->endEncoder();
 	// Last: the buffer may go with it, and its RgfxEncoder with it.
+	_commandBuffer = nil;
 	_commandBufferHold = nil;
 }
 
@@ -6659,8 +6997,12 @@ RGFX_LOG_UNRECOGNIZED
      destinationOffset:(NSUInteger)destinationOffset
                   size:(NSUInteger)size
 {
-	_enc->blitCopyBufferToBuffer(rgfxReads(_enc, sourceBuffer), rgfxWrites(_enc, destinationBuffer), sourceOffset,
-	                             destinationOffset, size);
+	_enc->put(RGFX_OP_BLIT_COPY_BUFFER_TO_BUFFER,
+	          RgfxBlitOpCopyBufferToBuffer{
+	              .source_buffer_obj_id = rgfxReads(_enc, sourceBuffer),
+	              .destination_buffer_obj_id = rgfxWrites(_enc, destinationBuffer),
+	              .source_offset = sourceOffset, .destination_offset = destinationOffset,
+	              .size = size});
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
           sourceOffset:(NSUInteger)sourceOffset
@@ -6673,11 +7015,18 @@ RGFX_LOG_UNRECOGNIZED
      destinationOrigin:(MTLOrigin)destinationOrigin
 {
 	rgfxIOSurfaceNoteWrite(_enc, destinationTexture);
-	_enc->blitCopyBufferToTexture(rgfxReads(_enc, sourceBuffer), rgfxWrites(_enc, destinationTexture), sourceOffset,
-	                              sourceBytesPerRow, sourceBytesPerImage, sourceSize.width,
-	                              sourceSize.height, sourceSize.depth, destinationSlice,
-	                              destinationLevel, destinationOrigin.x, destinationOrigin.y,
-	                              destinationOrigin.z);
+	_enc->put(RGFX_OP_BLIT_COPY_BUFFER_TO_TEXTURE,
+	          RgfxBlitOpCopyBufferToTexture{
+	              .source_buffer_obj_id = rgfxReads(_enc, sourceBuffer),
+	              .destination_texture_obj_id = rgfxWrites(_enc, destinationTexture),
+	              .source_offset = sourceOffset, .source_bytes_per_row = sourceBytesPerRow,
+	              .source_bytes_per_image = sourceBytesPerImage,
+	              .source_size_width = sourceSize.width, .source_size_height = sourceSize.height,
+	              .source_size_depth = sourceSize.depth, .destination_slice = destinationSlice,
+	              .destination_level = destinationLevel,
+	              .destination_origin_x = destinationOrigin.x,
+	              .destination_origin_y = destinationOrigin.y,
+	              .destination_origin_z = destinationOrigin.z});
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
           sourceOffset:(NSUInteger)sourceOffset
@@ -6691,12 +7040,19 @@ RGFX_LOG_UNRECOGNIZED
                options:(MTLBlitOption)options
 {
 	rgfxIOSurfaceNoteWrite(_enc, destinationTexture);
-	_enc->blitCopyBufferToTextureOptions(rgfxReads(_enc, sourceBuffer), rgfxWrites(_enc, destinationTexture),
-	                                     sourceOffset, sourceBytesPerRow, sourceBytesPerImage,
-	                                     sourceSize.width, sourceSize.height, sourceSize.depth,
-	                                     destinationSlice, destinationLevel, destinationOrigin.x,
-	                                     destinationOrigin.y, destinationOrigin.z,
-	                                     static_cast<uint64_t>(options));
+	_enc->put(RGFX_OP_BLIT_COPY_BUFFER_TO_TEXTURE_OPTIONS,
+	          RgfxBlitOpCopyBufferToTextureOptions{
+	              .source_buffer_obj_id = rgfxReads(_enc, sourceBuffer),
+	              .destination_texture_obj_id = rgfxWrites(_enc, destinationTexture),
+	              .source_offset = sourceOffset, .source_bytes_per_row = sourceBytesPerRow,
+	              .source_bytes_per_image = sourceBytesPerImage,
+	              .source_size_width = sourceSize.width, .source_size_height = sourceSize.height,
+	              .source_size_depth = sourceSize.depth, .destination_slice = destinationSlice,
+	              .destination_level = destinationLevel,
+	              .destination_origin_x = destinationOrigin.x,
+	              .destination_origin_y = destinationOrigin.y,
+	              .destination_origin_z = destinationOrigin.z,
+	              .options = static_cast<uint64_t>(options)});
 }
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
             sourceSlice:(NSUInteger)sourceSlice
@@ -6708,11 +7064,17 @@ RGFX_LOG_UNRECOGNIZED
  destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
 destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 {
-	_enc->blitCopyTextureToBuffer(rgfxReads(_enc, sourceTexture), rgfxWrites(_enc, destinationBuffer), sourceSlice,
-	                              sourceLevel, sourceOrigin.x, sourceOrigin.y, sourceOrigin.z,
-	                              sourceSize.width, sourceSize.height, sourceSize.depth,
-	                              destinationOffset, destinationBytesPerRow,
-	                              destinationBytesPerImage);
+	_enc->put(RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER,
+	          RgfxBlitOpCopyTextureToBuffer{
+	              .source_texture_obj_id = rgfxReads(_enc, sourceTexture),
+	              .destination_buffer_obj_id = rgfxWrites(_enc, destinationBuffer),
+	              .source_slice = sourceSlice, .source_level = sourceLevel,
+	              .source_origin_x = sourceOrigin.x, .source_origin_y = sourceOrigin.y,
+	              .source_origin_z = sourceOrigin.z, .source_size_width = sourceSize.width,
+	              .source_size_height = sourceSize.height, .source_size_depth = sourceSize.depth,
+	              .destination_offset = destinationOffset,
+	              .destination_bytes_per_row = destinationBytesPerRow,
+	              .destination_bytes_per_image = destinationBytesPerImage});
 }
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
             sourceSlice:(NSUInteger)sourceSlice
@@ -6725,11 +7087,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                 options:(MTLBlitOption)options
 {
-	_enc->blitCopyTextureToBufferOptions(rgfxReads(_enc, sourceTexture), rgfxWrites(_enc, destinationBuffer),
-	                                     sourceSlice, sourceLevel, sourceOrigin.x, sourceOrigin.y,
-	                                     sourceOrigin.z, sourceSize.width, sourceSize.height,
-	                                     sourceSize.depth, destinationOffset, destinationBytesPerRow,
-	                                     destinationBytesPerImage, static_cast<uint64_t>(options));
+	_enc->put(RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER_OPTIONS,
+	          RgfxBlitOpCopyTextureToBufferOptions{
+	              .source_texture_obj_id = rgfxReads(_enc, sourceTexture),
+	              .destination_buffer_obj_id = rgfxWrites(_enc, destinationBuffer),
+	              .source_slice = sourceSlice, .source_level = sourceLevel,
+	              .source_origin_x = sourceOrigin.x, .source_origin_y = sourceOrigin.y,
+	              .source_origin_z = sourceOrigin.z, .source_size_width = sourceSize.width,
+	              .source_size_height = sourceSize.height, .source_size_depth = sourceSize.depth,
+	              .destination_offset = destinationOffset,
+	              .destination_bytes_per_row = destinationBytesPerRow,
+	              .destination_bytes_per_image = destinationBytesPerImage,
+	              .options = static_cast<uint64_t>(options)});
 }
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
             sourceSlice:(NSUInteger)sourceSlice
@@ -6742,11 +7111,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
       destinationOrigin:(MTLOrigin)destinationOrigin
 {
 	rgfxIOSurfaceNoteWrite(_enc, destinationTexture);
-	_enc->blitCopyTextureRegion(rgfxReads(_enc, sourceTexture), rgfxWrites(_enc, destinationTexture), sourceSlice,
-	                            sourceLevel, sourceOrigin.x, sourceOrigin.y, sourceOrigin.z,
-	                            sourceSize.width, sourceSize.height, sourceSize.depth,
-	                            destinationSlice, destinationLevel, destinationOrigin.x,
-	                            destinationOrigin.y, destinationOrigin.z);
+	_enc->put(RGFX_OP_BLIT_COPY_TEXTURE_REGION,
+	          RgfxBlitOpCopyTextureRegion{
+	              .source_texture_obj_id = rgfxReads(_enc, sourceTexture),
+	              .destination_texture_obj_id = rgfxWrites(_enc, destinationTexture),
+	              .source_slice = sourceSlice, .source_level = sourceLevel,
+	              .source_origin_x = sourceOrigin.x, .source_origin_y = sourceOrigin.y,
+	              .source_origin_z = sourceOrigin.z, .source_size_width = sourceSize.width,
+	              .source_size_height = sourceSize.height, .source_size_depth = sourceSize.depth,
+	              .destination_slice = destinationSlice, .destination_level = destinationLevel,
+	              .destination_origin_x = destinationOrigin.x,
+	              .destination_origin_y = destinationOrigin.y,
+	              .destination_origin_z = destinationOrigin.z});
 }
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
             sourceSlice:(NSUInteger)sourceSlice
@@ -6758,9 +7134,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
              levelCount:(NSUInteger)levelCount
 {
 	rgfxIOSurfaceNoteWrite(_enc, destinationTexture);
-	_enc->blitCopyTextureSlices(rgfxReads(_enc, sourceTexture), rgfxWrites(_enc, destinationTexture), sourceSlice,
-	                            sourceLevel, destinationSlice, destinationLevel, sliceCount,
-	                            levelCount);
+	_enc->put(RGFX_OP_BLIT_COPY_TEXTURE_SLICES,
+	          RgfxBlitOpCopyTextureSlices{
+	              .source_texture_obj_id = rgfxReads(_enc, sourceTexture),
+	              .destination_texture_obj_id = rgfxWrites(_enc, destinationTexture),
+	              .source_slice = sourceSlice, .source_level = sourceLevel,
+	              .destination_slice = destinationSlice, .destination_level = destinationLevel,
+	              .slice_count = sliceCount, .level_count = levelCount});
 }
 // As many whole surfaces as both textures have, as Metal computes them: the level of one
 // texture whose size is the other's first level's lines the two up; then the levels both have
@@ -6787,46 +7167,49 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture
 {
 	rgfxIOSurfaceNoteWrite(_enc, texture);
-	_enc->blitGenerateMipmaps(rgfxWrites(_enc, texture));
+	_enc->put(RGFX_OP_BLIT_GENERATE_MIPMAPS,
+	          RgfxBlitOpGenerateMipmaps{.texture_obj_id = rgfxWrites(_enc, texture)});
 }
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value
 {
-	_enc->blitFillBuffer(rgfxWrites(_enc, buffer), range.location, range.length, value);
+	_enc->put(RGFX_OP_BLIT_FILL_BUFFER,
+	          RgfxBlitOpFillBuffer{.buffer_obj_id = rgfxWrites(_enc, buffer),
+	                               .range_location = range.location, .range_length = range.length,
+	                               .value = value});
 }
 - (void)updateFence:(id<MTLFence>)fence
 {
-	_enc->blitUpdateFence(rgfxNamed(_enc, fence));
+	_enc->put(RGFX_OP_BLIT_UPDATE_FENCE, RgfxOpFence{.fence_obj_id = rgfxNamed(_enc, fence)});
 }
 - (void)waitForFence:(id<MTLFence>)fence
 {
-	_enc->blitWaitForFence(rgfxNamed(_enc, fence));
+	_enc->put(RGFX_OP_BLIT_WAIT_FOR_FENCE, RgfxOpFence{.fence_obj_id = rgfxNamed(_enc, fence)});
 }
+// The host lays a texture out one way, and Metal's optimize changes no texel: nothing is sent.
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture
 {
-	_enc->blitOptimizeForGpu(rgfxNamed(_enc, texture));
 }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture
                                slice:(NSUInteger)slice
                                level:(NSUInteger)level
 {
-	_enc->blitOptimizeForGpuSlice(rgfxNamed(_enc, texture), slice, level);
 }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture
 {
-	_enc->blitOptimizeForCpu(rgfxNamed(_enc, texture));
 }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture
                                slice:(NSUInteger)slice
                                level:(NSUInteger)level
 {
-	_enc->blitOptimizeForCpuSlice(rgfxNamed(_enc, texture), slice, level);
 }
 // Each range within its buffer's commands (RgfxIcbClamp), as the encoders' executes; a copy
 // takes no more commands than the destination has from its index.
 - (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range
 {
 	range = RgfxIcbClamp(buffer, range);
-	_enc->blitResetCommandsInBuffer(rgfxNamed(_enc, buffer), range.location, range.length);
+	_enc->put(RGFX_OP_BLIT_RESET_COMMANDS_IN_BUFFER,
+	          RgfxBlitOpIcbRange{.icb_obj_id = rgfxNamed(_enc, buffer),
+	                             .range_location = range.location, .range_length = range.length});
 }
 - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source
                       sourceRange:(NSRange)sourceRange
@@ -6835,23 +7218,32 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 {
 	sourceRange = RgfxIcbClamp(source, sourceRange);
 	const NSRange into = RgfxIcbClamp(destination, NSMakeRange(destinationIndex, sourceRange.length));
-	_enc->blitCopyIndirectCommandBuffer(rgfxNamed(_enc, source), rgfxNamed(_enc, destination), sourceRange.location,
-	                                    into.length, into.location);
+	_enc->put(RGFX_OP_BLIT_COPY_INDIRECT_COMMAND_BUFFER,
+	          RgfxBlitOpCopyIndirectCommandBuffer{
+	              .source_obj_id = rgfxNamed(_enc, source),
+	              .destination_obj_id = rgfxNamed(_enc, destination),
+	              .source_range_location = sourceRange.location, .source_range_length = into.length,
+	              .destination_index = into.location});
 }
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                             withRange:(NSRange)range
 {
 	range = RgfxIcbClamp(indirectCommandBuffer, range);
-	_enc->blitOptimizeIndirectCommandBuffer(rgfxNamed(_enc, indirectCommandBuffer), range.location,
-	                                        range.length);
+	_enc->put(RGFX_OP_BLIT_OPTIMIZE_INDIRECT_COMMAND_BUFFER,
+	          RgfxBlitOpIcbRange{.icb_obj_id = rgfxNamed(_enc, indirectCommandBuffer),
+	                             .range_location = range.location, .range_length = range.length});
 }
 - (void)synchronizeResource:(id<MTLResource>)resource
 {
-	_enc->blitSynchronizeResource(rgfxWrites(_enc, resource), rgfxResourceKind(resource));
+	_enc->put(RGFX_OP_BLIT_SYNCHRONIZE_RESOURCE,
+	          RgfxBlitOpSynchronizeResource{.resource_obj_id = rgfxWrites(_enc, resource),
+	                                        .resource_kind = rgfxResourceKind(resource)});
 }
 - (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
 {
-	_enc->blitSynchronizeTexture(rgfxWrites(_enc, texture), slice, level);
+	_enc->put(RGFX_OP_BLIT_SYNCHRONIZE_TEXTURE,
+	          RgfxBlitOpSynchronizeTexture{.texture_obj_id = rgfxWrites(_enc, texture),
+	                                       .slice = slice, .level = level});
 }
 
 // --- unsupported: the device answers NO for these features -----------------------
@@ -6890,20 +7282,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 {
 	RGFX_UNSUPPORTED("tensors");
 }
-// The op at each call where the queue's barriers are their op; else waits for every encoder made
-// before this one on the queue (QUEUE BARRIERS).
-- (void)barrierAfterQueueStages:(MTLStages)afterQueueStages beforeStages:(MTLStages)beforeStages
-{
-	if (_barrier.op) {
-		_enc->queueBarrier(static_cast<uint64_t>(afterQueueStages),
-		                   static_cast<uint64_t>(beforeStages));
-		return;
-	}
-	if (_barrierWaited)
-		return;
-	_barrierWaited = YES;
-	rgfxWaitForEarlierEncoders(_barrier, [&](RgfxObjId fence) { _enc->blitWaitForFence(fence); });
-}
 
 // --- MTLBlitCommandEncoderSPI -------------------------------------------------------------
 // The members of Metal's blit-encoder SPI that the AMD 5300M's and the Intel 630's encoders both
@@ -6915,10 +7293,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
               toTensor:(id)destinationTensor
       destinationSlice:(RgfxTensorSlice)destinationSlice
 {
-	(void)sourceTensor;
-	(void)sourceSlice;
-	(void)destinationTensor;
-	(void)destinationSlice;
 	RGFX_UNSUPPORTED("tensors");
 }
 
@@ -6926,25 +7300,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 // doesNotRecognizeSelector:; _MTLCommandEncoder, macOS 27.0.1), and so does this.
 - (void)invalidateCompressedTexture:(id<MTLTexture>)texture
 {
-	(void)texture;
 	[self doesNotRecognizeSelector:_cmd];
 }
 - (void)invalidateCompressedTexture:(id<MTLTexture>)texture
                               slice:(NSUInteger)slice
                               level:(NSUInteger)level
 {
-	(void)texture;
-	(void)slice;
-	(void)level;
 	[self doesNotRecognizeSelector:_cmd];
 }
 - (void)optimizeContentsForTexture:(id<MTLTexture>)texture
                  readAccessPattern:(NSInteger)readAccessPattern
                       readAccessor:(NSInteger)readAccessor
 {
-	(void)texture;
-	(void)readAccessPattern;
-	(void)readAccessor;
 	[self doesNotRecognizeSelector:_cmd];
 }
 - (void)optimizeContentsForTexture:(id<MTLTexture>)texture
@@ -6953,11 +7320,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                              slice:(NSUInteger)slice
                              level:(NSUInteger)level
 {
-	(void)texture;
-	(void)readAccessPattern;
-	(void)readAccessor;
-	(void)slice;
-	(void)level;
 	[self doesNotRecognizeSelector:_cmd];
 }
 // The fills of Metal's IOAccel blit encoder, which both x86 Macs' encoders are
@@ -6967,9 +7329,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 // raises. So do these; the bytes passed on are never read.
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range pattern4:(uint32_t)pattern
 {
-	(void)buffer;
-	(void)range;
-	(void)pattern;
 	[self doesNotRecognizeSelector:_cmd];
 }
 - (void)fillTexture:(id<MTLTexture>)texture
@@ -6979,12 +7338,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
               bytes:(const void *)bytes
              length:(NSUInteger)length
 {
-	(void)texture;
-	(void)level;
-	(void)slice;
-	(void)region;
-	(void)bytes;
-	(void)length;
 	[self doesNotRecognizeSelector:_cmd];
 }
 - (void)fillTexture:(id<MTLTexture>)texture
@@ -7007,22 +7360,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
               color:(MTLClearColor)color
         pixelFormat:(MTLPixelFormat)pixelFormat
 {
-	(void)color;
-	(void)pixelFormat;
 	const uint8_t packed[16] = {};
 	[self fillTexture:texture level:level slice:slice region:region bytes:packed length:sizeof packed];
-}
-- (void)insertSplit
-{
-	[self doesNotRecognizeSelector:_cmd];
-}
-
-// Ends the encoding and answers no program address table, as Metal's base encoder does (read
-// from code, _MTLCommandEncoder, macOS 27.0.1).
-- (nullable id)endEncodingAndRetrieveProgramAddressTable
-{
-	[self endEncoding];
-	return nil;
 }
 
 @end
@@ -7032,20 +7371,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 // =============================================================================
 
 @implementation RgfxParallelRenderCommandEncoder {
-	RgfxEncoder *_enc;
-	__weak id<MTLDevice> _device;
-	// Its command buffer, held from the encoder's making until its endEncoding, as Metal's encoders
-	// hold theirs (measured on the M3 Max, an AMD 5300M and an Intel 630): `_enc` is the buffer's.
-	// `_commandBuffer` answers commandBuffer, nil once an ended encoder's buffer is gone.
-	__weak id<MTLCommandBuffer> _commandBuffer;
-	id<MTLCommandBuffer> _commandBufferHold;
-	uint64_t _traceId;
-	NSString *_encLabel;
 	BOOL _ended;
 	std::shared_ptr<RgfxUploadArena> _uploads; // the command buffer's, for its sub-encoders
 	NSUInteger _tileWidth, _tileHeight;
-	RgfxBarrierSlot _barrier; // the pass's queue barrier fence (QUEUE BARRIERS)
-	BOOL _barrierWaited;
 	MTLRenderPassDescriptor *_pass; // a copy of the pass's descriptor
 	// Its sub-encoders, in the order they were made, which is the order they run in; any
 	// thread may make one.
@@ -7056,13 +7384,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 - (void)rgfxSetPass:(MTLRenderPassDescriptor *)pass
 {
 	_pass = [pass copy];
-}
-
-- (void)rgfxSetBarrierSlot:(const RgfxBarrierSlot &)slot
-{
-	_barrier = slot;
-	if (slot.waitOwn && slot.fences[slot.slot] != 0)
-		_enc->renderWaitForFence(slot.fences[slot.slot], kRgfxBarrierRenderStages);
 }
 
 - (void)rgfxSetUploads:(std::shared_ptr<RgfxUploadArena>)uploads
@@ -7078,61 +7399,19 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 
 - (instancetype)initWithEncoder:(RgfxEncoder *)enc device:(id<MTLDevice>)device
 {
-	self = [super init];
+	self = [super initWithEncoder:enc device:device];
 	if (self) {
-		_enc = enc;
-		_device = device;
-		_traceId = RgfxNextTraceObjectId();
 		_subsLock = OS_UNFAIR_LOCK_INIT;
 		_subs = [NSMutableArray array];
 	}
 	return self;
 }
 
-- (void)rgfxSetCommandBuffer:(id<MTLCommandBuffer>)commandBuffer
+// A pass let go without its end ends no process, unlike the other encoders (what Metal does there
+// is not measured).
+- (void)dealloc
 {
-	_commandBuffer = commandBuffer;
-	_commandBufferHold = commandBuffer;
-}
-
-// The command buffer that made the encoder, as Metal's encoders answer it (SPI, sent by MPS and
-// SkyLight). A parallel pass's sub-encoder answers its pass's buffer: Metal's answers a buffer of
-// its own on the same queue (measured on the M3 Max), which the bundle does not make.
-- (id<MTLCommandBuffer>)commandBuffer
-{
-	return _commandBuffer;
-}
-
-// The encoder's trace id (RgfxInterop.h).
-- (uint64_t)globalTraceObjectID
-{
-	return _traceId;
-}
-
-RGFX_LOG_UNRECOGNIZED
-
-- (id<MTLDevice>)device
-{
-	return _device;
-}
-- (NSString *)label
-{
-	return _encLabel;
-}
-- (void)setLabel:(NSString *)label
-{
-	_encLabel = [label copy];
-}
-- (void)insertDebugSignpost:(NSString *)string
-{
-	(void)string;
-}
-- (void)pushDebugGroup:(NSString *)string
-{
-	(void)string;
-}
-- (void)popDebugGroup
-{
+	_commandBufferHold = nil;
 }
 
 // Sub-encoders of a parallel pass share the one open render pass, and write no framing of their
@@ -7150,7 +7429,7 @@ RGFX_LOG_UNRECOGNIZED
 	[sub rgfxSetCommandBuffer:_commandBuffer];
 	[sub rgfxSetUploads:_uploads];
 	[sub rgfxSetTileWidth:_tileWidth height:_tileHeight];
-	[sub rgfxSetBarrierSlot:_barrier begin:NO];
+	[sub rgfxSetOpenGLPass:openGLPass(_pass)];
 	os_unfair_lock_lock(&_subsLock);
 	[_subs addObject:sub];
 	os_unfair_lock_unlock(&_subsLock);
@@ -7180,57 +7459,14 @@ RGFX_LOG_UNRECOGNIZED
 			_enc->appendSegment(*segment, reset, target);
 			reset = set;
 		}
-		if (_barrier.fences[_barrier.slot] != 0)
-			_enc->renderUpdateFence(_barrier.fences[_barrier.slot], kRgfxBarrierRenderStages);
 		_enc->endEncoder();
 	}
 	// Last: the buffer may go with it, and its RgfxEncoder with it.
+	_commandBuffer = nil;
 	_commandBufferHold = nil;
 }
 
-- (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex
-{
-	_enc->renderSetColorStoreAction(static_cast<uint64_t>(storeAction), colorAttachmentIndex);
-}
-- (void)setDepthStoreAction:(MTLStoreAction)storeAction
-{
-	_enc->renderSetDepthStoreAction(static_cast<uint64_t>(storeAction));
-}
-- (void)setStencilStoreAction:(MTLStoreAction)storeAction
-{
-	_enc->renderSetStencilStoreAction(static_cast<uint64_t>(storeAction));
-}
-- (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
-                           atIndex:(NSUInteger)colorAttachmentIndex
-{
-	_enc->renderSetColorStoreActionOptions(static_cast<uint64_t>(storeActionOptions),
-	                                       colorAttachmentIndex);
-}
-- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
-{
-	_enc->renderSetStencilStoreActionOptions(static_cast<uint64_t>(storeActionOptions));
-}
-- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
-{
-	_enc->renderSetDepthStoreActionOptions(static_cast<uint64_t>(storeActionOptions));
-}
-// The op at each call where the queue's barriers are their op, in the pass's own stream, before
-// every sub-encoder's commands; else waits for every encoder made before this pass on the queue
-// (QUEUE BARRIERS).
-- (void)barrierAfterQueueStages:(MTLStages)afterQueueStages beforeStages:(MTLStages)beforeStages
-{
-	if (_barrier.op) {
-		_enc->queueBarrier(static_cast<uint64_t>(afterQueueStages),
-		                   static_cast<uint64_t>(beforeStages));
-		return;
-	}
-	if (_barrierWaited)
-		return;
-	_barrierWaited = YES;
-	rgfxWaitForEarlierEncoders(_barrier, [&](RgfxObjId fence) {
-		_enc->renderWaitForFence(fence, kRgfxBarrierRenderStages);
-	});
-}
+RGFX_STORE_ACTIONS
 
 // --- MTLParallelRenderCommandEncoderSPI ---------------------------------------------------
 // The members of Metal's parallel-encoder SPI that the AMD 5300M's and the Intel 630's encoders
@@ -7243,37 +7479,15 @@ RGFX_LOG_UNRECOGNIZED
 - (nullable id)sampledRenderCommandEncoderWithProgramInfoBuffer:(void *)programInfoBuffer
                                                         capacity:(NSUInteger)capacity
 {
-	(void)programInfoBuffer;
-	(void)capacity;
 	return nil;
 }
 
 // Whether each sub-encoder's work is committed on its own: NO, and a set does nothing, as Metal's
 // IOAccel parallel encoder answers (MTLIOAccelParallelRenderCommandEncoder, macOS
 // 27.0.1). The sub-encoders' work goes to the host in the command buffer's.
-- (BOOL)separateCommits
-{
-	return NO;
-}
+RGFX_ANSWERS(BOOL, separateCommits, NO)
 - (void)setSeparateCommits:(BOOL)separateCommits
 {
-	(void)separateCommits;
-}
-
-// Metal's base parallel encoder raises an unrecognized selector for this (it sends itself
-// doesNotRecognizeSelector:; _MTLParallelRenderCommandEncoder, macOS 27.0.1), and
-// so does this.
-- (void)insertSplit
-{
-	[self doesNotRecognizeSelector:_cmd];
-}
-
-// Ends the encoding and answers no program address table, as Metal's base parallel encoder does
-// (_MTLParallelRenderCommandEncoder, macOS 27.0.1).
-- (nullable id)endEncodingAndRetrieveProgramAddressTable
-{
-	[self endEncoding];
-	return nil;
 }
 
 @end

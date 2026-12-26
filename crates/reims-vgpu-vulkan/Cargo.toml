@@ -17,7 +17,7 @@ parking_lot.workspace = true
 zerocopy.workspace = true
 # metal2vulkan's Metal types, for the enums and descriptor values the runtime's calls take.
 metal2vulkan.workspace = true
-# The library's runtime (`rt_platform`, `RtPlatform`), and our side of its seam (`seam`).
+# The library's runtime (`rt_platform`, `RtPlatform`).
 metal2vulkan-runtime.workspace = true
 # The debug lines that time the runtime's compiles (gpu/timing.rs), through core's logger.
 log.workspace = true
@@ -49,6 +49,7 @@ libc.workspace = true
 # compile helper's Job Object and private commit (`os/compile_helper/windows.rs`).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Com",
@@ -63,6 +64,24 @@ windows-sys = { workspace = true, features = [
     "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
 ] }
+# A window's frames through Direct3D 11 (`rt_platform/direct_window.rs`): the COM interfaces of
+# Direct3D 11, DXGI and DirectComposition, and the question it asks the driver first, a window
+# beside the screens whose picture GDI reads (`direct_window/asks.rs`).
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_Xps",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # The hashes of the metallibs' sources, which a metallib built elsewhere is checked by (build.rs).
 [build-dependencies]
@@ -72,6 +91,15 @@ sha2.workspace = true
 # core's testkit for the integration tests (`tests/`), which link the library as other
 # crates do.
 reims-vgpu-vulkan = { path = ".", features = ["testkit"] }
+
+# The hidden window the tests of a window's swapchain present to on Windows
+# (`os/windows/hidden_window.rs`).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [lints]
 workspace = true

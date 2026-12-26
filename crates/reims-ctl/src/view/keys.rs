@@ -3,12 +3,13 @@
 //! buttons.
 //!
 //! A terminal reports a key press as the text it types, not as a key going down and up, so each
-//! press is a tap: its modifiers down, the key down and up, its modifiers up. A character no key
-//! of a US keyboard types (é, ü) has no tap.
+//! press is a tap: its modifiers down, the key down and up, its modifiers up. A character macOS
+//! gives a US keyboard with Option (é, ß, €) goes the same way ([`typed`]). Any other (ő) has no
+//! tap.
 //!
 //! Most terminals cannot send Command, so the terminal's Alt (and Super, where the terminal
 //! reports it) is the guest's Command; the viewer's toolbar holds Option, Control, Command or
-//! Shift for the next key or click.
+//! Shift for the next key or click. On Windows, Alt with Control is AltGr's too ([`altgr`]).
 
 use super::encode::Place;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
@@ -194,19 +195,132 @@ pub fn char_key(c: char) -> Option<(&'static str, bool)> {
     })
 }
 
+/// What Option types with each key on macOS's U.S. and ABC layouts, without Shift and with it: a
+/// space is a dead key's. The two layouts are the same in this (read from macOS 27's).
+const OPTION: [(&str, &str); 47] = [
+    ("1", "¡⁄"),
+    ("2", "™€"),
+    ("3", "£‹"),
+    ("4", "¢›"),
+    ("5", "∞ﬁ"),
+    ("6", "§ﬂ"),
+    ("7", "¶‡"),
+    ("8", "•°"),
+    ("9", "ª·"),
+    ("0", "º‚"),
+    ("minus", "–—"),
+    ("equal", "≠±"),
+    ("q", "œŒ"),
+    ("w", "∑„"),
+    ("e", " ´"),
+    ("r", "®‰"),
+    ("t", "†ˇ"),
+    ("y", "¥Á"),
+    ("u", " ¨"),
+    ("i", " ˆ"),
+    ("o", "øØ"),
+    ("p", "π∏"),
+    ("bracket_left", "“”"),
+    ("bracket_right", "‘’"),
+    ("backslash", "«»"),
+    ("a", "åÅ"),
+    ("s", "ßÍ"),
+    ("d", "∂Î"),
+    ("f", "ƒÏ"),
+    ("g", "©˝"),
+    ("h", "˙Ó"),
+    ("j", "∆Ô"),
+    ("k", "˚\u{f8ff}"),
+    ("l", "¬Ò"),
+    ("semicolon", "…Ú"),
+    ("apostrophe", "æÆ"),
+    ("z", "Ω¸"),
+    ("x", "≈˛"),
+    ("c", "çÇ"),
+    ("v", "√◊"),
+    ("b", "∫ı"),
+    ("n", " ˜"),
+    ("m", "µÂ"),
+    ("comma", "≤¯"),
+    ("dot", "≥˘"),
+    ("slash", "÷¿"),
+    ("spc", "\u{a0}\u{a0}"),
+];
+
+/// Those layouts' dead keys: the key that Option makes one, the letters it takes, and what each
+/// becomes.
+const DEAD: [(&str, &str, &str); 5] = [
+    ("grave_accent", "aeiouAEIOU", "àèìòùÀÈÌÒÙ"),
+    ("e", "aeiouAEIOU", "áéíóúÁÉÍÓÚ"),
+    ("u", "aeiouyAEIOUY", "äëïöüÿÄËÏÖÜŸ"),
+    ("i", "aeiouAEIOU", "âêîôûÂÊÎÔÛ"),
+    ("n", "anoANO", "ãñõÃÑÕ"),
+];
+
+/// The events that type `c` on a US keyboard under macOS's U.S. or ABC layout. A dead key's tap
+/// and its letter's are one group: what sends them sends both or neither, so none is left waiting
+/// for a letter.
+pub fn typed(c: char) -> Option<Vec<Ev>> {
+    let plain = |c| {
+        let (key, shift) = char_key(c)?;
+        Some(tap(if shift { Mods::SHIFT } else { Mods::NONE }, key))
+    };
+    if let Some(t) = plain(c) {
+        return Some(t);
+    }
+    for (dead, letters, made) in DEAD {
+        if let Some((letter, _)) = letters.chars().zip(made.chars()).find(|(_, m)| *m == c) {
+            let mut t = tap(Mods::OPT, dead);
+            t.extend(plain(letter)?);
+            return Some(t);
+        }
+    }
+    OPTION.iter().find_map(|(key, two)| {
+        let shift = two.chars().position(|t| t == c)? == 1;
+        let mods = if shift {
+            Mods::OPT | Mods::SHIFT
+        } else {
+            Mods::OPT
+        };
+        Some(tap(mods, key))
+    })
+}
+
 /// What a terminal key press sends the guest.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Key {
     Tap(Vec<Ev>),
-    /// A character no US key types.
+    /// A character no US key types, or not with the modifiers held.
     Untypable(char),
     /// A key the guest is not sent (Caps Lock, media keys, a modifier alone).
     Ignored,
 }
 
+/// Whether `k` is a character that AltGr made on a Windows host. Windows gives AltGr as the left
+/// Control and the right Alt, and crossterm says neither side, so what tells it from a shortcut
+/// with both is the character: AltGr makes the `\`, `@`, `]` and `{` of many layouts, a `€`, a
+/// `ą`, and no ASCII letter, digit or space, with which most of macOS's shortcuts with Control and
+/// Command are.
+fn altgr(k: &KeyEvent) -> bool {
+    let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    k.modifiers.contains(both)
+        && matches!(k.code, KeyCode::Char(c) if !c.is_ascii_alphanumeric() && c != ' ')
+}
+
 /// The tap a terminal key press is, with `extra` held besides its own modifiers.
 pub fn key(k: &KeyEvent, extra: Mods) -> Key {
-    let mut mods = Mods::from_terminal(k.modifiers) | extra;
+    key_on(k, extra, cfg!(windows))
+}
+
+/// [`key`] on a host that is Windows or not.
+fn key_on(k: &KeyEvent, extra: Mods, windows: bool) -> Key {
+    // The character has AltGr and its Shift in it.
+    let own = if windows && altgr(k) {
+        Mods::NONE
+    } else {
+        Mods::from_terminal(k.modifiers)
+    };
+    let mut mods = own | extra;
     let q = match k.code {
         KeyCode::Char(c) => match char_key(c) {
             Some((q, shift)) => {
@@ -215,7 +329,13 @@ pub fn key(k: &KeyEvent, extra: Mods) -> Key {
                 }
                 q
             }
-            None => return Key::Untypable(c),
+            // Option is part of how the character is typed, and no shortcut has one.
+            None => {
+                return match typed(c) {
+                    Some(evs) if Mods::SHIFT.contains(mods) => Key::Tap(evs),
+                    _ => Key::Untypable(c),
+                };
+            }
         },
         KeyCode::Enter => "ret",
         KeyCode::Tab => "tab",
@@ -242,20 +362,48 @@ pub fn key(k: &KeyEvent, extra: Mods) -> Key {
 }
 
 /// Whether a key press is the viewer's own disconnect, Control-]. Without the kitty keyboard
-/// protocol a terminal sends it as the byte 0x1d, which crossterm reports as Control-5.
+/// protocol a terminal sends it as the byte 0x1d, which crossterm reports as Control-5. With Alt
+/// held too it is none: so Windows reports AltGr, which types `]` on many layouts.
 pub fn is_disconnect(k: &KeyEvent, enhanced: bool) -> bool {
     k.modifiers.contains(KeyModifiers::CONTROL)
+        && !k.modifiers.contains(KeyModifiers::ALT)
         && (k.code == KeyCode::Char(']') || (!enhanced && k.code == KeyCode::Char('5')))
 }
 
-/// Pasted text as taps, a character each, and the characters no US key types.
+/// The character that `letter` and the combining `accent` after it make, where keys type one. A
+/// file's name copied from a Mac can have the two apart.
+fn accented(letter: char, accent: char) -> Option<char> {
+    let dead = match (accent, letter) {
+        ('\u{300}', _) => "grave_accent",
+        ('\u{301}', _) => "e",
+        ('\u{302}', _) => "i",
+        ('\u{303}', _) => "n",
+        ('\u{308}', _) => "u",
+        ('\u{30a}', 'a') => return Some('å'),
+        ('\u{30a}', 'A') => return Some('Å'),
+        ('\u{327}', 'c') => return Some('ç'),
+        ('\u{327}', 'C') => return Some('Ç'),
+        _ => return None,
+    };
+    let (_, letters, made) = DEAD.into_iter().find(|(key, ..)| *key == dead)?;
+    let mut pairs = letters.chars().zip(made.chars());
+    pairs.find(|(l, _)| *l == letter).map(|(_, m)| m)
+}
+
+/// Pasted text as groups of events, a character each, and the characters no US key types. A letter
+/// and the combining accent after it are one character where keys type the two as one.
 pub fn paste(s: &str) -> (Vec<Vec<Ev>>, Vec<char>) {
     let s = s.replace("\r\n", "\n").replace('\r', "\n");
     let mut taps = Vec::new();
     let mut untypable = Vec::new();
-    for c in s.chars() {
-        match char_key(c) {
-            Some((q, shift)) => taps.push(tap(if shift { Mods::SHIFT } else { Mods::NONE }, q)),
+    let mut chars = s.chars().peekable();
+    while let Some(mut c) = chars.next() {
+        if let Some(one) = chars.peek().and_then(|accent| accented(c, *accent)) {
+            c = one;
+            chars.next();
+        }
+        match typed(c) {
+            Some(t) => taps.push(t),
             None => untypable.push(c),
         }
     }
@@ -359,10 +507,79 @@ mod tests {
         );
     }
 
+    /// Windows reports AltGr as Control and Alt held: the character it makes is typed as without
+    /// them, on that host alone, and with a modifier of the toolbar's it is that shortcut.
+    #[test]
+    fn altgr_s_characters_are_typed_on_windows() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let on = |c, held, windows| key_on(&press(KeyCode::Char(c), held), Mods::NONE, windows);
+        for (c, tapped) in [
+            ('\\', tap(Mods::NONE, "backslash")),
+            (']', tap(Mods::NONE, "bracket_right")),
+            ('@', tap(Mods::SHIFT, "2")),
+            ('{', tap(Mods::SHIFT, "bracket_left")),
+            ('€', tap(Mods::OPT | Mods::SHIFT, "2")),
+            ('µ', tap(Mods::OPT, "m")),
+            // Polish letters: ó has a dead key.
+            ('ó', typed('ó').unwrap()),
+        ] {
+            // A layout that makes it with Shift too, or a terminal that says so.
+            for held in [altgr, altgr | KeyModifiers::SHIFT] {
+                assert_eq!(on(c, held, true), Key::Tap(tapped.clone()), "{c}");
+            }
+        }
+        // No US key types these, with Option or without.
+        for c in ['ą', 'ś'] {
+            assert_eq!(on(c, altgr, true), Key::Untypable(c));
+        }
+        // Another host's Control and Alt are the two keys.
+        let both = Mods::CTRL | Mods::CMD;
+        assert_eq!(on('\\', altgr, false), Key::Tap(tap(both, "backslash")));
+        assert_eq!(on('€', altgr, false), Key::Untypable('€'));
+        assert_eq!(
+            key_on(&press(KeyCode::Char('['), altgr), Mods::CMD, true),
+            Key::Tap(tap(Mods::CMD, "bracket_left"))
+        );
+    }
+
+    /// On Windows too, Control and Alt with a letter, a digit, a space or a key that types nothing
+    /// are Control and Command, and one of the two alone is itself
+    #[test]
+    fn control_and_alt_shortcuts_stay_on_windows() {
+        let (ctrl, alt) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
+        let both = Mods::CTRL | Mods::CMD;
+        for (code, held, mods, q) in [
+            (KeyCode::Char('f'), ctrl | alt, both, "f"),
+            (KeyCode::Char('q'), ctrl | alt, both, "q"),
+            (KeyCode::Char('5'), ctrl | alt, both, "5"),
+            (KeyCode::Char(' '), ctrl | alt, both, "spc"),
+            (KeyCode::Left, ctrl | alt, both, "left"),
+            (KeyCode::Char('['), alt, Mods::CMD, "bracket_left"),
+            (KeyCode::Char('\\'), ctrl, Mods::CTRL, "backslash"),
+        ] {
+            let tapped = key_on(&press(code, held), Mods::NONE, true);
+            assert_eq!(tapped, Key::Tap(tap(mods, q)), "{code:?}");
+        }
+        let shifted = press(KeyCode::Char('Z'), ctrl | alt | KeyModifiers::SHIFT);
+        assert_eq!(
+            key_on(&shifted, Mods::NONE, true),
+            Key::Tap(tap(both | Mods::SHIFT, "z"))
+        );
+    }
+
     #[test]
     fn keys_without_a_us_key_are_reported_or_ignored() {
         assert_eq!(
-            key(&press(KeyCode::Char('é'), KeyModifiers::NONE), Mods::NONE),
+            key(&press(KeyCode::Char('ő'), KeyModifiers::NONE), Mods::NONE),
+            Key::Untypable('ő')
+        );
+        // É with Shift, as some terminals report it, is É; with Command it is no shortcut.
+        assert_eq!(
+            key(&press(KeyCode::Char('É'), KeyModifiers::SHIFT), Mods::NONE),
+            Key::Tap(typed('É').unwrap())
+        );
+        assert_eq!(
+            key(&press(KeyCode::Char('é'), KeyModifiers::NONE), Mods::CMD),
             Key::Untypable('é')
         );
         assert_eq!(
@@ -384,6 +601,9 @@ mod tests {
         let ctrl = KeyModifiers::CONTROL;
         assert!(is_disconnect(&press(KeyCode::Char(']'), ctrl), true));
         assert!(is_disconnect(&press(KeyCode::Char('5'), ctrl), false));
+        // AltGr-9 on a German keyboard, as Windows reports it.
+        let altgr = ctrl | KeyModifiers::ALT;
+        assert!(!is_disconnect(&press(KeyCode::Char(']'), altgr), false));
         // With the kitty keyboard protocol Control-5 is Control-5.
         assert!(!is_disconnect(&press(KeyCode::Char('5'), ctrl), true));
         assert!(!is_disconnect(
@@ -394,12 +614,81 @@ mod tests {
 
     #[test]
     fn paste_types_each_character_and_lists_the_rest() {
-        let (taps, bad) = paste("sudo ls\r\nÅ!");
+        let (taps, bad) = paste("sudo ls\r\nő!");
         assert_eq!(taps.len(), 9);
         assert_eq!(taps[4], tap(Mods::NONE, "spc"));
         assert_eq!(taps[7], tap(Mods::NONE, "ret"));
         assert_eq!(taps[8], tap(Mods::SHIFT, "1"));
-        assert_eq!(bad, vec!['Å']);
+        assert_eq!(bad, vec!['ő']);
+    }
+
+    /// A letter whose accent follows it as a character of its own, as in a file's name from a Mac,
+    /// is typed as the one character the two are. An accent no key gives that letter, and one that
+    /// follows none, are listed.
+    #[test]
+    fn paste_types_a_letter_and_its_accent_as_one() {
+        for (apart, one) in [
+            ("a\u{300}E\u{300}", "àÈ"),
+            ("e\u{301}O\u{301}", "éÓ"),
+            ("i\u{302}U\u{302}", "îÛ"),
+            ("n\u{303}A\u{303}", "ñÃ"),
+            ("u\u{308}y\u{308}", "üÿ"),
+            ("a\u{30a}A\u{30a}", "åÅ"),
+            ("c\u{327}C\u{327}", "çÇ"),
+            ("Re\u{301}sume\u{301}.pdf", "Résumé.pdf"),
+        ] {
+            let taps = one.chars().map(|c| typed(c).unwrap()).collect();
+            assert_eq!(paste(apart), (taps, vec![]), "{one}");
+        }
+        let o = typed('o').unwrap();
+        assert_eq!(paste("o\u{30b}"), (vec![o], vec!['\u{30b}']));
+        assert_eq!(paste("\u{301}"), (vec![], vec!['\u{301}']));
+    }
+
+    /// A character has one way to be typed, a dead key goes with its letter, and none is typed as
+    /// another: what a dead key does alone is in no row, and what looks alike (Greek Μ, the Ohm
+    /// sign, an e with its accent apart) is not taken for it.
+    #[test]
+    fn option_types_what_macos_has_on_it() {
+        let keys = |c| {
+            let evs = typed(c).unwrap_or_else(|| panic!("{c:?}"));
+            let words = evs.iter().map(|e| match e {
+                Ev::Key(k, down) => format!("{k}{}", if *down { '+' } else { '-' }),
+                e => panic!("{e:?}"),
+            });
+            words.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(keys('ß'), "alt+ s+ s- alt-");
+        assert_eq!(keys('€'), "alt+ shift+ 2+ 2- shift- alt-");
+        assert_eq!(keys('é'), "alt+ e+ e- alt- e+ e-");
+        assert_eq!(keys('Ü'), "alt+ u+ u- alt- shift+ u+ u- shift-");
+        assert_eq!(keys('Á'), "alt+ e+ e- alt- shift+ a+ a- shift-");
+        assert_eq!(keys('´'), "alt+ shift+ e+ e- shift- alt-");
+        let all = beyond_ascii();
+        assert_eq!(all.len(), 128);
+        let ways: std::collections::HashSet<String> = all.iter().map(|c| keys(*c)).collect();
+        assert_eq!(ways.len(), all.len());
+        for (dead, letters, made) in DEAD {
+            assert_eq!(letters.chars().count(), made.chars().count());
+            let row = OPTION.iter().find(|(k, _)| *k == dead);
+            assert!(row.is_none_or(|(_, two)| two.starts_with(' ')), "{dead}");
+        }
+        assert!(OPTION.iter().all(|(_, two)| two.chars().count() == 2));
+        for c in ['Μ', '\u{2126}', '\u{301}', 'ő', 'ž', '\u{202f}', '😀'] {
+            assert_eq!(typed(c), None, "{c:?}");
+        }
+    }
+
+    /// Every character past ASCII that has its keys, each once.
+    fn beyond_ascii() -> Vec<char> {
+        let made = DEAD.iter().flat_map(|(_, _, made)| made.chars());
+        let mut all: Vec<char> = made
+            .chain(OPTION.iter().flat_map(|(_, two)| two.chars()))
+            .filter(|c| !c.is_ascii())
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all
     }
 
     #[test]

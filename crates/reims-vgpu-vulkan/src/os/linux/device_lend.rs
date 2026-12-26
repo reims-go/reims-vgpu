@@ -80,7 +80,10 @@ pub fn dma_buf_of_host(
 /// ([`dma_buf_of_host`]'s [`LendRefusal::TooLarge`]): each dma-buf with its length, the pages cut
 /// where one dma-buf's runs or bytes end, at multiples of `granule` from the first, and the last
 /// padded to a multiple of `granule` with zeroed memory of its own, which no other mapping shows
-/// ([`super::dma_buf::of_pages`]). One dma-buf of the pages' own length where one holds them now.
+/// ([`super::dma_buf::of_pages`]). One dma-buf of the pages' own length where one holds them now,
+/// unless `replay` gives the granule the runtime binds an import in that a later process makes
+/// again at its GPU address: then one too is padded to it, and a multiple of it is where the
+/// pages are cut.
 /// Refused as [`dma_buf_of_host`] is: too large only where a granule of the pages is more runs or
 /// bytes than one dma-buf holds.
 ///
@@ -89,9 +92,10 @@ pub(crate) fn dma_bufs_of_host(
     first: NonNull<u8>,
     length: u64,
     granule: u64,
+    replay: Option<u64>,
 ) -> Result<Vec<(OwnedFd, u64)>, LendRefusal> {
     let (start, end) = whole_pages(first, length);
-    let chunks = dma_buf::of_pages(start, end - start, granule).map_err(lend_refusal)?;
+    let chunks = dma_buf::of_pages(start, end - start, granule, replay).map_err(lend_refusal)?;
     let fds = chunks.into_iter().map(|chunk| {
         // Each chunk's file is its own, made for it: no other handle of it is held.
         let fd = std::sync::Arc::try_unwrap(chunk.file).or_else(|file| file.try_clone());
@@ -99,6 +103,22 @@ pub(crate) fn dma_bufs_of_host(
         Ok((fd, chunk.length))
     });
     fds.collect()
+}
+
+/// One dma-buf of `members`, each the whole pages of a first byte and a length, memory the library
+/// mapped from files or the host registered, in their order, each at a multiple of `granule`, with
+/// its length ([`super::dma_buf::of_members`]). The caller keeps the members mapped for the call.
+pub(crate) fn dma_buf_of_members(
+    members: &[(u64, u64)],
+    granule: u64,
+) -> Result<(OwnedFd, u64), LendRefusal> {
+    dma_buf::of_members(members, granule).map_err(lend_refusal)
+}
+
+/// The runs of file pages behind the `length` bytes from `first`, whole pages
+/// ([`super::dma_buf::runs_behind`]).
+pub(crate) fn runs_behind(first: u64, length: u64) -> Option<u64> {
+    dma_buf::runs_behind(first, length)
 }
 
 /// udmabuf's `refusal` of a dma-buf of host memory, as a device outside the runtime is given it:

@@ -1134,7 +1134,7 @@ function Invoke-DriverSession {
     $result = 0
     $notifyUnplug = {
         if ($trustedPeer) {
-            try { Send-Status $pipe 'unplug' @{ timeout_seconds = $script:unplugTimeoutSeconds }; return } catch {}
+            try { Send-Status $pipe 'unplug' @{ timeout_seconds = $script:unplugTimeoutSeconds }; return } catch { [Console]::Error.WriteLine("Could not notify the USB session peer: $(Get-PublicMessage $_)") }
         }
         [Console]::Error.WriteLine('Unplug the USB device now to release the temporary driver.')
     }
@@ -1227,16 +1227,16 @@ function Invoke-DriverSession {
     } catch {
         $result = 1
         $message = Get-PublicMessage $_
-        if ($trustedPeer) { try { Send-Status $pipe 'error' @{ message = $message } } catch {} }
+        if ($trustedPeer) { try { Send-Status $pipe 'error' @{ message = $message } } catch { [Console]::Error.WriteLine("Could not notify the USB session peer: $(Get-PublicMessage $_)") } }
         else { [Console]::Error.WriteLine($message) }
     } finally {
         try {
             if ($journal) { Restore-Transaction $journal $notifyUnplug }
-            if ($trustedPeer -and -not $recoveryPending) { try { Send-Status $pipe 'restored' } catch {} }
+            if ($trustedPeer -and -not $recoveryPending) { try { Send-Status $pipe 'restored' } catch { [Console]::Error.WriteLine("Could not notify the USB session peer: $(Get-PublicMessage $_)") } }
         } catch {
             $result = 1
             $message = 'USB driver recovery is pending. Reconnect the same device and run -Recover. ' + (Get-PublicMessage $_)
-            if ($trustedPeer) { try { Send-Status $pipe 'error' @{ message = $message } } catch {} }
+            if ($trustedPeer) { try { Send-Status $pipe 'error' @{ message = $message } } catch { [Console]::Error.WriteLine("Could not notify the USB session peer: $(Get-PublicMessage $_)") } }
             else { [Console]::Error.WriteLine($message) }
         } finally {
             if ($communityLocked) { $communityMutex.ReleaseMutex() }

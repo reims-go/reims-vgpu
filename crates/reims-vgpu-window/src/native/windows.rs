@@ -12,7 +12,7 @@
 //!   windowed again, and hides and shows it, with no error and no stall of either; an event
 //!   another thread pushes wakes the UI thread's wait in 0.11 ms (median of 50, at most 10.6 ms).
 //! - **DPI.** SDL's video start declares the process per-monitor DPI aware (v2), unless the
-//!   process has declared its awareness already (read from SDL 3.4.18's code,
+//!   process has declared its awareness already (read from SDL 3.4.22's code,
 //!   `WIN_InitDPIAwareness`): SDL's sizes are then pixels, its modes have a pixel density of 1,
 //!   and a screen's content scale is its DPI over 96, as on X11 (`crate::sdl::units`). A window's
 //!   pixels over its size are 1 at any scale, so the scale its guest is told is SDL's display
@@ -21,16 +21,35 @@
 //! - **The keyboard grab** (`SDL_SetWindowKeyboardGrab`, `crate::grab`) is a low-level keyboard
 //!   hook SDL installs on the UI thread while the window has the keyboard, which takes the
 //!   system's shortcuts (the Windows key, Alt+Tab, Alt+Esc) before Windows does (read from SDL
-//!   3.4.18's code, `WIN_GrabKeyboard`). No hook sees Win+L or Ctrl+Alt+Del: they stay
+//!   3.4.22's code, `WIN_GrabKeyboard`). No hook sees Win+L or Ctrl+Alt+Del: they stay
 //!   Windows' own. Windows calls the hook on that thread, so it is answered
 //!   between the thread's events and jobs.
+//! - **Which window gets a key.** A letter, a digit or any other key but the hook's own reaches the
+//!   guest as the key message Windows posts to one window, the one in front: SDL reads no raw
+//!   input of a keyboard unless asked (`SDL_WINDOWS_RAW_KEYBOARD`), its hook passes such a key on
+//!   untouched, and a key that comes while SDL has none of the windows in front is no window's
+//!   and goes nowhere (read from SDL 3.4.22's code, `WIN_KeyboardHookProc`, `WIN_WindowProc` and
+//!   `SDL_SendKeyboardKeyInternal`). **Measured** 2026-12-26 on Windows 11 26H2 (potluck job
+//!   141480), two borderless windows made as the library makes them, with the grab, and a window
+//!   of another thread's, one clicked at random 300 times and keys sent after it, before SDL
+//!   heard of the click among them: each key of either kind reached one window, never two. So a
+//!   text that shows in a window here and in another program's was read there by that program
+//!   itself, as by a keyboard hook of its own, which sees each letter whatever window has the
+//!   keyboard. One exception, for the keys the hook takes alone: where this thread answers none of its messages for 300 ms,
+//!   Windows passes such a key on to the shell too, and SDL still sends it; the hook stays (64
+//!   stalls of 400 ms to 2.5 s, the same job).
+//! - **Keys a program makes** ([`program_key`]) are told in the log, once each time a window gains
+//!   the keyboard and naming no key: Windows says of each message whether a keyboard sent it, a
+//!   program made it (`SendInput`), or that it does not know (`GetCurrentInputMessageSource`), its
+//!   answer for a message posted to the window (measured in the same job). A program with UI
+//!   access counts as a keyboard (Microsoft's documentation of `INPUT_MESSAGE_ORIGIN_ID`).
 //! - **The host's input method is off** in every window ([`input_method_off`]): the guest takes
 //!   keys, not text, and an input method (IME) that composes, as Japanese, Chinese and Korean
 //!   ones do, would compose the keys typed in the window and show its own composition over it,
 //!   while each key reached the guest too: SDL sends a key the IME takes (`VK_PROCESSKEY`) with
 //!   the scan code its message carries. SDL turns the input method off as it makes each window
 //!   (`WIN_StopTextInput`), but keeps one input method state for the process, set up from its
-//!   first window, whose input context alone it then takes away (read from SDL 3.4.18's code,
+//!   first window, whose input context alone it then takes away (read from SDL 3.4.22's code,
 //!   `IME_Init`, `IME_Disable`, `WIN_WindowProc`): the second and later windows kept theirs. So
 //!   the library takes away each window's input context itself as SDL makes it, before it shows
 //!   (`ImmAssociateContextEx` with no context and no flags), on the UI thread, which made it. SDL
@@ -42,24 +61,24 @@
 //!   the chord holds with Ctrl and Alt, so the title names the chord Ctrl+Alt+Win. SDL gives the
 //!   left and right Windows keys (`VK_LWIN` and `VK_RWIN` in the keyboard grab's hook, scan codes
 //!   E0 5B and E0 5C otherwise) as `SDL_SCANCODE_LGUI` and `SDL_SCANCODE_RGUI`, the guest's left
-//!   and right ⌘ (read from SDL 3.4.18's code, `WIN_KeyboardHookProc` and
+//!   and right ⌘ (read from SDL 3.4.22's code, `WIN_KeyboardHookProc` and
 //!   `scancodes_windows.h`).
-//! - **Full screen to the shell.** A borderless window is SDL's desktop full screen: a popup
-//!   window over its monitor's whole rect (read from SDL 3.4.18's code,
-//!   `WIN_SetWindowFullscreen`). SDL never tells the shell a window is full screen (read from its
-//!   code: it makes the taskbar list only for a window's progress), and a taskbar set to hide
-//!   itself then comes up over the window when the pointer meets the screen's bottom edge
-//!   (reported on a Windows 11 host). So the window marks it full screen
+//! - **Full screen to the shell.** A borderless window, and one the full-screen chord took there,
+//!   is SDL's desktop full screen: a popup window over its monitor's whole rect (read from SDL
+//!   3.4.22's code, `WIN_SetWindowFullscreen`). SDL never tells the shell a window is full screen
+//!   (read from its code: it makes the taskbar list only for a window's progress), and a taskbar
+//!   set to hide itself then comes up over the window when the pointer meets the screen's bottom
+//!   edge (reported on a Windows 11 host). So the window marks it full screen
 //!   ([`FullScreenMark`], `ITaskbarList2::MarkFullscreenWindow`) from the moment SDL has made it
-//!   so until it hides at the display's end: Microsoft's documentation of the call says the
-//!   taskbar then goes to the bottom of the z-order while the window is active, and that taking
-//!   the mark away leaves the window to the shell's own detection.
+//!   so until it leaves full screen or hides at the display's end: Microsoft's documentation of
+//!   the call says the taskbar then goes to the bottom of the z-order while the window is active,
+//!   and that taking the mark away leaves the window to the shell's own detection.
 //! - **Modal loops.** Moving or sizing the window, or opening its system menu, runs a modal loop
 //!   of Windows' inside the window's message (`WM_ENTERSIZEMOVE`, `WM_ENTERMENULOOP`), which holds
 //!   the UI thread until the loop ends. SDL lifts the keys it holds as the loop starts
 //!   (`SDL_ResetKeyboard`), but queues their ups, which reach the window's input only once the
 //!   loop ends, so a key held in the guest stayed held there through the loop (read from SDL
-//!   3.4.18's code, `WIN_WindowProc`). SDL calls its message hook (`SDL_SetWindowsMessageHook`,
+//!   3.4.22's code, `WIN_WindowProc`). SDL calls its message hook (`SDL_SetWindowsMessageHook`,
 //!   set as its video starts, [`hook_messages`]) with either message before its reset, and the
 //!   hook has the window's input lift every key and button it holds and send their ups at once
 //!   (`super::sdl_thread::sdl::modal_loop_started`); SDL's own ups then send nothing. SDL handles
@@ -75,7 +94,7 @@
 //!   takes the rectangle back as the handler leaves it. SDL calls its message hook with each
 //!   message a window gets during a modal loop, the rectangle's pointer among them, before it
 //!   handles the message itself, and takes the message back as the hook leaves it (read from
-//!   SDL 3.4.18's code, `WIN_WindowProc` and `DispatchModalLoopMessageHook`); SDL itself changes
+//!   SDL 3.4.22's code, `WIN_WindowProc` and `DispatchModalLoopMessageHook`); SDL itself changes
 //!   the rectangle only for a window given an aspect ratio, which this one is not. So the hook
 //!   makes the rectangle the frame of the most whole steps inside it, led by the edge dragged
 //!   (`crate::sdl::units::shaped_drag`): the window never takes a size off its steps, and the
@@ -91,46 +110,85 @@
 //!   OK is named Turn Off as it activates, through a CBT hook of the question thread's own
 //!   (`SetDlgItemTextW`): Turn Off left of Cancel, the default, which Return and Escape answer. The
 //!   display's end sends it Cancel ([`end_message_box`]).
+//! - **The rates of the screen a window fills** ([`listed_rates`]) are asked of Windows
+//!   (`EnumDisplaySettingsW`), not read from SDL's list of the screen's modes, which SDL makes from
+//!   the same call and a search of DXGI's for each mode (`IDXGIOutput::FindClosestMatchingMode`,
+//!   read from SDL 3.4.22's code, `WIN_GetDisplayModes`) and drops at each change of a screen.
+//!   Windows gives whole rates, and SDL's start has the screen's own rate from DXGI.
+//! - **A restart, shutdown or sign-out of Windows** ([`hold_session`]) would end the process, and
+//!   with it cut the guest's power, with nobody asked. Windows asks each window first
+//!   (`WM_QUERYENDSESSION`), and SDL leaves the message to Windows' own handler, which agrees
+//!   (read from SDL 3.4.22's code). So the window answers no, with a reason
+//!   (`ShutdownBlockReasonCreate`), and Windows shows the reason over the whole screen beside its
+//!   own choice, to go on anyway or to cancel (Microsoft's documentation of "Shutdown Changes for
+//!   Windows Vista"). The guest is not asked to shut down: the person may cancel. Windows lets
+//!   only a process with a visible window hold the session's end so: a VM without one ends with
+//!   it. The message is sent, not posted, so SDL's message hook does not get it, and the window's
+//!   procedure is ours in front of SDL's.
+
+pub(super) mod drag;
+pub(crate) mod drop;
+
+/// Registers the window's own OLE drop target for live host drag-in, where the host-drag URL is configured.
+pub(crate) fn drop_target_install(sdl: *mut SDL_Window, window_id: u64) {
+    // SAFETY: SDL's window, on its UI thread.
+    unsafe { drop::install(sdl, window_id) };
+}
+
+/// Revokes the window's own OLE drop target before SDL destroys the window.
+pub(crate) fn drop_target_remove(sdl: *mut SDL_Window) {
+    // SAFETY: SDL's window, on its UI thread, still alive.
+    unsafe { drop::remove(sdl) };
+}
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
-use std::os::windows::process::CommandExt;
-use std::process::Command;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::Duration;
 
 use sdl3_sys::everything::{
-    MSG, SDL_GetPointerProperty, SDL_GetWindowFlags, SDL_GetWindowProperties,
+    MSG, SDL_DisplayID, SDL_GetDisplayProperties, SDL_GetPointerProperty, SDL_GetWindowFlags,
+    SDL_GetWindowProperties, SDL_PROP_DISPLAY_WINDOWS_HMONITOR_POINTER,
     SDL_PROP_WINDOW_WIN32_HWND_POINTER, SDL_SetWindowsMessageHook, SDL_WINDOW_FULLSCREEN,
     SDL_Window,
 };
 use windows_sys::Win32::Foundation::{
     FALSE, HWND, LPARAM, LRESULT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE, WPARAM,
 };
+use windows_sys::Win32::Graphics::Gdi::{
+    DEVMODEW, EnumDisplaySettingsW, GetMonitorInfoW, MONITORINFOEXW,
+};
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentThreadId};
+use windows_sys::Win32::System::Shutdown::ShutdownBlockReasonCreate;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::Ime::{ImmAssociateContextEx, ImmGetContext, ImmReleaseContext};
+use windows_sys::Win32::UI::Input::{
+    GetCurrentInputMessageSource, IMO_INJECTED, IMO_UNAVAILABLE, INPUT_MESSAGE_ORIGIN_ID,
+    INPUT_MESSAGE_SOURCE,
+};
 use windows_sys::Win32::UI::Shell::TaskbarList;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetWindowInfo, HCBT_ACTIVATE, HCBT_DESTROYWND, IDCANCEL, IDOK, MB_DEFBUTTON2,
-    MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MSG as WinMsg, MessageBoxW, PostMessageW,
-    SetDlgItemTextW, SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WINDOWINFO, WM_COMMAND,
-    WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_SIZING,
+    CallNextHookEx, CallWindowProcW, GWLP_WNDPROC, GetWindowInfo, HCBT_ACTIVATE, HCBT_DESTROYWND,
+    IDCANCEL, IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_SETFOREGROUND,
+    MSG as WinMsg, MessageBoxW, PostMessageW, SetDlgItemTextW, SetWindowLongPtrW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WINDOWINFO, WM_COMMAND, WM_ENTERMENULOOP,
+    WM_ENTERSIZEMOVE, WM_KEYDOWN, WM_QUERYENDSESSION, WM_SIZING, WM_SYSKEYDOWN, WNDPROC,
 };
 use windows_sys::core::{BOOL, GUID, HRESULT};
 
 use super::sdl_thread::dialog::{self, Ender};
-use crate::close::{self, Answer};
+use crate::close::{self, Answer, Topic};
 use crate::geometry::Shape;
-use crate::grab::HostOs;
+use crate::grab::{HostOs, ProgramKey};
+use crate::screens::screen_rates;
 use crate::sdl::units::{self, Edge, Units};
 
 /// The OS whose names the title gives the release chord's keys: Ctrl+Alt+Win (the module doc).
@@ -145,19 +203,25 @@ pub(super) fn request_client_close() -> bool {
     let Ok(name) = std::env::var("REIMS_GO_VM_CLOSE_NAME") else {
         return false;
     };
-    Command::new(executable)
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    if name.is_empty() || executable.is_empty() {
+        return false;
+    }
+    match std::process::Command::new(executable)
         .arg(format!("--close-vm={name}"))
         .creation_flags(CREATE_NO_WINDOW)
         .status()
-        .is_ok_and(|status| status.success())
+    {
+        Ok(status) if status.success() => return true,
+        Ok(status) => log::warn!("Reims-Go close request exited with {status}"),
+        Err(error) => log::warn!("could not ask Reims-Go to close the VM: {error}"),
+    }
+    false
 }
 
-/// WM_KEYDOWN.
-const WM_KEYDOWN: u32 = 0x0100;
 /// WM_CHAR.
 const WM_CHAR: u32 = 0x0102;
-/// WM_SYSKEYDOWN.
-const WM_SYSKEYDOWN: u32 = 0x0104;
 /// WM_UNICHAR.
 const WM_UNICHAR: u32 = 0x0109;
 /// WM_IME_CHAR.
@@ -210,12 +274,20 @@ fn start_unicode_forwarder() {
         return;
     };
     let (tx, rx) = mpsc::sync_channel::<u16>(512);
-    if UNICODE_TX.set(tx).is_err() {
+    if UNICODE_TX.get().is_some() {
         return;
     }
-    let _ = std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name("reims-vgpu.ime".into())
-        .spawn(move || forward_unicode_loop(rx, addr, path, token));
+        .spawn(move || forward_unicode_loop(rx, addr, path, token))
+    {
+        Ok(_) => {
+            if UNICODE_TX.set(tx).is_err() {
+                log::warn!("Unicode bridge already started");
+            }
+        }
+        Err(error) => log::warn!("could not start Unicode bridge: {error}"),
+    }
 }
 
 /// Enqueues a UTF-16 code unit without blocking the Win32 message loop.
@@ -223,7 +295,9 @@ fn enqueue_utf16(unit: u16) {
     if unit != 0
         && let Some(tx) = UNICODE_TX.get()
     {
-        let _ = tx.try_send(unit);
+        if let Err(error) = tx.try_send(unit) {
+            log::warn!("could not queue Unicode input: {error}");
+        }
     }
 }
 
@@ -288,7 +362,9 @@ fn forward_unicode_loop(rx: mpsc::Receiver<u16>, addr: SocketAddr, path: String,
         units.clear();
         units.push(first);
         if first != 0x0D {
-            while units.len() < 128 {
+            while units.len() < 128
+                || (units.len() == 128 && (0xd800..=0xdbff).contains(&units[127]))
+            {
                 match rx.recv_timeout(Duration::from_millis(35)) {
                     Ok(u) => {
                         units.push(u);
@@ -302,27 +378,56 @@ fn forward_unicode_loop(rx: mpsc::Receiver<u16>, addr: SocketAddr, path: String,
             }
         }
         let text: String = char::decode_utf16(units.iter().copied())
-            .filter_map(Result::ok)
+            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
             .map(|c| if c == '\r' { '\n' } else { c })
             .collect();
         if !text.is_empty() {
-            post_loopback_text(addr, &path, &token, &text);
+            if let Err(error) = post_loopback_text(addr, &path, &token, &text) {
+                log::warn!("could not forward Unicode input: {error}");
+            }
         }
     }
 }
 
 /// Sends a minimal HTTP/1.1 POST with UTF-8 text to the local host bridge.
-fn post_loopback_text(addr: SocketAddr, path: &str, token: &str, text: &str) {
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
-        return;
-    };
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+fn post_loopback_text(
+    addr: SocketAddr,
+    path: &str,
+    token: &str,
+    text: &str,
+) -> std::io::Result<()> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
+    stream.set_write_timeout(Some(Duration::from_millis(500)))?;
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         text.len()
     );
-    let _ = stream.write_all(req.as_bytes());
-    let _ = stream.write_all(text.as_bytes());
+    stream.write_all(req.as_bytes())?;
+    stream.write_all(text.as_bytes())
+}
+
+#[cfg(test)]
+#[test]
+fn unicode_bridge_leaves_physical_keys_to_sdl() {
+    // SAFETY: a MSG is plain data. The handler reads only the three fields set below.
+    let mut msg: WinMsg = unsafe { std::mem::zeroed() };
+    let mut pass = |message, value, flags| {
+        msg.message = message;
+        msg.wParam = value;
+        msg.lParam = flags;
+        forward_unicode_message(&msg)
+    };
+    assert!(pass(WM_KEYDOWN, 65, 1));
+    assert!(pass(WM_CHAR, 65, 0x1e0001));
+    assert!(pass(WM_CHAR, 65, 1));
+    for key in [VK_PROCESSKEY, VK_PACKET] {
+        assert!(pass(WM_KEYDOWN, usize::from(key), 1));
+        assert!(!pass(WM_CHAR, 65, 1));
+        assert!(pass(WM_CHAR, 65, 0x1e0001));
+    }
+    assert!(!pass(WM_IME_CHAR, 0x4e2d, 1));
+    assert!(!pass(WM_UNICHAR, 0x1f600, 0));
+    assert!(pass(WM_UNICHAR, UNICODE_NOCHAR, 0));
 }
 
 /// The GPU the compositor composites SDL's window on: none known on Windows (the module doc).
@@ -385,16 +490,64 @@ pub(super) unsafe fn is_arranged(window: *mut SDL_Window) -> bool {
 ///
 /// # Safety
 ///
-/// On the UI thread, which made `window`, a window SDL has open.
+/// `window` is a window SDL has open, for the call: on the UI thread, which made it, or on its
+/// render thread while it holds the window's target (`super::sdl_thread::render`).
 pub(super) unsafe fn handle_of(window: *mut SDL_Window) -> *mut c_void {
-    // SAFETY: SDL's window, on its thread (the caller's promise); the handle lives while SDL's
-    // window does.
+    // SAFETY: SDL's window, open for the call (the caller's promise); the handle lives while SDL's
+    // window does, and SDL locks a window's properties for each read.
     unsafe {
         SDL_GetPointerProperty(
             SDL_GetWindowProperties(window),
             SDL_PROP_WINDOW_WIN32_HWND_POINTER,
             null_mut(),
         )
+    }
+}
+
+/// The refresh rates in Hz, highest first, of the modes Windows lists of SDL's display `id` at
+/// `pixels` (the module doc), whose own rate is `own_hz`, that rate among them.
+pub(super) fn listed_rates(id: SDL_DisplayID, pixels: (u32, u32), own_hz: f64) -> Vec<f64> {
+    // SAFETY: SDL's video runs on this thread, the UI thread; the property is the monitor's
+    // handle, or null.
+    let monitor = unsafe {
+        SDL_GetPointerProperty(
+            SDL_GetDisplayProperties(id),
+            SDL_PROP_DISPLAY_WINDOWS_HMONITOR_POINTER,
+            null_mut(),
+        )
+    };
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `info` says its size, that of the structure with the device's name; a handle that is
+    // no monitor's is refused.
+    let named = unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) } != FALSE;
+    let modes = (0..).map_while(|index| {
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        // SAFETY: the monitor's device name, NUL-terminated, and a mode to fill of the size it
+        // says.
+        let listed = unsafe { EnumDisplaySettingsW(info.szDevice.as_ptr(), index, &mut mode) };
+        (named && listed != FALSE).then(|| {
+            let size = (mode.dmPelsWidth, mode.dmPelsHeight);
+            (size, rate_of(mode.dmDisplayFrequency, own_hz))
+        })
+    });
+    screen_rates(pixels, [(pixels, own_hz)].into_iter().chain(modes))
+}
+
+/// The rate in Hz of a mode Windows lists at `whole` Hz, of a screen that runs at `own_hz`: the
+/// screen's own where Windows' whole one is that with its fraction cut or rounded away, the NTSC
+/// rate for 119, 59 and 29, as SDL takes them (SDL 3.4.22's `WIN_GetRefreshRate`), else `whole`.
+/// 0 and 1, Windows' words for the hardware's default rate, are none.
+fn rate_of(whole: u32, own_hz: f64) -> f64 {
+    let hz = f64::from(whole);
+    match whole {
+        0 | 1 => 0.0,
+        _ if (hz - own_hz).abs() < 1.0 => own_hz,
+        119 | 59 | 29 => (hz + 1.0) * 1000.0 / 1001.0,
+        _ => hz,
     }
 }
 
@@ -421,11 +574,66 @@ pub(super) unsafe fn input_method_off(window: *mut SDL_Window, title: &str) {
     };
     if let Some(why) = refused {
         log::warn!(
-            target: "reims_vgpu_window", kind:% = why;
+            kind:% = why;
             "window {title:?}: the host's input method stays on ({why}), so it can compose the \
              keys typed in it"
         );
     }
+}
+
+/// What Windows shows beside the VM where its end of the session waits for the window.
+const HOLDS: &str = "macOS is running in this VM. Cancel, and shut macOS down first.";
+
+/// What it shows while the VM is being saved ([`Topic::Saving`]).
+const HOLDS_SAVING: &str = "This VM is being saved, and turns off by itself.";
+
+thread_local! {
+    /// The procedure SDL gave its windows, all of one class, which [`session_proc`] stands before.
+    static SDL_PROC: Cell<WNDPROC> = const { Cell::new(None) };
+}
+
+/// Has the window whose handle is `hwnd` hold the end of the person's session (the module doc, "A
+/// restart, shutdown or sign-out of Windows").
+///
+/// # Safety
+///
+/// On the thread that made `hwnd`, a live window or null, not held yet.
+pub(super) unsafe fn hold_session(hwnd: *mut c_void) {
+    // SAFETY: the caller's promise; the procedure lives as long as the process. A null window is
+    // refused, with 0.
+    let before =
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, session_proc as *const () as isize) };
+    if before == 0 {
+        log::warn!("a window can't hold a restart of Windows, which then turns the VM off at once");
+        return;
+    }
+    // SAFETY: the window's own procedure, as Windows gave it: a function, not 0.
+    SDL_PROC.set(unsafe { std::mem::transmute::<isize, WNDPROC>(before) });
+}
+
+/// The window's procedure: no to the end of the session, with the reason, and SDL's for all else.
+unsafe extern "system" fn session_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message != WM_QUERYENDSESSION {
+        // SAFETY: the window's procedure before this one, with the message as it came.
+        return unsafe { CallWindowProcW(SDL_PROC.get(), hwnd, message, wparam, lparam) };
+    }
+    let reason = if close::topic() == Topic::Saving {
+        HOLDS_SAVING
+    } else {
+        HOLDS
+    };
+    // SAFETY: a window of this thread's, and a NUL-terminated string, copied.
+    let shown = unsafe { ShutdownBlockReasonCreate(hwnd, wide(reason).as_ptr()) } != 0;
+    log::info!(
+        shown;
+        "Windows asks to end the session: the VM runs, so the window says no"
+    );
+    FALSE as LRESULT
 }
 
 /// Whether the window whose handle is `hwnd` has an input context, which an input method composes
@@ -453,12 +661,11 @@ pub(super) fn hook_messages() {
     unsafe { SDL_SetWindowsMessageHook(Some(message_hook), null_mut()) };
 }
 
-/// SDL's message hook (the module doc, "Modal loops" and "A shape kept"), on the UI thread: each
-/// message SDL takes from the thread's queue, and each a window gets as a modal loop starts and
-/// while it runs. A loop's start has the window's input lift what it holds, and a drag of a
-/// window that keeps a shape is made whole steps of it ([`shape_drag`]). When the local input
-/// bridge is enabled, text forwarded to it is consumed here; otherwise SDL handles every message
-/// as it would without the hook.
+/// SDL's message hook (the module doc, "Modal loops", "A shape kept" and "Keys a program makes"),
+/// on the UI thread: each message SDL takes from the thread's queue, and each a window gets as a
+/// modal loop starts and while it runs. A loop's start has the window's input lift what it holds,
+/// a drag of a window that keeps a shape is made whole steps of it ([`shape_drag`]), and a key a
+/// program made is told; only text handed to Reims-Go is consumed here.
 unsafe extern "C" fn message_hook(_userdata: *mut c_void, msg: *mut MSG) -> bool {
     // SAFETY: SDL hands a Win32 MSG, which sdl3-sys leaves opaque without a windows-sys feature
     // of its own (it has none for this windows-sys): windows-sys's is the same C struct.
@@ -472,7 +679,30 @@ unsafe extern "C" fn message_hook(_userdata: *mut c_void, msg: *mut MSG) -> bool
         // SAFETY: a `WM_SIZING` of Windows' sizing loop, whose `lParam` is its rectangle.
         unsafe { shape_drag(msg) };
     }
+    if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
+        && let Some(key) = message_origin().and_then(program_key)
+    {
+        super::sdl_thread::sdl::program_key(msg.hwnd, key);
+    }
     UNICODE_TX.get().is_none() || forward_unicode_message(msg)
+}
+
+/// Where Windows says the message this thread handles came from; `None` where the call fails.
+fn message_origin() -> Option<INPUT_MESSAGE_ORIGIN_ID> {
+    let mut source = INPUT_MESSAGE_SOURCE::default();
+    // SAFETY: a structure to fill.
+    let told = unsafe { GetCurrentInputMessageSource(&mut source) } != FALSE;
+    told.then_some(source.originId)
+}
+
+/// How a program made the key whose message is of `origin` (the module doc, "Keys a program
+/// makes"); `None` for a keyboard's key, or one of Windows' own.
+fn program_key(origin: INPUT_MESSAGE_ORIGIN_ID) -> Option<ProgramKey> {
+    match origin {
+        IMO_INJECTED => Some(ProgramKey::Made),
+        IMO_UNAVAILABLE => Some(ProgramKey::Posted),
+        _ => None,
+    }
 }
 
 thread_local! {
@@ -577,10 +807,11 @@ fn starts_modal_loop(message: u32) -> bool {
 }
 
 /// The message box the question thread shows, while it shows one: the window whose close asks,
-/// and the box's window once it activates.
+/// what it asks, and the box's window once it activates.
 #[derive(Clone, Copy)]
 struct Asking {
     window: u64,
+    topic: Topic,
     shown: Option<usize>,
 }
 
@@ -593,8 +824,10 @@ thread_local! {
 /// box (the module doc), owned by the window whose handle is `owner`, another thread's, on this
 /// thread, and waits for its answer ([`message_box_answer`]): `None` where it did not show. Its OK
 /// is named Turn Off as it activates ([`cbt`]), and the question thread is told it shows
-/// (`dialog::shown`) and goes (`dialog::gone`).
+/// (`dialog::shown`) and goes (`dialog::gone`). While the VM is being saved it says so, with OK
+/// alone (`close::Topic`).
 pub(super) fn ask_in_a_message_box(owner: usize, window: u64) -> Option<Answer> {
+    let topic = close::topic();
     // SAFETY: a hook of this thread's own, a function with no data of its own.
     let hook = unsafe { SetWindowsHookExW(WH_CBT, Some(cbt), null_mut(), GetCurrentThreadId()) };
     if hook.is_null() {
@@ -603,32 +836,38 @@ pub(super) fn ask_in_a_message_box(owner: usize, window: u64) -> Option<Answer> 
     ASKING.with(|a| {
         a.set(Some(Asking {
             window,
+            topic,
             shown: None,
         }))
     });
-    let text = wide(close::DETAIL);
-    let caption = wide(close::QUESTION);
+    let text = wide(topic.detail());
+    let caption = wide(topic.title());
+    let buttons = if topic.turns_off() {
+        MB_OKCANCEL | MB_DEFBUTTON2
+    } else {
+        MB_OK
+    };
     // SAFETY: NUL-terminated strings that outlive the call; the owner a window of this process's.
     let chosen = unsafe {
         MessageBoxW(
             owner as HWND,
             text.as_ptr(),
             caption.as_ptr(),
-            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+            buttons | MB_ICONWARNING | MB_SETFOREGROUND,
         )
     };
     ASKING.with(|a| a.set(None));
     // SAFETY: the hook set above, on this thread.
     unsafe { UnhookWindowsHookEx(hook) };
-    message_box_answer(chosen)
+    message_box_answer(chosen, topic)
 }
 
-/// The answer of the message box, which returned `chosen`: Turn Off by its OK alone; Cancel, by
-/// its button, Return, Escape or its close, is Cancel; `None` where it did not show (0).
-fn message_box_answer(chosen: i32) -> Option<Answer> {
+/// The answer of the message box, which returned `chosen`: Turn Off by its OK alone, and only where
+/// `topic` asks for it; Cancel, by its button, Return, Escape or its close, is Cancel; `None` where it did not show (0).
+fn message_box_answer(chosen: i32, topic: Topic) -> Option<Answer> {
     match chosen {
         0 => None,
-        IDOK => Some(Answer::TurnOff),
+        IDOK if topic.turns_off() => Some(Answer::TurnOff),
         _ => Some(Answer::Cancel),
     }
 }
@@ -657,9 +896,16 @@ fn box_activated(hwnd: HWND) {
     }
     asking.shown = Some(hwnd as usize);
     ASKING.with(|a| a.set(Some(asking)));
-    let turn_off = wide(close::TURN_OFF);
-    // SAFETY: the box's window, on this thread, which shows it; a NUL-terminated name it copies.
-    unsafe { SetDlgItemTextW(hwnd, IDOK, turn_off.as_ptr()) };
+    if asking.topic.turns_off() {
+        let turn_off = wide(close::TURN_OFF);
+        // SAFETY: the box's window, on this thread, which shows it; a NUL-terminated name it copies.
+        unsafe { SetDlgItemTextW(hwnd, IDOK, turn_off.as_ptr()) };
+    }
+    if matches!(asking.topic, Topic::DiskFull | Topic::Failed) {
+        let keep = wide(asking.topic.keep());
+        // SAFETY: as above.
+        unsafe { SetDlgItemTextW(hwnd, IDCANCEL, keep.as_ptr()) };
+    }
     dialog::shown(asking.window, Ender::Window(hwnd as usize));
 }
 
@@ -718,7 +964,7 @@ struct TaskbarList2Methods {
 /// It follows the call's documented contract: the taskbar list (`CLSID_TaskbarList`) is made with
 /// `CoCreateInstance` on a thread where COM is initialised, and `HrInit` is called before any of
 /// its other methods. COM is SDL's on this thread already, single-threaded (its video start
-/// initialises it, `WIN_VideoInit`, read from SDL 3.4.18's code); the mark initialises it again
+/// initialises it, `WIN_VideoInit`, read from SDL 3.4.22's code); the mark initialises it again
 /// for itself, which COM counts, and lets that go after the list. The list is held while the mark
 /// is.
 pub(super) struct FullScreenMark {
@@ -763,7 +1009,6 @@ impl FullScreenMark {
         match unsafe { Self::mark(hwnd) } {
             Ok(mark) => {
                 log::info!(
-                    target: "reims_vgpu_window",
                     "window {title:?}: marked full screen to the shell, so a taskbar set to hide \
                      itself stays down over it"
                 );
@@ -843,7 +1088,6 @@ impl Drop for FullScreenMark {
         };
         if unmarked < 0 {
             log::debug!(
-                target: "reims_vgpu_window",
                 "the shell's full-screen mark was not taken away: {}",
                 hresult(unmarked)
             );
@@ -875,7 +1119,7 @@ unsafe fn let_go(list: Option<NonNull<TaskbarList2>>, uninitialize: bool) {
 fn unmarked(title: &str, step: &str, refused: Option<HRESULT>) {
     let refused = refused.map_or_else(String::new, |r| format!(": {}", hresult(r)));
     log::warn!(
-        target: "reims_vgpu_window", kind:% = "no full-screen mark";
+        kind:% = "no full-screen mark";
         "window {title:?}: not marked full screen to the shell ({step}{refused}), so a taskbar \
          set to hide itself can come up over it"
     );
@@ -906,9 +1150,19 @@ mod tests {
     /// where it did not show
     #[test]
     fn a_message_box_s_answer_is_turn_off_only_by_its_ok() {
-        assert_eq!(message_box_answer(IDOK), Some(Answer::TurnOff));
-        assert_eq!(message_box_answer(IDCANCEL), Some(Answer::Cancel));
-        assert_eq!(message_box_answer(0), None);
+        assert_eq!(
+            message_box_answer(IDOK, Topic::TurnOff),
+            Some(Answer::TurnOff)
+        );
+        assert_eq!(
+            message_box_answer(IDOK, Topic::Saving),
+            Some(Answer::Cancel)
+        );
+        assert_eq!(
+            message_box_answer(IDCANCEL, Topic::TurnOff),
+            Some(Answer::Cancel)
+        );
+        assert_eq!(message_box_answer(0, Topic::TurnOff), None);
     }
 
     /// Moving or sizing the window and its system menu start a modal loop (the module doc); the
@@ -922,6 +1176,34 @@ mod tests {
         assert!(starts_modal_loop(WM_ENTERMENULOOP));
         for other in [WM_EXITSIZEMOVE, WM_EXITMENULOOP, WM_KEYDOWN, WM_SYSCOMMAND] {
             assert!(!starts_modal_loop(other), "{other:#x}");
+        }
+    }
+
+    /// Windows tells a key's message posted to a window of this thread's, never shown, from a
+    /// keyboard's, as the hook reads it once the message is taken from the queue; a message made by
+    /// `SendInput` is a program's too, and a keyboard's or Windows' own is not
+    #[test]
+    fn a_key_a_program_makes_is_told_from_a_keyboard_s() {
+        use windows_sys::Win32::UI::Input::{IMO_HARDWARE, IMO_SYSTEM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, PM_REMOVE, PeekMessageW};
+        assert_eq!(program_key(IMO_INJECTED), Some(ProgramKey::Made));
+        assert_eq!(program_key(IMO_HARDWARE), None);
+        assert_eq!(program_key(IMO_SYSTEM), None);
+        /// F15's virtual key, which nothing acts on.
+        const F15: WPARAM = 0x7E;
+        let hwnd = hidden_window();
+        // SAFETY: the window made above, on this thread; MSG is plain data, for which all zeroes
+        // is a valid value.
+        unsafe {
+            assert_ne!(PostMessageW(hwnd, WM_KEYDOWN, F15, 1), FALSE);
+            let mut msg: WinMsg = std::mem::zeroed();
+            let taken = PeekMessageW(&mut msg, hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE);
+            assert_ne!(taken, FALSE, "the message posted");
+            assert_eq!(
+                message_origin().and_then(program_key),
+                Some(ProgramKey::Posted)
+            );
+            DestroyWindow(hwnd);
         }
     }
 
@@ -948,8 +1230,8 @@ mod tests {
     #[test]
     fn every_window_opens_with_the_host_input_method_off() {
         use sdl3_sys::everything::{
-            SDL_CreateWindow, SDL_DestroyWindow, SDL_INIT_VIDEO, SDL_Init, SDL_Quit,
-            SDL_WINDOW_HIDDEN,
+            SDL_CreateWindow, SDL_DestroyWindow, SDL_GetPrimaryDisplay, SDL_INIT_VIDEO, SDL_Init,
+            SDL_Quit, SDL_WINDOW_HIDDEN,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_IMMENABLED};
 
@@ -977,6 +1259,7 @@ mod tests {
                 super::super::sdl_thread::sdl::create_window(
                     &c_string(name),
                     name,
+                    SDL_GetPrimaryDisplay(),
                     (640, 360),
                     SDL_WINDOW_HIDDEN,
                 )
@@ -1039,6 +1322,24 @@ mod tests {
         };
         assert!(!hwnd.is_null(), "no window");
         hwnd
+    }
+
+    /// Windows' whole rate of a mode is the screen's own where it is that without its fraction,
+    /// cut or rounded, so a screen at 143.86 Hz offers no 143 or 144 beside it; the NTSC rates
+    /// are SDL's; the hardware's default rate is none
+    #[test]
+    fn a_whole_rate_of_windows_is_the_screen_s_own_or_as_sdl_reads_it() {
+        let read = |own: f64| [0, 1, 30, 59, 60, 119, 120, 143, 144].map(|hz| rate_of(hz, own));
+        let ntsc = |hz: f64| hz * 1000.0 / 1001.0;
+        let (n60, n120) = (ntsc(60.0), ntsc(120.0));
+        assert_eq!(
+            read(143.86),
+            [0.0, 0.0, 30.0, n60, 60.0, n120, 120.0, 143.86, 143.86]
+        );
+        assert_eq!(
+            read(59.94),
+            [0.0, 0.0, 30.0, 59.94, 59.94, n120, 120.0, 143.0, 144.0]
+        );
     }
 
     /// The person drags each edge and corner of a window that keeps 16:9, through the hook as
@@ -1128,5 +1429,34 @@ mod tests {
         );
         // SAFETY: the window made above, on this thread.
         unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// A window asked whether Windows may end the session says no, with a reason Windows can
+    /// show; before it held the session it said yes, and it handles its other messages as before.
+    #[test]
+    fn a_window_holds_the_session_s_end_with_a_reason() {
+        use windows_sys::Win32::System::Shutdown::ShutdownBlockReasonQuery;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, GetWindowTextLengthW, SendMessageW, SetWindowTextW,
+        };
+        let hwnd = hidden_window();
+        // SAFETY: the window made above, on this thread.
+        let ask = || unsafe { SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0) };
+        assert_eq!(ask(), 1, "Windows' own answer");
+        // SAFETY: as above, once.
+        unsafe { hold_session(hwnd) };
+        assert_eq!(ask(), 0);
+        let mut reason = [0u16; 256];
+        let mut len = reason.len() as u32;
+        // SAFETY: the buffer and its length.
+        let read = unsafe { ShutdownBlockReasonQuery(hwnd, reason.as_mut_ptr(), &mut len) };
+        assert_ne!(read, 0, "no reason");
+        assert!(String::from_utf16_lossy(&reason).starts_with(HOLDS));
+        // SAFETY: as above, with a NUL-terminated title.
+        unsafe {
+            SetWindowTextW(hwnd, wide("title").as_ptr());
+            assert_eq!(GetWindowTextLengthW(hwnd), 5);
+            DestroyWindow(hwnd);
+        }
     }
 }

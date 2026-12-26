@@ -10,11 +10,13 @@
 
 use crate::host::Profile;
 use crate::paths;
-use anyhow::{Context, Result, bail};
+use crate::webcam::Webcam;
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const CONFIG_FILE: &str = "vm.toml";
 
@@ -56,7 +58,13 @@ pub(crate) const RETIRED_PER_VM: [&str; 5] = [
 pub struct VmConfig {
     pub name: String,
     pub profile: Profile,
+    /// Its vCPUs, all of its cores' threads together.
     pub cpus: u32,
+    /// The threads of each of an x86-64 VM's cores, 1 or 2: `cpus` is that many times the cores.
+    /// None, as every VM has where nobody chose it, lays `cpus` out by the host at each start
+    /// ([`crate::create::cpu_layout`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads_per_core: Option<u32>,
     pub memory_mib: u64,
     /// The system disk, relative to the VM's directory unless absolute.
     pub disk: PathBuf,
@@ -68,6 +76,14 @@ pub struct VmConfig {
     pub stop_timeout_secs: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
+    /// Whether the guest is given the host's Wi-Fi and Bluetooth ([`crate::wireless`]); saved
+    /// only when on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wireless: bool,
+    /// The host's camera the guest is given while the VM runs ([`crate::webcam`]); saved only when
+    /// it is not off.
+    #[serde(default, skip_serializing_if = "Webcam::is_off")]
+    pub webcam: Webcam,
     /// The guest's graphics device ([`VmConfig::graphics`]): None, as settings an older
     /// reims-ctl saved may have it, is reims-vgpu's own device, the default. A create saves it
     /// by name.
@@ -119,6 +135,14 @@ impl ImageFormat {
         match self {
             ImageFormat::Qcow2 => "qcow2",
             ImageFormat::Raw => "raw",
+        }
+    }
+
+    /// The extension reims-ctl gives the file of an image it copies in this format.
+    pub fn ext(self) -> &'static str {
+        match self {
+            ImageFormat::Qcow2 => "qcow2",
+            ImageFormat::Raw => "img",
         }
     }
 
@@ -181,8 +205,8 @@ pub enum Graphics {
     /// reims-vgpu's kexts, which reims-ctl puts in the VM's OpenCore image
     /// ([`crate::prebuilt`]), on the VM's displays ([`Display`]), each in a window of the
     /// library's. The default. Settings an older reims-ctl saved for apple-gfx, Apple's
-    /// paravirtualized GPU, which reims-vgpu no longer has, read as it ([`crate::migrate`] makes
-    /// their OpenCore image again for it).
+    /// paravirtualized GPU, which reims-vgpu no longer has, read as it (a start makes their
+    /// OpenCore image again for it, [`crate::runtime::prepare`]).
     #[default]
     #[serde(alias = "apple-gfx")]
     ReimsVgpu,
@@ -212,8 +236,8 @@ impl Graphics {
     /// Its name for the interface's choice and `show`.
     pub fn describe(self) -> &'static str {
         match self {
-            Graphics::ReimsVgpu => "reims-vgpu, its own GPU device and macOS drivers",
-            Graphics::VmwareSvga => "VMware SVGA, no GPU acceleration",
+            Graphics::ReimsVgpu => "reims-vgpu, with macOS drivers",
+            Graphics::VmwareSvga => "VMware SVGA, no acceleration",
         }
     }
 
@@ -280,73 +304,6 @@ impl DiskController {
             .find(|d| d.id() == s.trim())
             .with_context(|| format!("the disk controller is ahci, nvme or virtio, not {s:?}"))
     }
-}
-
-/// Host cache policy for an x86-64 VM's system disk.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum DiskCache {
-    /// QEMU's default (`writeback` with flushes forwarded to the host, except
-    /// during installation when `cache.no-flush=on` is added automatically).
-    #[default]
-    Default,
-    /// Host page cache enabled (`cache.direct=off`), guest flushes forwarded.
-    Writeback,
-    /// Bypass host page cache (`cache.direct=on`), guest flushes forwarded.
-    None,
-    /// Host page cache enabled and guest flushes ignored (`cache.direct=off,cache.no-flush=on`).
-    Unsafe,
-}
-
-impl DiskCache {
-    pub const ALL: [DiskCache; 4] = [
-        DiskCache::Default,
-        DiskCache::Writeback,
-        DiskCache::None,
-        DiskCache::Unsafe,
-    ];
-
-    pub fn id(self) -> &'static str {
-        match self {
-            DiskCache::Default => "default",
-            DiskCache::Writeback => "writeback",
-            DiskCache::None => "none",
-            DiskCache::Unsafe => "unsafe",
-        }
-    }
-
-    pub fn parse(s: &str) -> Result<DiskCache> {
-        let low = s.trim().to_ascii_lowercase();
-        DiskCache::ALL
-            .into_iter()
-            .find(|c| c.id() == low)
-            .with_context(|| format!("disk cache is default, writeback, none or unsafe, not {s:?}"))
-    }
-
-    pub fn is_default(&self) -> bool {
-        *self == DiskCache::Default
-    }
-}
-
-/// Reports whether `path` is a Windows raw physical disk or volume/partition
-/// device path (`\\.\PhysicalDriveN`, `\\.\HarddiskVolumeN`,
-/// `\\.\HarddiskNPartitionM`, `\\.\Volume{...}`, or `\\?\Volume{...}`),
-/// excluding extended-length regular file paths like `\\?\D:\...`.
-pub fn is_windows_raw_device(path: &Path) -> bool {
-    let norm = path.to_string_lossy().replace('/', "\\");
-    let rest = if let Some(r) = norm.strip_prefix(r"\\.\") {
-        r
-    } else if let Some(r) = norm.strip_prefix(r"\\?\") {
-        let low = r.to_ascii_lowercase();
-        return low.starts_with("volume{");
-    } else {
-        return false;
-    };
-    let low = rest.to_ascii_lowercase();
-    low.starts_with("physicaldrive")
-        || low.starts_with("harddiskvolume")
-        || low.starts_with("harddisk")
-        || low.starts_with("volume{")
 }
 
 /// reims-vgpu's displays, one by default and up to [`DISPLAYS_MAX`], each in a window of its own:
@@ -694,7 +651,7 @@ pub struct Gpu {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_id: Option<u32>,
     /// The GPU's PCI vendor and device IDs in hex, `10de:2204`, which the loader lists first, its
-    /// other GPUs and every driver kept: `MESA_VK_DEVICE_SELECT` and `VK_LOADER_DEVICE_SELECT`
+    /// other GPUs of its driver kept: `MESA_VK_DEVICE_SELECT` and `VK_LOADER_DEVICE_SELECT`
     /// ([`crate::gpu`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub select: Option<String>,
@@ -756,10 +713,37 @@ impl Gpu {
 #[serde(default)]
 pub struct Audio {
     pub enabled: bool,
-    /// QEMU's audio backend (`pipewire`, `pa`, `alsa`, `none`), used as named; by default, the
-    /// first whose server or device answers at each start (`install::default_audio_backend`).
+    /// QEMU's audio backend (`pipewire`, `pa`, `alsa`, `coreaudio`, `none`), used as named; by
+    /// default, the first whose server or device answers at each start
+    /// (`install::default_audio_backend`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// How the VM's microphone (the input stream) is routed on the host ([`AudioStream`]): the
+    /// host's default device by default, the behaviour a VM with audio on has, so the setting adds
+    /// to it and changes nothing on its own. [`AudioStream::Off`] is the user's choice, for the
+    /// person's privacy, where the guest is to record silence.
+    #[serde(default)]
+    pub input: AudioStream,
+    /// How the VM's speaker (the output stream) is routed on the host ([`AudioStream`]): the
+    /// host's default device by default, so the VM is heard.
+    #[serde(default)]
+    pub output: AudioStream,
+}
+
+/// The backend that plays and records nothing: the guest has its sound devices all the same.
+pub const SILENT: &str = "none";
+
+impl Audio {
+    /// Has the VM no sound devices (`None`), or ones that are heard on the host, or not. A backend
+    /// that was picked is kept, but where it is the other of the two.
+    pub fn hear(&mut self, heard: Option<bool>) {
+        self.enabled = heard.is_some();
+        match heard {
+            Some(true) if self.backend.as_deref() == Some(SILENT) => self.backend = None,
+            Some(false) => self.backend = Some(SILENT.into()),
+            _ => {}
+        }
+    }
 }
 
 impl Default for Audio {
@@ -767,7 +751,87 @@ impl Default for Audio {
         Audio {
             enabled: true,
             backend: None,
+            // Both streams follow the host's default device, the behaviour a VM with audio on had
+            // before the setting existed; the setting only adds off and a pinned device to it.
+            input: AudioStream::Default,
+            output: AudioStream::Default,
         }
+    }
+}
+
+/// How one of a VM's sound streams, its microphone or its speaker, is routed on the host. The
+/// virtio sound device stays present in each case (so an x86-64 macOS guest's Safari still finds
+/// an audio device, [`VmConfig::incompatibilities`]); the setting chooses only where its samples
+/// come from or go to.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum AudioStream {
+    /// The stream is routed to a `none` audiodev: the device is there but it records or plays
+    /// silence. The host's microphone is never read, and the guest's output is never heard.
+    Off,
+    /// The stream follows the host's default device, on the chosen audio backend. The default, the
+    /// behaviour a VM with audio on had before the setting existed, so a VM saved then keeps it.
+    #[default]
+    Default,
+    /// The stream is pinned to the named host device. Only the Linux backends (`pipewire`, `pa`,
+    /// `alsa`) can pin a device; `coreaudio` (macOS) and `dsound` (Windows) always follow the
+    /// system default, so a start on them falls back to the default, with a warning
+    /// ([`crate::qemu::stream_fallback`]).
+    Device(String),
+}
+
+impl AudioStream {
+    /// Whether the stream is off: the device records or plays silence.
+    pub fn is_off(&self) -> bool {
+        matches!(self, AudioStream::Off)
+    }
+
+    /// The host device this stream is pinned to, where it is pinned.
+    pub fn pinned(&self) -> Option<&str> {
+        match self {
+            AudioStream::Device(d) => Some(d),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for AudioStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AudioStream::Off => f.write_str("off"),
+            AudioStream::Default => f.write_str("default"),
+            AudioStream::Device(d) => f.write_str(d),
+        }
+    }
+}
+
+impl std::str::FromStr for AudioStream {
+    type Err = std::convert::Infallible;
+
+    /// `off` and `default`, in any case of letters, are the two words; anything else is a device
+    /// name, kept as given. Taking them in any case means an old vm.toml that a past reims-ctl saved
+    /// as `Off` or `OFF` reads back as off, never as a device of that name; a host device named off
+    /// or default cannot be pinned, which the `set` command's help says.
+    fn from_str(s: &str) -> std::result::Result<AudioStream, Self::Err> {
+        Ok(match s.to_ascii_lowercase().as_str() {
+            "off" => AudioStream::Off,
+            "default" => AudioStream::Default,
+            _ => AudioStream::Device(s.to_string()),
+        })
+    }
+}
+
+impl Serialize for AudioStream {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for AudioStream {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<AudioStream, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(s.parse().unwrap())
     }
 }
 
@@ -1023,8 +1087,8 @@ impl Forward {
 #[serde(default)]
 pub struct Logs {
     /// The library's log at `level`, the guest's serial console and QEMU's timestamps, into
-    /// `logs/`. Off, QEMU's log still keeps QEMU's own errors, and the library's warnings and
-    /// device resets, which reims-ctl's warnings read.
+    /// `logs/`. Off, QEMU's log still keeps QEMU's own errors, and the library's warnings,
+    /// device resets and pick of a GPU, which reims-ctl's warnings and `show` read.
     pub enabled: bool,
     /// `REIMS_VGPU_LOG`'s filter: a level, and `target=level` pairs.
     pub level: String,
@@ -1074,9 +1138,6 @@ pub struct Q35 {
     /// installer may boot instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_controller: Option<DiskController>,
-    /// Host I/O cache mode for the system disk.
-    #[serde(default, skip_serializing_if = "DiskCache::is_default")]
-    pub disk_cache: DiskCache,
     /// The system disk's AHCI port, on [`DiskController::Ahci`]: 3, after OpenCore's 2.
     #[serde(default = "default_disk_port")]
     pub disk_port: u32,
@@ -1155,35 +1216,120 @@ pub struct Vmapple {
     /// Saved as text, `0x` and 16 hex digits: TOML's integers stop at 2^63, below many ECIDs.
     #[serde(with = "ecid")]
     pub ecid: u64,
+    /// The serial number macOS reads (`IOPlatformSerialNumber`): a new VM's is a
+    /// [`random_serial`]. None, as an earlier reims-ctl left it, is QEMU's own,
+    /// [`QEMU_SERIAL`], which such a VM keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+}
+
+/// The serial number an arm64 VM has where none is given: `vmapple-cfg`'s default
+/// (hw/vmapple/cfg.c).
+pub const QEMU_SERIAL: &str = "1234";
+
+/// Refuses a serial number an arm64 VM can't be given: `vmapple-cfg` holds 31 bytes of it, and
+/// letters and digits alone reach macOS as they are.
+pub fn check_serial(serial: &str) -> Result<()> {
+    let ok = (1..=31).contains(&serial.len()) && serial.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !ok {
+        bail!(
+            "a serial number is 1 to 31 letters and digits, such as REIMS4K7PXW2M9Q, or new for a \
+             random one, not {serial:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A serial number of a VM's own: `REIMS` and 10 letters and digits from the OS's random source,
+/// without I, O, 0 and 1, which look alike. At 15 characters it is longer than a Mac's, which has
+/// 14 at most, so it is no real Mac's.
+pub fn random_serial() -> String {
+    const OF: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut b = [0u8; 10];
+    getrandom::fill(&mut b).expect("the OS's random source");
+    let own = b.iter().map(|x| char::from(OF[usize::from(x % 32)]));
+    "REIMS".chars().chain(own).collect()
+}
+
+/// The serial number QEMU's arguments `args` give an arm64 VM, by a `-global` in either of its
+/// forms, `vmapple-cfg.serial=X` and `driver=vmapple-cfg,property=serial,value=X`; the last where
+/// there are several, as QEMU takes it.
+fn serial_in(args: &[String]) -> Option<&str> {
+    args.windows(2)
+        .rev()
+        .filter(|w| matches!(w[0].as_str(), "-global" | "--global"))
+        .find_map(|w| {
+            if let Some(v) = w[1].strip_prefix("vmapple-cfg.serial=") {
+                return Some(v);
+            }
+            let of = |key| w[1].split(',').find_map(|o| o.strip_prefix(key));
+            (of("driver=") == Some("vmapple-cfg") && of("property=") == Some("serial"))
+                .then(|| of("value="))
+                .flatten()
+        })
 }
 
 /// An ECID in settings: written as `"0x…"`, and read from that, from decimal text, or from an
-/// integer, as settings of an earlier reims-ctl hold it.
+/// integer, as settings of an earlier reims-ctl hold it, or settings written by hand: one past
+/// 2^63 too, which TOML need not hold and the toml crate reads.
 mod ecid {
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error, de::Unexpected, de::Visitor};
 
     pub fn serialize<S: Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&format!("{v:#018x}"))
+        s.serialize_str(&text(*v))
+    }
+
+    fn text(ecid: u64) -> String {
+        format!("{ecid:#018x}")
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Ecid {
-            Int(i64),
-            Text(String),
-        }
-        match Ecid::deserialize(d)? {
-            Ecid::Int(i) => u64::try_from(i).map_err(D::Error::custom),
-            Ecid::Text(t) => {
+        struct Ecid;
+        impl Visitor<'_> for Ecid {
+            type Value = u64;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an ECID, a number from 0 to 2^64 - 1, as \"0xc208f7eafebdc581\"")
+            }
+
+            fn visit_u64<E: Error>(self, v: u64) -> Result<u64, E> {
+                Ok(v)
+            }
+
+            fn visit_i64<E: Error>(self, v: i64) -> Result<u64, E> {
+                u64::try_from(v).map_err(|_| E::invalid_value(Unexpected::Signed(v), &self))
+            }
+
+            fn visit_str<E: Error>(self, t: &str) -> Result<u64, E> {
                 let t = t.trim();
                 match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
                     Some(hex) => u64::from_str_radix(hex, 16),
                     None => t.parse(),
                 }
-                .map_err(|e| D::Error::custom(format!("ecid {t:?}: {e}")))
+                .map_err(|e| E::custom(format!("ecid {t:?}: {e}")))
             }
         }
+        d.deserialize_any(Ecid)
+    }
+
+    /// `settings`, the text of a VM's `vm.toml`, with an ECID that is an integer past 2^63 as the
+    /// text [`serialize`] writes: a save edits the file with toml_edit, whose integers end there.
+    pub fn as_text(mut settings: String) -> String {
+        #[derive(Deserialize)]
+        struct Settings {
+            vmapple: Vmapple,
+        }
+        #[derive(Deserialize)]
+        struct Vmapple {
+            ecid: toml::Spanned<u64>,
+        }
+        if let Ok(s) = toml::from_str::<Settings>(&settings)
+            && i64::try_from(*s.vmapple.ecid.get_ref()).is_err()
+        {
+            let ecid = s.vmapple.ecid;
+            settings.replace_range(ecid.span(), &format!("\"{}\"", text(*ecid.get_ref())));
+        }
+        settings
     }
 }
 
@@ -1287,13 +1433,55 @@ pub fn parse_usb_port(p: &str) -> Option<(u32, &str)> {
 }
 
 impl VmConfig {
+    /// Refuses settings no VM can have, and those that lack the ones of its machine.
     pub fn check(&self) -> Result<()> {
+        self.check_settings()?;
+        match self.profile {
+            Profile::Q35X86_64 if self.q35.is_none() => {
+                bail!("{}: no [q35] settings", self.name)
+            }
+            Profile::VmappleArm64 if self.vmapple.is_none() => {
+                bail!("{}: no [vmapple] settings", self.name)
+            }
+            _ => {}
+        }
+        if self.q35.as_ref().is_some_and(|q| q.installer.is_some())
+            && let Err(e) = check_installer_memory(self.memory_mib)
+        {
+            bail!(
+                "{}: {e}: give it more, or eject the installer if macOS is installed",
+                self.name
+            );
+        }
+        if let Some(s) = self.vmapple.as_ref().and_then(|v| v.serial.as_ref()) {
+            check_serial(s).with_context(|| self.name.clone())?;
+        }
+        Ok(())
+    }
+
+    /// [`VmConfig::check`] but for the machine's own settings, which a create has only once the VM
+    /// is made.
+    pub fn check_settings(&self) -> Result<()> {
         check_name(&self.name)?;
         if self.cpus == 0 || self.cpus > 256 {
             bail!("cpus must be 1 to 256, not {}", self.cpus);
         }
-        if self.memory_mib < 2048 {
-            bail!("memory must be at least 2 GiB, not {} MiB", self.memory_mib);
+        match self.threads_per_core {
+            None => {}
+            Some(_) if self.profile != Profile::Q35X86_64 => {
+                bail!("threads per core are an x86-64 VM's: an arm64 VM's cores have one each")
+            }
+            Some(1) => {}
+            Some(2) if self.cpus.is_multiple_of(2) => {}
+            Some(2) => bail!(
+                "{} CPUs can't be cores of 2 threads each: give an even number of CPUs, or 1 \
+                 thread per core",
+                self.cpus
+            ),
+            Some(n) => bail!("threads per core must be 1 or 2, not {n}"),
+        }
+        if self.memory_mib < LEAST_MEMORY_MIB {
+            bail!("memory must be at least 2 GB, not {} MB", self.memory_mib);
         }
         self.display.check()?;
         self.gpu.selected()?;
@@ -1304,16 +1492,39 @@ impl VmConfig {
         check_mac(&self.network.mac)?;
         self.network.check().with_context(|| self.name.clone())?;
         self.check_usb()?;
-        self.check_host_disks()?;
-        match self.profile {
-            Profile::Q35X86_64 if self.q35.is_none() => {
-                bail!("{}: no [q35] settings", self.name)
-            }
-            Profile::VmappleArm64 if self.vmapple.is_none() => {
-                bail!("{}: no [vmapple] settings", self.name)
-            }
-            _ => {}
+        self.check_host_disks()
+    }
+
+    /// The serial number the VM's extra QEMU arguments give an arm64 VM, which goes before
+    /// [`Vmapple::serial`].
+    pub fn serial_in_extra_args(&self) -> Option<&str> {
+        serial_in(&self.extra_args)
+    }
+
+    /// Gives an arm64 VM the serial number `serial`, or a random one for `new`. Refused where the
+    /// VM's extra QEMU arguments give one, which would go before it.
+    pub fn set_serial(&mut self, serial: &str) -> Result<()> {
+        let held = self.serial_in_extra_args().map(String::from);
+        let Some(v) = &mut self.vmapple else {
+            bail!(
+                "{}: an x86-64 VM's serial number is in its OpenCore image; only an arm64 VM's \
+                 can be set",
+                self.name
+            );
+        };
+        if let Some(held) = held {
+            bail!(
+                "{}: its extra QEMU arguments already give it the serial number {held}, which goes \
+                 before a saved one: take -global vmapple-cfg.serial out of them first",
+                self.name
+            );
         }
+        v.serial = Some(if serial == "new" {
+            random_serial()
+        } else {
+            check_serial(serial)?;
+            serial.into()
+        });
         Ok(())
     }
 
@@ -1322,7 +1533,9 @@ impl VmConfig {
     /// which QEMU would refuse by its id; and an ID or port that names no device.
     fn check_usb(&self) -> Result<()> {
         let max = |p| crate::usb::devices_max(p);
-        if self.usb.len() > max(self.profile) {
+        // The webcam is one of them.
+        let n = self.usb.len() + usize::from(!self.webcam.is_off());
+        if n > max(self.profile) {
             let (this, other, other_max) = match self.profile {
                 Profile::Q35X86_64 => ("an x86-64", "an arm64", max(Profile::VmappleArm64)),
                 Profile::VmappleArm64 => ("an arm64", "an x86-64", max(Profile::Q35X86_64)),
@@ -1331,7 +1544,7 @@ impl VmConfig {
                 "{}: {this} VM takes {} USB devices at most ({other} VM takes {other_max}), not {}",
                 self.name,
                 max(self.profile),
-                self.usb.len()
+                n
             );
         }
         for (i, u) in self.usb.iter().enumerate() {
@@ -1343,7 +1556,7 @@ impl VmConfig {
                 bail!("{}: USB device {} is chosen twice", self.name, u.id);
             }
         }
-        Ok(())
+        crate::webcam::check(self)
     }
 
     /// Refuses host disks the VM cannot be given: more than the SATA ports its own disks leave
@@ -1396,11 +1609,11 @@ impl VmConfig {
 
 impl VmConfig {
     /// What in these settings the VM's guest does not work with, each a sentence to show the
-    /// user: audio off, without which the streaming players of Apple's browser fail
-    /// (docs/qemu.md, "x86-64 macOS guests: audio").
+    /// user; empty for an arm64 VM. For an x86-64 VM: audio off, without which the streaming
+    /// players of Apple's browser fail (docs/qemu.md, "x86-64 macOS guests: audio").
     pub fn incompatibilities(&self) -> Vec<String> {
         let mut w = Vec::new();
-        if !self.audio.enabled {
+        if self.profile == Profile::Q35X86_64 && !self.audio.enabled {
             w.push(format!(
                 "Audio is off, and without an audio device an x86-64 macOS guest's Safari can't \
                  play YouTube or other streaming video. Turn it on; to keep the guest silent, \
@@ -1417,6 +1630,35 @@ pub fn stop_timeout(secs: u64) -> Option<std::time::Duration> {
     (secs != 0).then(|| std::time::Duration::from_secs(secs))
 }
 
+/// The least memory a VM has.
+pub const LEAST_MEMORY_MIB: u64 = 2048;
+
+/// The least memory of a VM with a macOS installer attached: what every installer reims-ctl
+/// downloads starts with. macOS 26's keeps what it writes in a file system in memory whose size,
+/// 2.5 GB, is its own and not the VM's: where the kernel can't give that, the mount fails, launchd
+/// panics with `boot task failure: restore-datapartition`, and the VM restarts without end.
+/// **Measured** with the recovery images Apple offered in December 2026: macOS 26's panics so at
+/// each boot in 2.5 GB, and starts in 3 GB; macOS 14's starts in 2.5 GB. Which macOS an installer
+/// holds is not known of an image the user gives, so the least is one for all.
+pub const INSTALLER_LEAST_MEMORY_MIB: u64 = 3072;
+
+/// Refuses less memory than a VM with a macOS installer has at least
+/// ([`INSTALLER_LEAST_MEMORY_MIB`]).
+pub fn check_installer_memory(memory_mib: u64) -> Result<()> {
+    if memory_mib < INSTALLER_LEAST_MEMORY_MIB {
+        bail!(
+            "a VM with a macOS installer needs at least {} of memory, not {}, as macOS 26's \
+             doesn't start with less",
+            format_mib(INSTALLER_LEAST_MEMORY_MIB),
+            format_mib(memory_mib)
+        );
+    }
+    Ok(())
+}
+
+/// What [`check_name`] takes.
+pub const NAME_IS: &str = "1 to 64 letters, digits, '-', '_' or '.', not starting with '-' or '.'";
+
 pub fn check_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 64
@@ -1425,9 +1667,7 @@ pub fn check_name(name: &str) -> Result<()> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if !ok {
-        bail!(
-            "a VM's name is 1 to 64 letters, digits, '-', '_' or '.', not starting with '-' or '.': {name:?}"
-        );
+        bail!("a VM's name is {NAME_IS}: {name:?}");
     }
     Ok(())
 }
@@ -1444,6 +1684,33 @@ pub fn check_env_name(k: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The two halves of `kv`, KEY=VALUE, split at its first `=`; `what` names the flag or field that
+/// takes it where it has none.
+pub fn key_value<'a>(kv: &'a str, what: &str) -> Result<(&'a str, &'a str)> {
+    kv.split_once('=')
+        .with_context(|| format!("{what} takes KEY=VALUE, not {kv:?}"))
+}
+
+/// The forwards that the interface's field gives, as `--forward` takes each, a comma between two.
+pub fn parse_forwards(text: &str) -> Result<Vec<Forward>> {
+    text.split([',', ' '])
+        .filter(|typed| !typed.is_empty())
+        .map(Forward::parse)
+        .collect()
+}
+
+/// The variables that the interface's field gives, `KEY=VALUE` pairs as [`split_args`] reads them.
+pub fn parse_env(text: &str) -> Result<BTreeMap<String, String>> {
+    let what = "extra environment";
+    (split_args(text, what)?.iter())
+        .map(|kv| {
+            let (k, v) = key_value(kv, what)?;
+            check_env_name(k)?;
+            Ok((k.into(), v.into()))
+        })
+        .collect()
 }
 
 /// The words of `text`, one shell-quoted string as `--extra-args` and the interface's fields take
@@ -1544,7 +1811,7 @@ pub fn random_mac() -> String {
     format!("52:54:00:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2])
 }
 
-/// A size such as `8G`, `8GiB`, `512M` or `1.5T`, in MiB; a bare number is GiB.
+/// A size such as `8 GB`, `8G`, `8GiB`, `512M` or `1.5T`, in MiB; a bare number is GiB.
 pub fn parse_size_mib(s: &str) -> Result<u64> {
     let t = s.trim();
     let split = t
@@ -1553,12 +1820,12 @@ pub fn parse_size_mib(s: &str) -> Result<u64> {
     let (num, unit) = t.split_at(split);
     let n: f64 = num
         .parse()
-        .with_context(|| format!("not a size: {s:?} (try 8G or 512M)"))?;
+        .with_context(|| format!("not a size: {s:?} (try 8 GB or 512 MB)"))?;
     let mul = match unit.trim().to_ascii_lowercase().as_str() {
         "" | "g" | "gb" | "gib" => 1024.0,
         "m" | "mb" | "mib" => 1.0,
         "t" | "tb" | "tib" => 1024.0 * 1024.0,
-        _ => bail!("not a size: {s:?} (try 8G or 512M)"),
+        _ => bail!("not a size: {s:?} (try 8 GB or 512 MB)"),
     };
     let mib = (n * mul).round();
     if !(1.0..=1e12).contains(&mib) {
@@ -1567,11 +1834,12 @@ pub fn parse_size_mib(s: &str) -> Result<u64> {
     Ok(mib as u64)
 }
 
+/// `mib` as reims-ctl writes sizes everywhere, "8 GB" or "1536 MB", which [`parse_size_mib`] reads.
 pub fn format_mib(mib: u64) -> String {
     if mib >= 1024 && mib.is_multiple_of(1024) {
-        format!("{}G", mib / 1024)
+        format!("{} GB", mib / 1024)
     } else {
-        format!("{mib}M")
+        format!("{mib} MB")
     }
 }
 
@@ -1581,25 +1849,50 @@ pub struct Vm {
     pub config: VmConfig,
 }
 
+/// Whether `dir`, a VM's directory, is not there: deleted or moved by hand, or on a drive that isn't
+/// attached. False where the host can't tell, as of a share that doesn't answer.
+pub fn gone(dir: &Path) -> bool {
+    std::fs::metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Whether `dir`, which is [`gone`], may only be out of reach, on a drive that isn't attached: the
+/// outermost directory on its path that isn't there is where a drive goes ([`drive`]), or is a
+/// link, to somewhere that isn't there.
+pub fn away(dir: &Path) -> bool {
+    (dir.ancestors().take_while(|p| gone(p)).last())
+        .is_some_and(|first| drive(first) || first.is_symlink())
+}
+
+/// Whether `p` is where a host puts a drive: on Windows a drive's root, on macOS a directory in
+/// /Volumes, and on Linux one in /mnt, /media or /run/media, or in a user's in the last two.
+fn drive(p: &Path) -> bool {
+    if cfg!(windows) {
+        return p.parent().is_none();
+    }
+    let below = |base: &str| {
+        p.strip_prefix(base)
+            .map_or(0, |rest| rest.components().count())
+    };
+    let one = below("/Volumes") == 1 || below("/mnt") == 1;
+    one || matches!(below("/media"), 1 | 2) || matches!(below("/run/media"), 1 | 2)
+}
+
+/// What to do about the VM `name`, whose directory is [`gone`], as a command says it.
+pub fn ways_on_gone(name: &str) -> String {
+    format!(
+        "attach the drive it is on, or put the folder back; or take {name} off the list with \
+         reims-ctl delete {name}"
+    )
+}
+
 impl Vm {
     pub fn load(dir: &Path) -> Result<Vm> {
-        Self::load_checked(dir, None)
-    }
-
-    pub fn load_checked(dir: &Path, expected: Option<&str>) -> Result<Vm> {
-        use sha2::{Digest, Sha256};
+        if gone(dir) {
+            bail!("its folder, {}, is not there", paths::tilde(dir));
+        }
         let file = dir.join(CONFIG_FILE);
         let text =
             std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
-        if let Some(hash) = expected {
-            let actual: String = Sha256::digest(text.as_bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            if !hash.eq_ignore_ascii_case(&actual) {
-                bail!("configuration changed since suspend: {}", file.display());
-            }
-        }
         let config: VmConfig =
             toml::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
         Ok(Vm {
@@ -1611,15 +1904,34 @@ impl Vm {
     /// Writes the settings into `vm.toml`, over the file as it is: what another build of
     /// reims-ctl wrote there and this one does not know stays in its place and form, and the
     /// keys an older build wrote that this one retired ([`RETIRED`]) go
-    /// ([`crate::record::text_over`]). Refused, with the file left as it is, where this build
-    /// can't read it, or can't keep what it holds through the save ([`crate::record::Refused`]).
+    /// ([`crate::record::text_over`]). An ECID that is an integer past 2^63 becomes text
+    /// (`ecid::as_text`). Refused, with the file left as it is, where this build
+    /// can't read it, or can't keep what it holds through the save ([`crate::record::Refused`]);
+    /// and while the VM is suspended ([`crate::suspend`]), as it comes back with those it had, or
+    /// held by another command ([`crate::hold`]), as a start is by one that saves them too.
     pub fn save(&self) -> Result<()> {
+        let _held = crate::hold::of(self, crate::hold::SAVING)?;
+        crate::suspend::refuse_saved(self, "its settings can't change")?;
         self.config.check()?;
         let file = self.dir.join(CONFIG_FILE);
-        let old = crate::record::old_text(&file)?;
+        let old = crate::record::old_text(&file)?.map(ecid::as_text);
         let text = crate::record::text_over(&self.config, &file, old.as_deref(), &RETIRED)?;
         crate::record::replace(&file, text.as_bytes())
             .with_context(|| format!("write {}", file.display()))
+    }
+
+    /// Changes the settings of the VM in `dir` by `change` and saves them ([`Vm::save`]): on the
+    /// settings as they are once the VM is held for it ([`crate::hold::to_save`]), so what another
+    /// command saved until then stays. Nothing is saved where `change` fails. What takes long, as
+    /// a look at the host's GPUs, is done before it: it holds the VM. Returns the VM as saved, and
+    /// what `change` did.
+    pub fn change<T>(dir: &Path, change: impl FnOnce(&mut Vm) -> Result<T>) -> Result<(Vm, T)> {
+        let _held = crate::hold::to_save(Vm::load(dir)?.name(), dir)?;
+        let mut vm = Vm::load(dir)?;
+        crate::suspend::refuse_saved(&vm, "its settings can't change")?;
+        let done = change(&mut vm)?;
+        vm.save()?;
+        Ok((vm, done))
     }
 
     pub fn name(&self) -> &str {
@@ -1639,10 +1951,6 @@ impl Vm {
     }
 
     pub fn disk(&self) -> PathBuf {
-        if is_windows_raw_device(&self.config.disk) {
-            let s = self.config.disk.to_string_lossy().replace('/', "\\");
-            return PathBuf::from(s.trim_end_matches('\\'));
-        }
         self.path(&self.config.disk)
     }
 
@@ -1699,41 +2007,40 @@ impl Vm {
         PathBuf::from(name)
     }
 
-    /// The QMP socket a start makes the VM's QEMU listen on. On Windows it stays at `qmp.sock`
-    /// in the VM's directory whenever that path fits and the volume supports reparse points
-    /// (NTFS / ReFS), preserving compatibility with external desktop launchers and USB relays,
-    /// and falls back to [`qmp_socket_outside`] in `%TEMP%\reims-ctl` on exFAT/FAT32 or long
-    /// paths. Elsewhere it is [`qmp_socket_in`] the VM's directory where that path fits, and the
-    /// same socket outside it where it does not.
+    /// The QMP socket a start makes the VM's QEMU listen on. On Windows it is
+    /// [`qmp_socket_outside`] the VM's directory, in the runtime directory, for every VM: Windows
+    /// makes a Unix socket a reparse point, which exFAT and FAT32 do not hold, so QEMU could not
+    /// listen in a VM's directory on such a drive. Elsewhere it is there too for a VM whose
+    /// directory takes no socket ([`crate::os::refuses_sockets`]), and otherwise [`qmp_socket_in`] the VM's
+    /// directory where that path fits, and the same socket outside it where it does not.
     pub fn qmp_socket_made(&self) -> PathBuf {
         let (runtime, short) = (paths::runtime_dir(), paths::short_runtime_dir());
-        #[cfg(windows)]
-        {
-            let own = self.dir.join(OWN_QMP_SOCKET);
-            if own.as_os_str().len() < 100 && crate::os::supports_unix_sockets(&self.dir) {
-                return own;
-            }
+        if crate::os::refuses_sockets(&self.dir) {
             qmp_socket_outside(&self.dir, &runtime, &short)
-        }
-        #[cfg(not(windows))]
-        {
+        } else {
             qmp_socket_in(&self.dir, &runtime, &short)
         }
     }
 
-    /// The QMP socket of the VM's QEMU: the one a start makes ([`Vm::qmp_socket_made`]), or
-    /// the alternate location (`qmp.sock` in the VM's directory vs. the runtime directory) where
-    /// only that one exists ([`found_socket`]).
+    /// The QMP socket of the VM's QEMU: the one that is there ([`found_socket`]), outside the VM's
+    /// directory or in it, and where none is, the one a start makes ([`Vm::qmp_socket_made`]). On
+    /// Windows a VM that an earlier reims-ctl started, still running after an update, has it in
+    /// `%TEMP%` (before 2026-12-24) or in its directory (before 2026-12-06): it is reached there,
+    /// and a stop shuts it down.
     pub fn qmp_socket(&self) -> PathBuf {
-        let made = self.qmp_socket_made();
-        let own = self.dir.join(OWN_QMP_SOCKET);
-        let fallback = if made == own {
-            let (runtime, short) = (paths::runtime_dir(), paths::short_runtime_dir());
-            qmp_socket_outside(&self.dir, &runtime, &short)
-        } else {
-            own
-        };
-        found_socket(made, fallback, |p| std::fs::symlink_metadata(p).is_ok())
+        let (runtime, short) = (paths::runtime_dir(), paths::short_runtime_dir());
+        let earlier = cfg!(windows).then_some(short.as_path());
+        let places = qmp_sockets(&self.dir, &runtime, &short, earlier);
+        found_socket(places, |p| std::fs::symlink_metadata(p).is_ok())
+            .unwrap_or_else(|| self.qmp_socket_made())
+    }
+
+    /// The socket a suspend and a start pass the VM's state on (`suspend/packed.rs`): there
+    /// only meanwhile, and outside the VM's directory on every file system, beside where its QMP
+    /// socket goes ([`qmp_socket_outside`]).
+    pub fn state_socket(&self) -> PathBuf {
+        let (runtime, short) = (paths::runtime_dir(), paths::short_runtime_dir());
+        qmp_socket_outside(&self.dir, &runtime, &short).with_extension("mig")
     }
 }
 
@@ -1750,8 +2057,9 @@ const SOCKET_PATH_MAX: usize = if cfg!(windows) { 107 } else { 103 };
 
 /// Refuses `socket`, a QMP socket's path, where it is longer than a Unix socket's path can be
 /// ([`SOCKET_PATH_MAX`]), saying the path and its length, before QEMU runs: on Windows, a long
-/// `%TEMP%` (a long user name, or a profile kept elsewhere) leaves the runtime directory no room
-/// for [`qmp_socket_outside`]'s name. Elsewhere the short runtime directory always has room.
+/// user name, or a profile kept elsewhere, can leave neither `%LOCALAPPDATA%`'s runtime directory
+/// nor `%TEMP%`'s room for [`qmp_socket_outside`]'s name. Elsewhere the short runtime directory
+/// always has room.
 pub fn check_socket_path(socket: &Path) -> Result<()> {
     let len = socket.as_os_str().len();
     if len > SOCKET_PATH_MAX {
@@ -1768,12 +2076,13 @@ pub fn check_socket_path(socket: &Path) -> Result<()> {
 /// The name of a QMP socket in the VM's own directory.
 const OWN_QMP_SOCKET: &str = "qmp.sock";
 
-/// 16 hex digits of the FNV-1a hash of `bytes`, a socket's name in the runtime directory.
-fn hashed_name(bytes: &[u8]) -> String {
+/// 16 hex digits of the FNV-1a hash of `path`, a name for what belongs to it kept elsewhere.
+pub(crate) fn path_hash(path: &Path) -> String {
+    let bytes = path.as_os_str().as_encoded_bytes();
     let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
-    format!("{hash:016x}.qmp")
+    format!("{hash:016x}")
 }
 
 /// The QMP socket of the VM in `dir`: `qmp.sock` in `dir` where that path is shorter than 100
@@ -1781,7 +2090,6 @@ fn hashed_name(bytes: &[u8]) -> String {
 /// [`qmp_socket_outside`] `dir`, named for the directory, as on Windows. A socket named for the
 /// VM would be one socket for same-named VMs of two lists of VMs, and the second QEMU to start
 /// would take its path from the first.
-#[cfg(any(not(windows), test))]
 pub fn qmp_socket_in(dir: &Path, runtime: &Path, short: &Path) -> PathBuf {
     let own = dir.join(OWN_QMP_SOCKET);
     if own.as_os_str().len() < 100 {
@@ -1800,8 +2108,7 @@ pub fn qmp_socket_in(dir: &Path, runtime: &Path, short: &Path) -> PathBuf {
 /// ([`Registry::load`]), and `status` and `stop` find it from the registry; and on Windows a
 /// path in another case, the drive letter's among them, is the same directory.
 pub fn qmp_socket_outside(dir: &Path, runtime: &Path, short: &Path) -> PathBuf {
-    let spelled = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let name = hashed_name(spelled.as_os_str().as_encoded_bytes());
+    let name = format!("{}.qmp", path_hash(&paths::real(dir)));
     let hashed = runtime.join(&name);
     if hashed.as_os_str().len() <= SOCKET_PATH_MAX {
         return hashed;
@@ -1809,14 +2116,20 @@ pub fn qmp_socket_outside(dir: &Path, runtime: &Path, short: &Path) -> PathBuf {
     short.join(name)
 }
 
-/// `made`, the socket a start makes, unless `present` finds nothing there and finds `earlier`,
-/// where an earlier reims-ctl made one: then `earlier`.
-fn found_socket(made: PathBuf, earlier: PathBuf, present: impl Fn(&Path) -> bool) -> PathBuf {
-    if made != earlier && !present(&made) && present(&earlier) {
-        earlier
-    } else {
-        made
-    }
+/// Where the QMP socket of the VM in `dir` can be, in the order to look: outside `dir` where a
+/// start makes it ([`qmp_socket_outside`]), there in the `earlier` runtime directory, where an
+/// earlier reims-ctl had another, and `dir`'s own.
+fn qmp_sockets(dir: &Path, runtime: &Path, short: &Path, earlier: Option<&Path>) -> Vec<PathBuf> {
+    let mut places = vec![qmp_socket_outside(dir, runtime, short)];
+    places.extend(earlier.map(|e| qmp_socket_outside(dir, e, short)));
+    places.push(dir.join(OWN_QMP_SOCKET));
+    places
+}
+
+/// The first of `places`, a VM's QMP sockets, that is `present`: its directory's own comes last,
+/// as it can be what a crash of an earlier run left.
+fn found_socket(places: Vec<PathBuf>, present: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    places.into_iter().find(|p| present(p))
 }
 
 // ---------------------------------------------------------------- the registry
@@ -1853,26 +2166,85 @@ impl Registry {
         Ok(reg)
     }
 
+    /// Changes the registry by `change`, on the list as it is then: another reims-ctl that changes
+    /// it at once does so before or after, so neither's change is lost ([`changing`]). Refused,
+    /// with the list left as it was, where another holds it for [`CHANGE_WAIT`] and changes
+    /// nothing. `progress` is told what the user is to know of it.
+    pub fn change<T>(
+        progress: &mut dyn FnMut(&str),
+        change: impl FnOnce(&mut Registry) -> Result<T>,
+    ) -> Result<T> {
+        Registry::change_within(Some(CHANGE_WAIT), progress, change)
+    }
+
+    /// [`Registry::change`], waiting for as long as another holds the list, which `progress` is
+    /// told once: for a VM just made, over an hour's download, which no command puts on the list
+    /// later.
+    pub fn change_once_free<T>(
+        progress: &mut dyn FnMut(&str),
+        change: impl FnOnce(&mut Registry) -> Result<T>,
+    ) -> Result<T> {
+        Registry::change_within(None, progress, change)
+    }
+
+    /// Fails where the registry's lock can't be opened, so that no change of it can be made
+    /// ([`changing`]), with what mends that: asked before a create's download, which would
+    /// otherwise end in a VM that is on no list.
+    pub fn changeable() -> Result<()> {
+        let path = paths::registry_file().with_extension("lock");
+        std::fs::create_dir_all(paths::config_dir()).map_err(|e| unopened(&path, e))?;
+        let began = Instant::now();
+        while let Err(e) = open_lock(&path) {
+            // On Windows a virus scanner can hold the file for a moment.
+            if began.elapsed() >= CHANGE_TELL {
+                return Err(unopened(&path, e));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    fn change_within<T>(
+        wait: Option<Duration>,
+        progress: &mut dyn FnMut(&str),
+        change: impl FnOnce(&mut Registry) -> Result<T>,
+    ) -> Result<T> {
+        let _alone = changing(wait, progress)?;
+        let mut reg = Registry::load()?;
+        let done = change(&mut reg)?;
+        reg.save()?;
+        Ok(done)
+    }
+
     /// Writes the registry over its file as it is, keeping what another build of reims-ctl wrote
     /// there in its place and form ([`crate::record::text_over`]); refused, with the file left as
     /// it is, where this build can't read it or keep what it holds ([`crate::record::Refused`]).
     pub fn save(&self) -> Result<()> {
         let file = paths::registry_file();
         std::fs::create_dir_all(file.parent().unwrap())?;
-        let old = crate::record::old_text(&file)?;
-        let text = crate::record::text_over(self, &file, old.as_deref(), &[])?;
-        crate::record::replace(&file, text.as_bytes())
-            .with_context(|| format!("write {}", file.display()))
+        crate::record::save(self, &file, &[])
     }
 
     pub fn find(&self, name: &str) -> Option<&Entry> {
         self.vms.iter().find(|e| e.name == name)
     }
 
-    pub fn add(&mut self, name: &str, dir: &Path) -> Result<()> {
-        if self.find(name).is_some() {
-            bail!("a VM named {name} already exists");
+    /// Refuses `name` for a new VM where one on the list has it, also one whose directory is
+    /// [`gone`], as it may be on a drive that isn't attached: the refusal says what to do then.
+    pub fn check_free(&self, name: &str) -> Result<()> {
+        match self.find(name) {
+            Some(e) if gone(&e.dir) => bail!(
+                "a VM named {name} is on the list already, and its folder, {}, is not there: {}",
+                paths::tilde(&e.dir),
+                ways_on_gone(name)
+            ),
+            Some(_) => bail!("a VM named {name} already exists"),
+            None => Ok(()),
         }
+    }
+
+    pub fn add(&mut self, name: &str, dir: &Path) -> Result<()> {
+        self.check_free(name)?;
         self.vms.push(Entry {
             name: name.into(),
             dir: dir.to_path_buf(),
@@ -1886,18 +2258,274 @@ impl Registry {
         Some(self.vms.remove(i))
     }
 
+    /// The entry of the VM named `name`; where there is none, the refusal says what lists them.
+    pub fn entry(&self, name: &str) -> Result<&Entry> {
+        self.find(name)
+            .with_context(|| format!("no VM named {name} (reims-ctl list shows them)"))
+    }
+
     /// The VM named `name`.
     pub fn open(&self, name: &str) -> Result<Vm> {
-        let e = self
-            .find(name)
-            .with_context(|| format!("no VM named {name} (reims-ctl list shows them)"))?;
-        Vm::load(&e.dir)
+        let dir = &self.entry(name)?.dir;
+        Vm::load(dir).map_err(|e| match gone(dir) {
+            true => anyhow!("{name} can't be used: {e:#}: {}", ways_on_gone(name)),
+            false => e,
+        })
+    }
+}
+
+/// How long a change of the registry waits for another reims-ctl that holds it and changes
+/// nothing ([`changing`]). A change takes milliseconds, and seconds where the disk is busy, as its
+/// save waits for the disk. A test's waits longer: it may run where a drive takes longer than this
+/// for one save.
+const CHANGE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 600 } else { 30 });
+
+/// How long a change waits before it says what for ([`Registry::change_once_free`]).
+const CHANGE_TELL: Duration = Duration::from_secs(1);
+
+/// The lock of a change of the registry, let go of as it drops.
+struct Changing {
+    lock: std::fs::File,
+    /// The file that names this process as the lock's holder ([`crate::hold::by`]).
+    by: PathBuf,
+}
+
+impl Drop for Changing {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.by);
+        // Not left to the close, as a hold's (hold.rs): a child another thread forked holds the
+        // file on until it runs its program.
+        let _ = self.lock.unlock();
+    }
+}
+
+/// Opens the registry's lock, `path`, made where there is none.
+fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).truncate(false).write(true).open(path)
+}
+
+/// The error of the registry's lock, `path`, that opening it ended in `e`, with what mends it where
+/// this can tell: one a reims-ctl run with sudo made is root's.
+fn unopened(path: &Path, e: std::io::Error) -> anyhow::Error {
+    let dir = path.parent().unwrap_or(path);
+    let mend = if path.is_dir() {
+        format!(
+            ". It is a folder, which reims-ctl never makes. Remove it: rmdir {}",
+            quote_word(&path.display().to_string())
+        )
+    } else if crate::os::is_anothers(path) || crate::os::is_anothers(dir) {
+        format!(
+            ". It is another user's, as a reims-ctl run with sudo leaves it. Make it yours: sudo \
+             chown -R {} {}",
+            crate::disks::user(),
+            quote_word(&dir.display().to_string())
+        )
+    } else {
+        String::new()
+    };
+    let lock = paths::tilde(path);
+    anyhow::anyhow!(
+        "the list of VMs can't be changed: opening its lock, {lock}, failed ({e}){mend}"
+    )
+}
+
+/// Keeps every other reims-ctl from changing the registry until what it returns drops: a lock on
+/// `vms.lock`, beside it, which the OS lets go of however its holder ends, so a dead one keeps
+/// nobody out.
+///
+/// Where another holds it, this waits, and once `wait` is over it waits as long again where the
+/// registry changed meanwhile: only one that holds it so long and changes nothing, as one stopped
+/// by Ctrl-Z in the middle, ends it in a refusal that names it. With no `wait` it goes on waiting,
+/// and `progress` is told once for whom.
+///
+/// None, and the change goes on without, only where the file system has no locks (some network
+/// ones'), where no wait would bring one: `progress` is told so.
+fn changing(wait: Option<Duration>, progress: &mut dyn FnMut(&str)) -> Result<Option<Changing>> {
+    let registry = paths::registry_file();
+    let path = registry.with_extension("lock");
+    let by = registry.with_extension("lock-by");
+    std::fs::create_dir_all(registry.parent().unwrap()).map_err(|e| unopened(&path, e))?;
+    let (began, mut told) = (Instant::now(), false);
+    let (mut since, mut seen) = (began, std::fs::read(&registry).ok());
+    let mut unopened_since = None;
+    loop {
+        let opened = open_lock(&path);
+        if opened.is_ok() {
+            unopened_since = None;
+        }
+        match opened {
+            Ok(lock) => match lock.try_lock() {
+                Ok(()) => {
+                    let _ = std::fs::write(&by, crate::hold::by("changing it"));
+                    return Ok(Some(Changing { lock, by }));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(_)) => {
+                    progress(&format!(
+                        "the list of VMs, {}, is on a file system without locks: don't create or \
+                         delete VMs with two reims-ctl at once",
+                        paths::tilde(&registry)
+                    ));
+                    return Ok(None);
+                }
+            },
+            // On Windows a virus scanner can hold the file for a moment, at the end of a long wait
+            // for another reims-ctl too.
+            Err(e) => {
+                let first = *unopened_since.get_or_insert_with(Instant::now);
+                if first.elapsed() >= wait.unwrap_or(CHANGE_WAIT) {
+                    return Err(unopened(&path, e));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+        }
+        if wait.is_some_and(|w| since.elapsed() >= w) {
+            let now = std::fs::read(&registry).ok();
+            if now == seen {
+                let holder = crate::hold::holder(&by);
+                bail!("{}", holder.refusal("the list of VMs", "the list"));
+            }
+            (since, seen) = (Instant::now(), now);
+        }
+        if wait.is_none() && !told && began.elapsed() >= CHANGE_TELL {
+            told = true;
+            progress(&format!(
+                "waiting to put the VM on the list of VMs: {}",
+                crate::hold::holder(&by).is_doing()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A directory that isn't there may be on a drive that isn't attached where the first that
+    /// isn't is the drive's own, or a link; a directory deleted from one that is there is not.
+    #[test]
+    fn a_folder_on_a_drive_that_is_not_attached_is_told_from_a_deleted_one() {
+        let env = crate::testenv::Env::new("folder-gone");
+        let dir = env.root.join("vms/x");
+        assert!(gone(&dir) && !away(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!gone(&dir) && !away(&dir));
+        #[cfg(windows)]
+        assert!(drive(Path::new(r"D:\")) && !drive(Path::new(r"D:\vms")));
+        #[cfg(unix)]
+        {
+            for (p, is) in [
+                ("/Volumes/USB", true),
+                ("/Volumes/USB/vms", false),
+                ("/mnt/data", true),
+                ("/media/me", true),
+                ("/run/media/me/USB", true),
+                ("/run/media/me/USB/vms", false),
+                ("/home/me", false),
+            ] {
+                assert_eq!(drive(Path::new(p)), is, "{p}");
+            }
+            let link = env.root.join("drive");
+            std::os::unix::fs::symlink(env.root.join("not-attached"), &link).unwrap();
+            assert!(gone(&link.join("vms/x")) && away(&link.join("vms/x")));
+        }
+    }
+
+    /// A sound stream reads back from its word: `off`, `default`, or a device name; anything that
+    /// is not one of the two words is a device, round-tripping through the config unchanged. A
+    /// device named `off` or `default` cannot be written, which is why the two words win.
+    #[test]
+    fn an_audio_stream_is_off_default_or_a_device_name() {
+        let roundtrip = |s: AudioStream| {
+            let toml = toml::to_string(&Audio {
+                input: s.clone(),
+                ..Audio::default()
+            })
+            .unwrap();
+            let back: Audio = toml::from_str(&toml).unwrap();
+            back.input
+        };
+        assert_eq!("off".parse::<AudioStream>().unwrap(), AudioStream::Off);
+        assert_eq!(
+            "default".parse::<AudioStream>().unwrap(),
+            AudioStream::Default
+        );
+        assert_eq!(
+            "USB Audio".parse::<AudioStream>().unwrap(),
+            AudioStream::Device("USB Audio".into())
+        );
+        assert_eq!(AudioStream::Off.to_string(), "off");
+        assert_eq!(AudioStream::Default.to_string(), "default");
+        assert_eq!(AudioStream::Device("hw:0".into()).to_string(), "hw:0");
+        for s in [
+            AudioStream::Off,
+            AudioStream::Default,
+            AudioStream::Device("alsa_output.pci".into()),
+        ] {
+            assert_eq!(roundtrip(s.clone()), s);
+        }
+        assert_eq!(AudioStream::Off.pinned(), None);
+        assert_eq!(AudioStream::Device("x".into()).pinned(), Some("x"));
+        assert!(AudioStream::Off.is_off() && !AudioStream::Default.is_off());
+    }
+
+    /// A save over an existing `vm.toml` keeps each microphone and speaker choice, so `set` is
+    /// never refused for a choice the file can't hold (the save refuses what does not read back as
+    /// it was given, `crate::record::text_over`). Every direction and every value, device names
+    /// with a space, a comma, quotes, a colon and non-ASCII letters among them.
+    #[test]
+    fn a_saved_audio_choice_reads_back_as_it_was_given() {
+        let base = r#"
+            name = "t"
+            profile = "q35-x86_64"
+            cpus = 2
+            memory_mib = 4096
+            disk = "disk.qcow2"
+            [q35]
+            opencore = "opencore.qcow2"
+            firmware_code = "OVMF_CODE.fd"
+            firmware_vars = "OVMF_VARS.fd"
+        "#;
+        let mut cfg: VmConfig = toml::from_str(base).unwrap();
+        let old = toml::to_string_pretty(&cfg).unwrap();
+        let devices = [
+            AudioStream::Off,
+            AudioStream::Default,
+            AudioStream::Device("Built-in Microphone".into()),
+            AudioStream::Device("alsa_output.pci, HDMI".into()),
+            AudioStream::Device("he said \"mic\"".into()),
+            AudioStream::Device("hw:CARD=PCH,DEV=0".into()),
+            AudioStream::Device("Mikrofon (Büro) 🎙".into()),
+        ];
+        for a in &devices {
+            for b in &devices {
+                cfg.audio.input = a.clone();
+                cfg.audio.output = b.clone();
+                let text =
+                    crate::record::text_over(&cfg, Path::new("vm.toml"), Some(&old), &RETIRED)
+                        .unwrap_or_else(|e| panic!("save refused for {a:?}/{b:?}: {e:#}"));
+                let back: VmConfig = toml::from_str(&text).unwrap();
+                assert_eq!(&back.audio.input, a, "input {a:?}");
+                assert_eq!(&back.audio.output, b, "output {b:?}");
+            }
+        }
+    }
+
+    /// A new VM's microphone and speaker both follow the host's default device, the behaviour a VM
+    /// with audio on had before the setting existed, so the setting changes nothing on its own; a
+    /// VM saved then, whose `vm.toml` names neither stream, reads back the same, not off.
+    #[test]
+    fn audio_streams_default_to_following_the_host_default() {
+        assert_eq!(Audio::default().input, AudioStream::Default);
+        assert_eq!(Audio::default().output, AudioStream::Default);
+        assert_eq!(AudioStream::default(), AudioStream::Default);
+        let old: Audio = toml::from_str("enabled = true\n").unwrap();
+        assert_eq!(old.input, AudioStream::Default);
+        assert_eq!(old.output, AudioStream::Default);
+    }
 
     /// A qcow2 image's version is read from its header, 2 or 3; a raw image, a file shorter than
     /// the header and a missing file have none.
@@ -2132,8 +2760,8 @@ pub(crate) mod tests {
         assert_eq!(parse_size_mib("1T").unwrap(), 1024 * 1024);
         assert!(parse_size_mib("eight").is_err());
         assert!(parse_size_mib("8Q").is_err());
-        assert_eq!(format_mib(8192), "8G");
-        assert_eq!(format_mib(1536), "1536M");
+        assert_eq!(format_mib(8192), "8 GB");
+        assert_eq!(format_mib(1536), "1536 MB");
     }
 
     /// A MAC is what QEMU's mac property takes, and nothing more: a ',' would add options to
@@ -2213,7 +2841,7 @@ pub(crate) mod tests {
         let tmp = std::env::temp_dir().join(&name);
         #[cfg(unix)]
         let short_tmp = Path::new("/tmp").join(&name);
-        // Windows' short directory is the runtime one (`paths::short_runtime_dir`).
+        // Windows' short directory is in the temporary one too (`paths::short_runtime_dir`).
         #[cfg(windows)]
         let short_tmp = tmp.join("short");
         for d in [&tmp, &short_tmp] {
@@ -2227,6 +2855,49 @@ pub(crate) mod tests {
         }
         assert!(s.as_os_str().len() <= SOCKET_PATH_MAX, "{}", s.display());
         bound.unwrap_or_else(|e| panic!("{}: {e}", s.display()));
+    }
+
+    /// On Linux and macOS a VM whose directory takes no socket, as one on an exFAT drive, here one
+    /// its user may not write into, has its QMP socket outside it, in the private directory a start
+    /// makes for it, and it is found there. In any other directory it stays the VM's own, and
+    /// the socket tried there is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_vm_whose_directory_takes_no_socket_has_its_qmp_socket_outside() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root may write into any.
+        if crate::os::uid() == 0 {
+            return;
+        }
+        let _env = crate::testenv::Env::new("no-sockets");
+        // Short, so that `qmp.sock` fits in it where `$TMPDIR` is long.
+        let dir = PathBuf::from(format!("/tmp/rctl-no-sock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        let vm = Vm {
+            dir: dir.clone(),
+            config: x86_64_config(),
+        };
+        let own = vm.qmp_socket_made();
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        mode(0o500);
+        let outside = vm.qmp_socket_made();
+        let made = crate::qemu::run_dirs(&vm);
+        mode(0o700);
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, "").unwrap();
+        let found = vm.qmp_socket();
+        std::fs::remove_file(&outside).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!((own, left), (dir.join(OWN_QMP_SOCKET), 0));
+        assert_ne!(outside.parent(), Some(dir.as_path()));
+        assert_eq!(outside.extension(), Some("qmp".as_ref()));
+        assert_eq!(found, outside);
+        let of = made
+            .iter()
+            .find(|d| Some(d.path.as_path()) == outside.parent());
+        assert!(of.is_some_and(|d| d.private));
     }
 
     /// Two VMs of one name, in two lists of VMs, in directories too long for their own sockets,
@@ -2294,9 +2965,9 @@ pub(crate) mod tests {
     /// A VM's socket outside its directory is named for the directory: every VM's in the
     /// runtime directory, whatever its directory's file system or length, two VMs' apart however
     /// they are named (same-named VMs of two lists among them), and the same at every ask. A
-    /// `%TEMP%` as Windows makes it for the longest profile folder of its accounts' names (20
-    /// characters, then `.` and a computer's or domain's name of 15) has room; one with no room
-    /// for it puts it in the short directory.
+    /// `%LOCALAPPDATA%` or `%TEMP%` as Windows makes it for the longest profile folder of its
+    /// accounts' names (20 characters, then `.` and a computer's or domain's name of 15) has room;
+    /// one with no room for it puts it in the short directory.
     #[test]
     fn a_socket_outside_the_vm_s_directory_is_named_for_the_directory() {
         let runtime = Path::new(r"C:\Users\u\AppData\Local\Temp\reims-ctl");
@@ -2325,15 +2996,16 @@ pub(crate) mod tests {
         }
         let long_dir = format!(r"E:\{}", "d".repeat(200));
         assert_eq!(at(&long_dir).parent(), Some(runtime));
-        // The worst case of Windows' own layout: C:\Users\<profile>\AppData\Local\Temp.
+        // The worst case of Windows' own layout: C:\Users\<profile>\AppData\Local.
         let profile = format!("{}.{}", "u".repeat(20), "D".repeat(15));
-        let temp = Path::new(r"C:\Users")
-            .join(profile)
-            .join(r"AppData\Local\Temp\reims-ctl");
-        let s = qmp_socket_outside(Path::new(r"E:\vms\mac"), &temp, short);
-        assert_eq!(s.parent(), Some(temp.as_path()));
-        assert!(s.as_os_str().len() <= SOCKET_PATH_MAX, "{}", s.display());
-        check_socket_path(&s).unwrap();
+        let local = Path::new(r"C:\Users").join(profile).join(r"AppData\Local");
+        for at in [r"reims-ctl\run", r"Temp\reims-ctl"] {
+            let runtime = local.join(at);
+            let s = qmp_socket_outside(Path::new(r"E:\vms\mac"), &runtime, short);
+            assert_eq!(s.parent(), Some(runtime.as_path()));
+            assert!(s.as_os_str().len() <= SOCKET_PATH_MAX, "{}", s.display());
+            check_socket_path(&s).unwrap();
+        }
         // The room left: a runtime directory of SOCKET_PATH_MAX less 21 bytes fits, one byte
         // more does not.
         let mac = Path::new(r"E:\vms\mac");
@@ -2377,25 +3049,36 @@ pub(crate) mod tests {
         }
     }
 
-    /// The socket a reader asks is the one a start makes; where nothing is there and an earlier
-    /// reims-ctl's is, as a VM started before an update has it, that one; never one that is
-    /// there over the one a start made.
+    /// The socket a reader asks is the one that is there: the one outside the VM's directory
+    /// before one in it, as a VM a reims-ctl from before an update started has it; and between them
+    /// the one in the runtime directory an earlier reims-ctl had, `%TEMP%`'s on Windows. Where none
+    /// is there it is the one a start makes.
     #[test]
-    fn a_reader_finds_a_socket_an_earlier_reims_ctl_made_where_alone() {
+    fn a_reader_finds_the_socket_that_is_there() {
         let (made, earlier) = (
             PathBuf::from("/run/m.qmp"),
             PathBuf::from("/vms/a/qmp.sock"),
         );
         let found = |there: &[&PathBuf]| {
-            found_socket(made.clone(), earlier.clone(), |p| {
+            found_socket(vec![made.clone(), earlier.clone()], |p| {
                 there.iter().any(|t| t.as_path() == p)
             })
         };
-        assert_eq!(found(&[]), made);
-        assert_eq!(found(&[&made]), made);
-        assert_eq!(found(&[&made, &earlier]), made);
-        assert_eq!(found(&[&earlier]), earlier);
-        assert_eq!(found_socket(made.clone(), made.clone(), |_| false), made);
+        let (dir, run, temp) = (Path::new("/vms/a"), Path::new("/run"), Path::new("/temp"));
+        let places = qmp_sockets(dir, run, temp, Some(temp));
+        assert_eq!(places[0], qmp_socket_outside(dir, run, temp));
+        assert_eq!(places[1], temp.join(places[0].file_name().unwrap()));
+        assert_eq!(places[2..], [dir.join(OWN_QMP_SOCKET)]);
+        for (i, at) in places.iter().enumerate() {
+            let found = found_socket(places.clone(), |p| places[i..].iter().any(|t| t == p));
+            assert_eq!(found.as_ref(), Some(at));
+        }
+        let now = [places[0].clone(), places[2].clone()];
+        assert_eq!(qmp_sockets(dir, run, temp, None), now);
+        assert_eq!(found(&[]), None);
+        assert_eq!(found(&[&made]).as_ref(), Some(&made));
+        assert_eq!(found(&[&made, &earlier]).as_ref(), Some(&made));
+        assert_eq!(found(&[&earlier]).as_ref(), Some(&earlier));
         // A VM's own, with no socket where a start makes it: a directory too long for a socket
         // of its own here, so that one is outside it on every host.
         let id = std::process::id();
@@ -2414,8 +3097,8 @@ pub(crate) mod tests {
         assert_eq!(alone, earlier);
     }
 
-    /// On Windows a socket binds in the runtime directory, `%TEMP%\reims-ctl`, at a path of
-    /// SOCKET_PATH_MAX bytes, and a path a byte longer is refused before Winsock sees it.
+    /// On Windows a socket binds in the runtime directory, `%LOCALAPPDATA%\reims-ctl\run`, at a
+    /// path of SOCKET_PATH_MAX bytes, and a path a byte longer is refused before Winsock sees it.
     #[cfg(windows)]
     #[test]
     fn a_socket_of_the_longest_path_binds_in_the_runtime_directory() {
@@ -2434,16 +3117,61 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&past);
     }
 
+    /// A VM with a macOS installer attached has at least the memory the installer starts with, and
+    /// one without can have less.
+    #[test]
+    fn a_vm_with_an_installer_has_the_memory_it_starts_with() {
+        let mut c = x86_64_config();
+        c.memory_mib = INSTALLER_LEAST_MEMORY_MIB;
+        c.check().unwrap();
+        c.memory_mib = 2560;
+        assert_eq!(
+            c.check().unwrap_err().to_string(),
+            "t: a VM with a macOS installer needs at least 3 GB of memory, not 2560 MB, as macOS \
+             26's doesn't start with less: give it more, or eject the installer if macOS is \
+             installed"
+        );
+        c.q35.as_mut().unwrap().installer = None;
+        c.check().unwrap();
+    }
+
+    /// A core's threads are 1 or 2, two of an even count alone, and an arm64 VM's settings name
+    /// none; a VM's file has none where nobody chose them.
+    #[test]
+    fn a_core_has_one_or_two_threads() {
+        let checked = |cpus, threads| {
+            let c = VmConfig {
+                cpus,
+                threads_per_core: threads,
+                ..x86_64_config()
+            };
+            c.check().map_err(|e| format!("{e:#}"))
+        };
+        for (cpus, threads) in [(7, None), (7, Some(1)), (16, Some(2))] {
+            assert_eq!(checked(cpus, threads), Ok(()));
+        }
+        let odd = checked(7, Some(2)).unwrap_err();
+        let said = "7 CPUs can't be cores of 2 threads each: give an even number of CPUs";
+        assert!(odd.contains(said), "{odd}");
+        let three = checked(12, Some(3)).unwrap_err();
+        assert!(three.contains("must be 1 or 2, not 3"), "{three}");
+        let file = toml::to_string(&x86_64_config()).unwrap();
+        assert!(!file.contains("threads_per_core"), "{file}");
+    }
+
     pub(crate) fn x86_64_config() -> VmConfig {
         VmConfig {
             name: "t".into(),
             profile: Profile::Q35X86_64,
             cpus: 4,
+            threads_per_core: None,
             memory_mib: 8192,
             disk: "disk.qcow2".into(),
             disk_format: ImageFormat::Qcow2,
             stop_timeout_secs: 90,
             extra_args: vec!["-boot".into(), "menu=on".into()],
+            wireless: false,
+            webcam: Webcam::Off,
             graphics: None,
             display: Display::default(),
             gpu: Gpu {
@@ -2471,7 +3199,6 @@ pub(crate) mod tests {
                 cpu_model: default_cpu_model(),
                 cpu_flags: default_cpu_flags(),
                 disk_controller: Some(DiskController::Nvme),
-                disk_cache: DiskCache::Default,
                 disk_port: 3,
             }),
             vmapple: None,
@@ -2592,6 +3319,7 @@ pub(crate) mod tests {
         a.vmapple = Some(Vmapple {
             aux: "aux.img".into(),
             ecid: 0x9e35_f01e_dc0c_5536,
+            serial: None,
         });
         a.usb = many(5);
         assert_eq!(
@@ -2998,12 +3726,72 @@ pub(crate) mod tests {
         crate::record::assert_unreadable_refused(&paths::registry_file(), &|| reg.save());
     }
 
-    /// Two saves of the registry at once, as two reims-ctl open make them, here from two threads,
-    /// each saving a list of its own over and over: every read of the file meanwhile is one list
-    /// whole, never a mix of the two or a cut, and every save succeeds; the last rename wins.
+    /// A VM's settings and the list of VMs are each on the disk before the save's rename gives them
+    /// their name.
     #[test]
-    fn two_saves_of_the_registry_at_once_leave_one_list_whole() {
-        let _env = crate::testenv::Env::new("registry-two-saves");
+    fn a_vms_settings_and_the_list_are_synced_before_they_are_renamed() {
+        let env = crate::testenv::Env::new("synced-settings");
+        let vm = Vm {
+            dir: env.root.join("t"),
+            config: x86_64_config(),
+        };
+        let synced = crate::record::assert_synced_before_renamed;
+        synced(&vm.dir.join(CONFIG_FILE), &|| vm.save());
+        let mut reg = Registry::default();
+        reg.add("a", Path::new("/vms/a")).unwrap();
+        synced(&paths::registry_file(), &|| reg.save());
+    }
+
+    /// Changes of a VM's settings made at once, as by two `reims-ctl set`, here from two threads,
+    /// each of another setting over and over, all stay; one that fails saves nothing. The two start
+    /// each change together, so that one waits for one change of the other's, however long a busy
+    /// disk makes a save, and not for all of them.
+    #[test]
+    fn two_changes_of_a_vms_settings_at_once_are_both_kept() {
+        let env = crate::testenv::Env::new("vm-two-changes");
+        let vm = Vm {
+            dir: env.root.join("t"),
+            config: x86_64_config(),
+        };
+        std::fs::create_dir_all(&vm.dir).unwrap();
+        vm.save().unwrap();
+        let (timeout, memory) = (vm.config.stop_timeout_secs, vm.config.memory_mib);
+        let together = std::sync::Barrier::new(2);
+        // Each one's refusals: a panic would leave the other at the barrier.
+        let changes = |change: fn(&mut VmConfig)| -> Vec<String> {
+            let each = |_| {
+                together.wait();
+                let done = Vm::change(&vm.dir, |vm| {
+                    change(&mut vm.config);
+                    Ok(())
+                });
+                done.err().map(|e| format!("{e:#}"))
+            };
+            (0..50).filter_map(each).collect()
+        };
+        let refused = std::thread::scope(|s| {
+            let other = s.spawn(|| changes(|c| c.stop_timeout_secs += 1));
+            [changes(|c| c.memory_mib += 1), other.join().unwrap()].concat()
+        });
+        assert!(refused.is_empty(), "{refused:?}");
+        let failed = Vm::change(&vm.dir, |vm| -> Result<()> {
+            vm.config.memory_mib = 1;
+            bail!("no")
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "no");
+        let now = Vm::load(&vm.dir).unwrap().config;
+        assert_eq!(
+            (now.stop_timeout_secs, now.memory_mib),
+            (timeout + 50, memory + 50)
+        );
+    }
+
+    /// Saves two lists of VMs over each other from two threads, each its own 100 times through
+    /// `save`, and gives each save's refusal, once it checked that every read of the registry
+    /// meanwhile was one list whole, never a mix of the two or a cut, and that no save left its
+    /// file behind. The two start each save together, so that one waits for one save of the other's,
+    /// however long a busy disk makes it, and not for all of them.
+    fn two_savers_of_the_registry(save: fn(&Registry) -> Result<()>) -> Vec<String> {
         let list = |name: &str| {
             let mut reg = Registry::default();
             // Many VMs, so that a write takes a while.
@@ -3016,12 +3804,15 @@ pub(crate) mod tests {
         let lists = [list("a"), list("b")];
         lists[0].save().unwrap();
         let done = std::sync::atomic::AtomicBool::new(false);
-        let (failed, torn) = std::thread::scope(|s| {
+        let together = &std::sync::Barrier::new(2);
+        let (refused, torn) = std::thread::scope(|s| {
             let savers = lists.each_ref().map(|reg| {
                 s.spawn(move || {
-                    (0..100)
-                        .filter_map(|_| reg.save().err().map(|e| format!("{e:#}")))
-                        .collect::<Vec<String>>()
+                    let each = |_| {
+                        together.wait();
+                        save(reg).err().map(|e| format!("{e:#}"))
+                    };
+                    (0..100).filter_map(each).collect::<Vec<String>>()
                 })
             });
             // How many reads were not one list whole, and the first few.
@@ -3040,22 +3831,232 @@ pub(crate) mod tests {
                 }
                 torn
             });
-            let failed: Vec<String> = savers.into_iter().flat_map(|t| t.join().unwrap()).collect();
+            let refused: Vec<String> = savers.into_iter().flat_map(|t| t.join().unwrap()).collect();
             done.store(true, std::sync::atomic::Ordering::Relaxed);
-            (failed, reader.join().unwrap())
+            (refused, reader.join().unwrap())
         });
-        assert!(
-            torn.0 == 0 && failed.is_empty(),
-            "{} reads not one list whole, as {:?}; {} saves failed, as {:?}",
-            torn.0,
-            torn.1,
-            failed.len(),
-            failed.first()
-        );
+        assert_eq!(torn.0, 0, "reads not one list whole, as {:?}", torn.1);
         assert_eq!(
             crate::record::left_beside(&paths::registry_file()),
             Vec::<PathBuf>::new()
         );
+        refused
+    }
+
+    /// Two saves of the registry at once, as two reims-ctl open make them ([`Registry::change`],
+    /// which takes the registry's lock), leave one list whole, and each succeeds.
+    #[test]
+    fn two_saves_of_the_registry_at_once_both_succeed() {
+        let _env = crate::testenv::Env::new("registry-two-saves");
+        let refused = two_savers_of_the_registry(|list| {
+            Registry::change(&mut |_| (), |now| {
+                now.clone_from(list);
+                Ok(())
+            })
+        });
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    /// Two saves that take no lock, as where the file system has none, leave one list whole too.
+    /// That each succeeds is no promise of reims-ctl's, whose changes of the registry take the
+    /// lock: Windows refuses a rename onto a file that another save is replacing, and a save it
+    /// refuses for [`crate::os::HELD_FILE`] fails, as one did in CI. It names the file then.
+    #[test]
+    fn two_saves_of_the_registry_without_its_lock_leave_one_list_whole() {
+        let _env = crate::testenv::Env::new("registry-two-saves-unlocked");
+        let refused = two_savers_of_the_registry(Registry::save);
+        let file = paths::registry_file().display().to_string();
+        assert!(refused.iter().all(|e| e.contains(&file)), "{refused:?}");
+        assert!(refused.len() < 200, "no save succeeded: {:?}", refused[0]);
+        assert!(cfg!(windows) || refused.is_empty(), "{refused:?}");
+    }
+
+    /// Two reims-ctl that change the registry at once, here two threads, one putting VMs on it and
+    /// one taking others off, each a VM at a time: every VM put on it stays, and every one taken
+    /// off is gone, on a busy disk too, where each change takes 0.1 s and one of the two waits for
+    /// many of the other's.
+    #[test]
+    fn two_changes_of_the_registry_at_once_are_both_kept() {
+        let _env = crate::testenv::Env::new("registry-two-changes");
+        let names = |of: &str| -> Vec<String> { (0..30).map(|n| format!("{of}{n:02}")).collect() };
+        let (new, old) = (names("new"), names("old"));
+        for each in [Duration::ZERO, Duration::from_millis(100)] {
+            let add = |name: &String, each| {
+                Registry::change(&mut |_| (), |reg| {
+                    std::thread::sleep(each);
+                    reg.add(name, &Path::new("/vms").join(name))
+                })
+                .unwrap();
+            };
+            Registry::default().save().unwrap();
+            old.iter().for_each(|name| add(name, Duration::ZERO));
+            std::thread::scope(|s| {
+                s.spawn(|| new.iter().for_each(|name| add(name, each)));
+                s.spawn(|| {
+                    for name in &old {
+                        let gone = Registry::change(&mut |_| (), |reg| {
+                            std::thread::sleep(each);
+                            Ok(reg.remove(name))
+                        });
+                        assert!(gone.unwrap().is_some(), "{name}");
+                    }
+                });
+            });
+            let left = Registry::load().unwrap().vms;
+            assert_eq!(
+                left.iter().map(|e| &e.name).collect::<Vec<_>>(),
+                new.iter().collect::<Vec<_>>(),
+                "{each:?} a change"
+            );
+        }
+    }
+
+    /// The registry's lock as another process, 4242, holds it.
+    pub(crate) fn changing_by_another() -> std::fs::File {
+        let file = paths::registry_file();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let lock = std::fs::File::create(file.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        let by = "4242\nreims-ctl create\nchanging it\n";
+        std::fs::write(file.with_extension("lock-by"), by).unwrap();
+        lock
+    }
+
+    /// A change is refused, naming who holds the registry, where that one never lets go and
+    /// changes nothing, and the list stays as it was; it is made once the other one ended, though
+    /// the file that named it is still there.
+    #[test]
+    fn a_change_of_the_registry_never_goes_past_a_stuck_one() {
+        let _env = crate::testenv::Env::new("registry-stuck-change");
+        let add = |name: &str| {
+            let wait = Some(Duration::from_millis(300));
+            Registry::change_within(wait, &mut |_| (), |reg| reg.add(name, Path::new("/vms/x")))
+        };
+        add("a").unwrap();
+        let list = || std::fs::read(paths::registry_file()).unwrap();
+        let (before, stuck) = (list(), changing_by_another());
+        assert_eq!(
+            format!("{:#}", add("b").unwrap_err()),
+            "the list of VMs is busy: another reims-ctl (pid 4242, reims-ctl create) is changing \
+             it. Try again once that is done. If it never ends, end that process: the list is then \
+             free at once"
+        );
+        assert_eq!(list(), before);
+        drop(stuck);
+        add("b").unwrap();
+        assert!(Registry::load().unwrap().find("b").is_some());
+    }
+
+    /// A lock that can't be opened is said to be so with what mends it: a folder is removed, and
+    /// what a reims-ctl run with sudo left to root is given back.
+    #[test]
+    fn a_lock_that_cannot_be_opened_says_what_mends_it() {
+        let env = crate::testenv::Env::new("registry-unopened");
+        let lock = env.root.join("vms.lock");
+        let said = |p: &Path| unopened(p, std::io::Error::other("why")).to_string();
+        assert!(said(&lock).ends_with(" failed (why)"));
+        std::fs::create_dir(&lock).unwrap();
+        assert!(said(&lock).contains(". Remove it: rmdir "));
+        #[cfg(unix)]
+        if crate::os::uid() != 0 {
+            let said = said(Path::new("/etc/passwd"));
+            let mend = format!(
+                ". Make it yours: sudo chown -R {} /etc",
+                crate::disks::user()
+            );
+            assert!(said.ends_with(&mend), "{said}");
+        }
+    }
+
+    /// A lock that can't be opened for a moment, as where a virus scanner holds it on Windows, ends
+    /// no change, also at the end of a wait for another reims-ctl: its time runs from the first open
+    /// that failed, not from the wait's start. Here its mode keeps the file from the test's user,
+    /// from before the wait's end to after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_that_does_not_open_for_a_moment_ends_no_long_wait() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::os::uid() == 0 {
+            eprintln!("skipped: no mode keeps a file from root");
+            return;
+        }
+        let _env = crate::testenv::Env::new("registry-lock-held-a-moment");
+        // Where the host was so busy that the lock closed only after the wait's end, or stayed
+        // closed for as long as one, the round says nothing: a longer one follows.
+        for wait in [3, 12, 48].map(Duration::from_secs) {
+            let other = changing_by_another();
+            let began = Instant::now();
+            let theirs = std::thread::spawn(move || {
+                let until = |t: Duration| std::thread::sleep(t.saturating_sub(began.elapsed()));
+                let lock = paths::registry_file().with_extension("lock");
+                let mode =
+                    |m| std::fs::set_permissions(&lock, PermissionsExt::from_mode(m)).unwrap();
+                until(wait * 2 / 3);
+                let closes = began.elapsed();
+                mode(0o000);
+                let closed = began.elapsed();
+                until(wait * 4 / 3);
+                drop(other);
+                mode(0o644);
+                closed < wait && began.elapsed() - closes < wait
+            });
+            let ours = |reg: &mut Registry| reg.add("ours", Path::new("/vms/ours"));
+            let changed = Registry::change_within(Some(wait), &mut |_| (), ours);
+            if theirs.join().unwrap() {
+                return changed.unwrap();
+            }
+            let _ = std::fs::remove_file(paths::registry_file());
+        }
+        panic!("this host never closed and opened a file within a minute's wait");
+    }
+
+    /// A change waits for another's however long they take together, as long as it gets them done;
+    /// and a VM just made waits past any bound, saying once for whom.
+    #[test]
+    fn a_change_of_the_registry_waits_while_another_gets_its_own_done() {
+        let _env = crate::testenv::Env::new("registry-long-changes");
+        let busy = |lets_go: Duration| {
+            let lock = changing_by_another();
+            std::thread::spawn(move || {
+                let since = Instant::now();
+                let mut reg = Registry::load().unwrap();
+                // Written with no wait for the drive, as `save` waits: that can take longer than
+                // the change below waits for one.
+                while since.elapsed() < lets_go {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let name = format!("theirs{}", reg.vms.len());
+                    reg.add(&name, Path::new("/vms/theirs")).unwrap();
+                    let list = toml::to_string(&reg).unwrap();
+                    std::fs::write(paths::registry_file(), list).unwrap();
+                }
+                drop(lock);
+                reg.vms.len()
+            })
+        };
+        let other = busy(Duration::from_secs(5));
+        let wait = Some(Duration::from_secs(2));
+        let ours = |reg: &mut Registry| reg.add("ours", Path::new("/vms/ours"));
+        Registry::change_within(wait, &mut |_| (), ours).unwrap();
+        let theirs = other.join().unwrap();
+        assert_eq!(Registry::load().unwrap().vms.len(), theirs + 1);
+
+        // Let go of once the wait has said for whom it waits.
+        let mut stuck = Some(changing_by_another());
+        let mut said = Vec::new();
+        let mut progress = |s: &str| {
+            said.push(s.to_string());
+            drop(stuck.take());
+        };
+        Registry::change_once_free(&mut progress, |reg| reg.add("made", Path::new("/vms/made")))
+            .unwrap();
+        assert_eq!(
+            said,
+            [
+                "waiting to put the VM on the list of VMs: another reims-ctl (pid 4242, reims-ctl \
+                 create) is changing it"
+            ]
+        );
+        assert!(Registry::load().unwrap().find("made").is_some());
     }
 
     /// The registry's save keeps what a newer reims-ctl wrote into it: a key of its own, a key in
@@ -3454,6 +4455,20 @@ pub(crate) mod tests {
         assert!(c.check().is_ok());
     }
 
+    /// Wireless is saved only when on, and read back so; settings without it, as every VM made
+    /// before it, read with it off.
+    #[test]
+    fn wireless_is_saved_only_when_on() {
+        let mut c = x86_64_config();
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("wireless"), "{text}");
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        c.wireless = true;
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("\nwireless = true\n"), "{text}");
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+    }
+
     #[test]
     fn incompatibilities_are_an_x86_64_vms_silence() {
         let mut c = x86_64_config();
@@ -3468,6 +4483,26 @@ pub(crate) mod tests {
             w[0].contains("reims-ctl set t --audio-backend none"),
             "{w:?}"
         );
+        c.profile = Profile::VmappleArm64;
+        assert!(c.incompatibilities().is_empty());
+    }
+
+    /// Silent audio keeps the sound devices, and heard again leaves a backend that was picked.
+    #[test]
+    fn audio_can_be_on_and_silent() {
+        let mut a = Audio {
+            enabled: false,
+            backend: Some("pa".into()),
+            ..Audio::default()
+        };
+        a.hear(Some(true));
+        assert_eq!((a.enabled, a.backend.as_deref()), (true, Some("pa")));
+        a.hear(Some(false));
+        assert_eq!((a.enabled, a.backend.as_deref()), (true, Some(SILENT)));
+        a.hear(None);
+        assert_eq!((a.enabled, a.backend.as_deref()), (false, Some(SILENT)));
+        a.hear(Some(true));
+        assert_eq!((a.enabled, a.backend), (true, None));
     }
 
     /// An arm64 VM's ECID is saved as hex text, which TOML holds whole where its integers stop at
@@ -3477,6 +4512,7 @@ pub(crate) mod tests {
         let a = Vmapple {
             aux: "aux.img".into(),
             ecid: 13_981_697_631_839_962_497,
+            serial: None,
         };
         let text = toml::to_string(&a).unwrap();
         assert_eq!(text, "aux = \"aux.img\"\necid = \"0xc208f7eafebdc581\"\n");
@@ -3490,5 +4526,107 @@ pub(crate) mod tests {
             toml::from_str("aux = \"aux.img\"\necid = 7075345111536996972").unwrap();
         assert_eq!(small.ecid, 7_075_345_111_536_996_972);
         assert!(toml::from_str::<Vmapple>("aux = \"a\"\necid = \"0xzz\"").is_err());
+        for no_ecid in ["-1", "18446744073709551616", "true"] {
+            let e = toml::from_str::<Vmapple>(&format!("aux = \"a\"\necid = {no_ecid}"));
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("an ECID, a number from 0"), "{no_ecid}: {e}");
+        }
+    }
+
+    /// Settings written by hand with the ECID as an integer past 2^63, in any of TOML's forms,
+    /// open, as they did in the first arm64 VMs' reims-ctl. A save writes that integer as text in
+    /// its place, and leaves the rest of the file, the line's comment among it, as it was.
+    #[test]
+    fn an_ecid_that_is_an_integer_past_tomls_opens_and_saves() {
+        let env = crate::testenv::Env::new("ecid-integer");
+        let dir = env.root.join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CONFIG_FILE);
+        let mut config = x86_64_config();
+        config.profile = Profile::VmappleArm64;
+        config.q35 = None;
+        config.vmapple = Some(Vmapple {
+            aux: "aux.img".into(),
+            ecid: 0xc208_f7ea_febd_c581,
+            serial: None,
+        });
+        let vm = Vm {
+            dir: dir.clone(),
+            config,
+        };
+        vm.save().unwrap();
+        let ours = std::fs::read_to_string(&file).unwrap();
+        let text = "ecid = \"0xc208f7eafebdc581\"";
+        assert_eq!(ours.matches(text).count(), 1, "{ours}");
+        for integer in [
+            "13981697631839962497",
+            "13_981_697_631_839_962_497",
+            "0xC208_F7EA_FEBD_C581",
+        ] {
+            let hand = ours.replace(text, &format!("ecid = {integer} # this Mac's"));
+            std::fs::write(&file, &hand).unwrap();
+            let mut read = Vm::load(&dir).unwrap_or_else(|e| panic!("{integer}: {e:#}"));
+            assert_eq!(read.config, vm.config, "{integer}");
+            read.config.cpus += 1;
+            read.save().unwrap_or_else(|e| panic!("{integer}: {e:#}"));
+            assert_eq!(Vm::load(&dir).unwrap().config, read.config, "{integer}");
+            let cpus = |n: u32| format!("\ncpus = {n}\n");
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                ours.replace(text, &format!("{text} # this Mac's"))
+                    .replace(&cpus(vm.config.cpus), &cpus(read.config.cpus)),
+                "{integer}"
+            );
+        }
+    }
+
+    /// A random serial number is `REIMS` and ten letters and digits, another each time, longer
+    /// than a real Mac's; what `vmapple-cfg` can't hold, or is no letter or digit, is refused.
+    #[test]
+    fn a_vms_own_serial_number_is_no_macs_and_others_are_checked() {
+        let (a, b) = (random_serial(), random_serial());
+        assert_ne!(a, b);
+        for s in [&a, &b] {
+            assert!(s.len() == 15 && s.starts_with("REIMS"), "{s}");
+            assert!(!s[5..].contains(['I', 'O', '0', '1']), "{s}");
+            check_serial(s).unwrap();
+        }
+        for good in ["1234", "a", &"Z".repeat(31)] {
+            check_serial(good).unwrap();
+        }
+        for bad in ["", "A B", "A-1", "A,B", "Ä1", &"Z".repeat(32)] {
+            let e = check_serial(bad).unwrap_err().to_string();
+            assert!(e.contains("1 to 31 letters and digits"), "{bad}: {e}");
+        }
+    }
+
+    /// The serial number extra QEMU arguments give is found in both of `-global`'s forms, the last
+    /// of several, and in no other argument.
+    #[test]
+    fn a_serial_number_in_the_extra_arguments_is_found() {
+        let of = |args: &str| {
+            let args = split_args(args, "--extra-args").unwrap();
+            serial_in(&args).map(String::from)
+        };
+        let found = |s: &str| Some(s.to_string());
+        assert_eq!(of("-global vmapple-cfg.serial=AB1"), found("AB1"));
+        assert_eq!(of("-S --global vmapple-cfg.serial=AB1 -m 4G"), found("AB1"));
+        assert_eq!(
+            of("-global driver=vmapple-cfg,property=serial,value=AB2"),
+            found("AB2")
+        );
+        assert_eq!(
+            of("-global vmapple-cfg.serial=AB1 -global vmapple-cfg.serial=AB2"),
+            found("AB2")
+        );
+        for other in [
+            "",
+            "-global",
+            "-global vmapple-cfg.model=X",
+            "-global driver=vmapple-cfg,property=model,value=X",
+            "-device nvme,serial=X",
+        ] {
+            assert_eq!(of(other), None, "{other}");
+        }
     }
 }

@@ -4,6 +4,7 @@ from array import array
 from contextlib import contextmanager
 import hashlib
 import os
+import sys
 from threading import Lock
 import time
 
@@ -24,8 +25,8 @@ def debug_log(message):
     try:
         with open(DEBUG_LOG, "a", encoding="utf-8") as stream:
             stream.write(f"{time.strftime('%H:%M:%S')} {message}\n")
-    except OSError:
-        pass
+    except OSError as error:
+        print(f"USB trace write failed: {error}", file=sys.stderr)
 
 
 def backend_from(directory):

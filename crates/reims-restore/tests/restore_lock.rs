@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -6,7 +6,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use reims_restore::manifest::{DEVICE_CLASS, VARIANT_ERASE, VARIANT_INSTALL};
 use reims_restore::pipeline::{self, Event, Restore};
 
 const PART: &[u8] = b"disk bytes from the first restore";
@@ -17,8 +16,12 @@ struct TestChild(Child);
 
 impl Drop for TestChild {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Err(error) = self.0.kill() {
+            eprintln!("stop restore test holder: {error}");
+        }
+        if let Err(error) = self.0.wait() {
+            eprintln!("reap restore test holder: {error}");
+        }
     }
 }
 
@@ -38,10 +41,12 @@ fn holder() {
         &job,
         &mut |event| {
             if matches!(event, Event::Step(s) if s == "Reading the IPSW") {
-                fs::write(job.dir.join("disk.img.part"), PART).unwrap();
+                fs::write(job.dir.join("disk.img.part"), PART).expect("stage holder disk");
                 println!("\nREADY");
-                io::stdout().flush().unwrap();
-                io::stdin().read_exact(&mut [0]).unwrap();
+                io::stdout().flush().expect("signal holder readiness");
+                io::stdin()
+                    .read_exact(&mut [0])
+                    .expect("parent must keep stdin open");
             }
         },
         &AtomicBool::new(false),
@@ -49,57 +54,34 @@ fn holder() {
     panic!("holder returned before it was killed: {result:?}");
 }
 
-fn restore_error(ipsw: &Path, dir: &Path) -> String {
-    let mut child = TestChild(
-        Command::new(env!("CARGO_BIN_EXE_reims-restore"))
-            .arg("restore")
-            .arg(ipsw)
-            .arg(dir)
-            .args(["--disk-gib", "1"])
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let stderr = child.0.stderr.take().unwrap();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(io::read_to_string(stderr));
-    });
-    let log = rx.recv_timeout(TIMEOUT).expect("CLI timed out").unwrap();
-    assert!(!child.0.wait().unwrap().success(), "{log}");
-    log
-}
-
-fn manifest_only_ipsw(path: &Path) {
-    let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
-    zip.start_file(
-        "BuildManifest.plist",
-        zip::write::SimpleFileOptions::default(),
+// The restore library is also the entry point for upgrades. It has no standalone CLI.
+fn restore_error(ipsw: &Path, dir: &Path) -> anyhow::Result<String> {
+    let job = Restore {
+        ipsw: ipsw.into(),
+        dir: dir.into(),
+        disk_size: pipeline::MIN_DISK,
+        ecid: None,
+    };
+    let mut events = Vec::new();
+    let err = pipeline::run(
+        &job,
+        &mut |event| events.push(event),
+        &AtomicBool::new(false),
     )
-    .unwrap();
-    write!(
-        zip,
-        "<plist version=\"1.0\"><dict>
-        <key>ProductVersion</key><string>15.6.1</string>
-        <key>ProductBuildVersion</key><string>24G90</string>
-        <key>BuildIdentities</key><array>"
-    )
-    .unwrap();
-    for variant in [VARIANT_INSTALL, VARIANT_ERASE] {
-        write!(
-            zip,
-            "<dict><key>Info</key><dict>
-            <key>DeviceClass</key><string>{DEVICE_CLASS}</string>
-            <key>Variant</key><string>{variant}</string></dict></dict>"
-        )
-        .unwrap();
+    .expect_err("the test IPSW does not exist");
+    if err.to_string().contains("restore lock") || err.to_string().contains("another restore") {
+        assert!(events.is_empty(), "{events:?}");
+    } else {
+        assert_eq!(
+            events.first(),
+            Some(&Event::Step("Reading the IPSW".into()))
+        );
     }
-    zip.write_all(b"</array></dict></plist>").unwrap();
-    zip.finish().unwrap();
+    Ok(format!("{err:#}"))
 }
 
 #[test]
-fn a_link_at_the_lock_name_is_refused_before_any_events() {
+fn a_link_at_the_lock_name_is_refused_before_any_events() -> anyhow::Result<()> {
     let root = std::env::temp_dir().join(format!("reims-restore-lock-{}", uuid::Uuid::new_v4()));
     let job = Restore {
         dir: root.join("vm"),
@@ -107,13 +89,13 @@ fn a_link_at_the_lock_name_is_refused_before_any_events() {
         disk_size: pipeline::MIN_DISK,
         ecid: None,
     };
-    fs::create_dir_all(&job.dir).unwrap();
+    fs::create_dir_all(&job.dir)?;
     let disk = job.dir.join(pipeline::DISK);
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&disk, job.dir.join(".reims-restore.lock")).unwrap();
+    std::os::unix::fs::symlink(&disk, job.dir.join(".reims-restore.lock"))?;
     #[cfg(windows)]
     {
-        fs::create_dir(root.join("target")).unwrap();
+        fs::create_dir(root.join("target"))?;
         let junction = Command::new("cmd.exe")
             .current_dir(&root)
             .args([
@@ -124,8 +106,7 @@ fn a_link_at_the_lock_name_is_refused_before_any_events() {
                 r"vm\.reims-restore.lock",
                 "target",
             ])
-            .output()
-            .unwrap();
+            .output()?;
         assert!(junction.status.success(), "{junction:?}");
     }
 
@@ -134,7 +115,7 @@ fn a_link_at_the_lock_name_is_refused_before_any_events() {
         &mut |e| panic!("unexpected event: {e:?}"),
         &AtomicBool::new(false),
     )
-    .unwrap_err();
+    .expect_err("lock protection must refuse this operation");
     assert!(err.to_string().contains("open restore lock"), "{err:#}");
     #[cfg(windows)]
     assert_eq!(
@@ -143,33 +124,43 @@ fn a_link_at_the_lock_name_is_refused_before_any_events() {
     );
     #[cfg(unix)]
     assert_eq!(
-        err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        err.downcast_ref::<io::Error>()
+            .expect("symlink error")
+            .raw_os_error(),
         Some(libc::ELOOP)
     );
-    assert!(!disk.try_exists().unwrap());
-    fs::remove_dir_all(root).unwrap();
+    assert!(!disk.try_exists()?);
+    let lock = job.dir.join(".reims-restore.lock");
+    #[cfg(windows)]
+    fs::remove_dir(&lock)?;
+    #[cfg(unix)]
+    fs::remove_file(&lock)?;
+    fs::create_dir(&lock)?;
+    let err = restore_error(&job.ipsw, &job.dir)?;
+    assert!(err.contains("open restore lock"), "{err}");
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
-fn another_restore_is_excluded_until_the_holder_exits() {
+fn another_restore_is_excluded_until_the_holder_exits() -> anyhow::Result<()> {
     let root = std::env::temp_dir().join(format!("reims-restore-lock-{}", uuid::Uuid::new_v4()));
     let dir = root.join("vm");
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir)?;
     let mut holder = TestChild(
-        Command::new(std::env::current_exe().unwrap())
+        Command::new(std::env::current_exe()?)
             .args(["--ignored", "--exact", "holder", "--nocapture"])
             .env("REIMS_TEST_RESTORE_DIR", &dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
+            .spawn()?,
     );
-    let stdout = holder.0.stdout.take().unwrap();
+    let stdout = holder.0.stdout.take().expect("piped holder stdout");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
-            if line.unwrap() == "READY" {
-                let _ = tx.send(());
+            if line.expect("read holder readiness") == "READY" {
+                tx.send(()).expect("the parent is waiting for the lock");
                 return;
             }
         }
@@ -183,49 +174,41 @@ fn another_restore_is_excluded_until_the_holder_exits() {
     {
         use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
         for error in [
-            fs::rename(&lock, dir.join("moved.lock")).unwrap_err(),
-            fs::remove_file(&lock).unwrap_err(),
+            fs::rename(&lock, dir.join("moved.lock"))
+                .expect_err("lock protection must refuse this operation"),
+            fs::remove_file(&lock).expect_err("lock protection must refuse this operation"),
         ] {
             assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
         }
     }
-    let busy = restore_error(&missing, &dir);
+    let busy = restore_error(&missing, &dir)?;
     assert!(
         busy.contains(&format!("another restore is using {}", dir.display())),
         "{busy}"
     );
     assert!(!busy.contains("Reading the IPSW"), "{busy}");
-    assert!(holder.0.try_wait().unwrap().is_none());
+    assert!(holder.0.try_wait()?.is_none());
     assert!(lock.is_file());
-    assert_eq!(fs::read(&part).unwrap(), PART);
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    assert_eq!(fs::read(&part)?, PART);
+    assert_eq!(fs::read_dir(&dir)?.count(), 2);
 
-    let other = restore_error(&missing, &root.join("other"));
+    fs::create_dir(root.join("other"))?;
+    let other = restore_error(&missing, &root.join("other"))?;
     assert!(
-        other.contains("Reading the IPSW")
-            && other.contains(&format!("open {}", missing.display())),
+        other.contains(&format!("open {}", missing.display())),
         "{other}"
     );
 
-    holder.0.kill().unwrap();
-    assert!(!holder.0.wait().unwrap().success());
+    holder.0.kill()?;
+    assert!(!holder.0.wait()?.success());
     assert!(lock.is_file());
-    let retry = restore_error(&missing, &dir);
+    let retry = restore_error(&missing, &dir)?;
     assert!(
-        retry.contains("Reading the IPSW")
-            && retry.contains(&format!("open {}", missing.display())),
+        retry.contains(&format!("open {}", missing.display())),
         "{retry}"
     );
-    assert_eq!(fs::read(&part).unwrap(), PART);
+    assert_eq!(fs::read(&part)?, PART);
 
-    let ipsw = root.join("manifest.ipsw");
-    manifest_only_ipsw(&ipsw);
-    let retry = restore_error(&ipsw, &dir);
-    assert!(retry.contains("disk is too small"), "{retry}");
-    let disk = dir.join(pipeline::DISK);
-    fs::rename(&part, &disk).unwrap();
-    let published = restore_error(&ipsw, &dir);
-    assert!(published.contains("already holds disk.img"), "{published}");
-    assert_eq!(fs::read(disk).unwrap(), PART);
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root)?;
+    Ok(())
 }

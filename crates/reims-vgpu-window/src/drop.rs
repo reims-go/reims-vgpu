@@ -1,10 +1,9 @@
 //! Collects a window's SDL file or text drop and forwards it to the local host bridge.
 
-use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::OnceLock;
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, SyncSender};
 use std::time::Duration;
 
 use crate::geometry::{self, Rect};
@@ -172,7 +171,7 @@ fn push_json_string(json: &mut String, value: &str) {
             '\t' => json.push_str("\\t"),
             '\0'..='\u{1f}' => {
                 // Writing to a String is infallible.
-                let _ = write!(json, "\\u{:04x}", u32::from(ch));
+                json.push_str(&format!("\\u{:04x}", u32::from(ch)));
             }
             _ => json.push(ch),
         }
@@ -235,9 +234,14 @@ pub(crate) fn install_host_drop_forwarder() {
         return;
     };
     let Ok(token) = std::env::var("REIMS_GO_DROP_TOKEN") else {
+        log::warn!("missing Reims-Go drop token");
         return;
     };
-    if token.is_empty() || token.contains(['\r', '\n']) || DROP_TX.get().is_some() {
+    if DROP_TX.get().is_some() {
+        return;
+    }
+    if token.is_empty() || token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        log::warn!("invalid Reims-Go drop token");
         return;
     }
     let Some((addr, path)) = parse_loopback_drop_url(&url) else {
@@ -255,18 +259,25 @@ pub(crate) fn install_host_drop_forwarder() {
             }
         }) {
         Ok(_) => {
-            let _ = DROP_TX.set(tx);
+            if DROP_TX.set(tx).is_err() {
+                log::warn!("drop worker already installed");
+            }
         }
         Err(err) => log::warn!(target: "reims_vgpu_window", "could not start drop worker: {err}"),
     }
 }
 
+/// Select SDL delivery only when an authenticated worker actually started.
+pub(crate) fn enabled() -> bool {
+    DROP_TX.get().is_some()
+}
+
 /// Enqueues a drop without waiting for network I/O or queue space on the UI thread.
 pub(crate) fn submit(payload: DropPayload) {
     if let Some(tx) = DROP_TX.get()
-        && let Err(TrySendError::Full(_)) = tx.try_send(payload)
+        && let Err(error) = tx.try_send(payload)
     {
-        log::warn!(target: "reims_vgpu_window", "file drop queue is full");
+        log::warn!(target: "reims_vgpu_window", "cannot queue drop: {error}");
     }
 }
 

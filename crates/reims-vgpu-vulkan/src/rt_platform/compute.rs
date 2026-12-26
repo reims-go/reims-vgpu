@@ -19,10 +19,12 @@
 //!   buffer's last bind gave. A bind without one binds rt's stride of 0.
 //! - **The stage-in region**: `setStageInRegion:` is rt's, the region the encoder's later
 //!   dispatches fetch a kernel's `[[stage_in]]` attributes by.
-//!   `setStageInRegionWithIndirectBuffer:indirectBufferOffset:` is rt's call too, which refuses it
-//!   (`Gap::StageIn`, kind `IndirectRegion`; `StageIn-IndirectRegion` in the boot diagnostics),
-//!   counted (`rt-refused-gap`): it encodes nothing, and the encoder's region stays the one set
-//!   before it, or none.
+//!   `setStageInRegionWithIndirectBuffer:indirectBufferOffset:` is rt's call too: the later
+//!   dispatches read the region from the buffer's 24 bytes there as they run, what an earlier
+//!   dispatch wrote into them included. An offset off a multiple of 4 is Metal's refusal,
+//!   counted (`rt-refused-metal`), and one without 24 bytes after it in the buffer rt's own
+//!   (`rt-refused-ours`), as Metal's headers name no such rule; the encoder's region then stays
+//!   the one set before it, or none.
 //! - **Barriers**: `memoryBarrierWithScope:` and `memoryBarrierWithResources:count:` are rt's one
 //!   global barrier, whatever the scope or the resources.
 //! - **The imageblock size**: `setImageblockWidth:height:` is rt's, the size of the explicit
@@ -34,8 +36,6 @@
 //!   the M3 Max, rt's `Refusal::ImageblockSize` docs), so the refusal is counted by its basis as
 //!   Metal's (`rt-refused-metal`), and the encoder's later dispatches run at the size set before
 //!   it. What Metal does with such a size without its validation layer is not measured.
-//! - **Nothing to record**: `insertCompressedTextureReinterpretationFlush` (rt keeps no lossless
-//!   compression).
 //! - **Each dispatch rt encodes is counted by its form**, with one relaxed add, for the counts
 //!   line, where rt counts none: direct (`dispatchThreads:threadsPerThreadgroup:` and
 //!   `dispatchThreadgroups:threadsPerThreadgroup:`, [`DISPATCHES_DIRECT_CODE`]) and indirect
@@ -44,9 +44,11 @@
 //!   once, however many threads or threadgroups it runs, as rt records it, after any wait for its
 //!   stage's fill; one that records nothing (a refusal, a skip, a form rt has not built) counts
 //!   none.
-//! - **Unbuilt**: an indirect `dispatchThreads` ([`Unbuilt::ComputeCommand`]), and command
-//!   predication (`encodeStart*`, `encodeEnd*`, [`Unbuilt::Predication`]): each encodes nothing,
-//!   counted, and an `encodeEnd*` answers NO, as Metal's answers with nothing open.
+//! - **An execution of an indirect command buffer** is rt's, of a range the CPU gives and of one a
+//!   buffer holds: it runs the dispatches of the range, which may run at once but where one has a
+//!   barrier, and waits for its stage's fill as a dispatch does. Metal's refusals of one: a buffer of
+//!   draws, a range past the buffer's commands, and no pipeline state set where the commands
+//!   inherit the encoder's. Its dispatches count in neither form.
 //! - **No usage**: `useResources:count:usage:` of usage 0 declares nothing, and is no refusal: no
 //!   line, no count (a nil resource of a concurrent encoder's is still Metal's refusal, below).
 //!   Measured with `useResource:usage:` and the render encoder's `useResource:usage:stages:` on a
@@ -65,8 +67,14 @@
 //!   not in its store, counted (`super::stage`, `UNFILLED_AT_DISPATCH`), the dispatch waits for
 //!   that stage's fill ([`held`]) and is made once more after the fill filled the store. After a
 //!   fill that failed or breached it is skipped, encoding nothing, counted under its end's code
-//!   (`super::stage::skipped`), and its command buffer fails with Metal's `Internal` (1)
-//!   ([`Kept::fail_internal`]); after a cancelled fill it is rt's refusal.
+//!   (`super::stage::skipped`); after a cancelled fill it is rt's refusal.
+//! - **A command refused for a reason that is not Metal's fails its command buffer** with Metal's
+//!   `Internal` (1): it is answered as dropped ([`Stop::answer`]), on which its caller fails the
+//!   guest's command buffer. A dispatch whose kernel does not compile is one, each time: Metal
+//!   compiles any kernel it made a state of, so the guest expects such work done unless its
+//!   command buffer says otherwise. It is skipped where its stage's fill breached, refused at once
+//!   with no fill asked where rt keeps the breach, or refused by the driver, its pipeline's
+//!   compile among the calls it may fail.
 //!
 //! A command rt refuses encodes nothing, counted under the refusal's kind; in a list, the entries
 //! before the refused one are bound. The first line of each kind of rt's refusals of a dispatch,
@@ -84,8 +92,8 @@ use crate::core::platform::compute::{ComputeCmd, ComputeEncoder};
 use crate::core::platform::stage::{Refused, StageFills, held};
 use crate::core::platform::types::{MtlSize, NsRange};
 use crate::core::platform::{Encoded, Handle, ObjId, Platform};
-use crate::core::raise::{OnFault, RaiseResult};
 use crate::core::sync::Mutex;
+use crate::recorder::recorded;
 
 use super::blit::{NIL, Stop, report};
 use super::command::{Kept, OpenMark};
@@ -93,7 +101,7 @@ use super::copied::Used;
 use super::diag::{FunctionName, Use};
 use super::fault::{EncoderKind, EncoderNames, Naming};
 use super::stage::{StageKey, skipped, unfilled_at_dispatch};
-use super::unbuilt::{Unbuilt, naming_functions, refuse};
+use super::unbuilt::naming_functions;
 use super::{RtObj, RtPlatform};
 
 /// An index, a length or a size past rt's 32 bits.
@@ -115,14 +123,26 @@ static DIRECT_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 /// The indirect dispatches rt encoded since the last fold ([`fold_dispatches`]).
 static INDIRECT_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 
-/// Counts by code (`crate::answer::count_kind_by`) the dispatches rt encoded since the last fold,
+/// Counts by code (`crate::answer::count_measure_by`) the dispatches rt encoded since the last fold,
 /// direct ([`DISPATCHES_DIRECT_CODE`]) and indirect ([`DISPATCHES_INDIRECT_CODE`]), so the counts
 /// line carries their totals; `super::device::fold_metrics` folds them.
 pub(super) fn fold_dispatches() {
     let direct = DIRECT_DISPATCHES.swap(0, Ordering::Relaxed);
     let indirect = INDIRECT_DISPATCHES.swap(0, Ordering::Relaxed);
-    crate::answer::count_kind_by(DISPATCHES_DIRECT_CODE, direct);
-    crate::answer::count_kind_by(DISPATCHES_INDIRECT_CODE, indirect);
+    crate::answer::count_measure_by(DISPATCHES_DIRECT_CODE, direct);
+    crate::answer::count_measure_by(DISPATCHES_INDIRECT_CODE, indirect);
+}
+
+/// A dispatch at `sel` that [`held`] did not make, `refused`: skipped where its stage's fill failed
+/// or breached ([`skipped`]), otherwise rt's refusal. [`Stop::answer`] says which fail its command
+/// buffer.
+fn unmade(sel: &'static str, refused: Refused<rt::Error>) -> Stop {
+    if let Some(end) = refused.fill
+        && skipped(sel, end)
+    {
+        return Stop::Skipped;
+    }
+    Stop::Rt(refused.error)
 }
 
 /// `id<MTLComputeCommandEncoder>` on metal2vulkan-runtime.
@@ -179,19 +199,6 @@ impl RtComputeEncoder {
         }
     }
 
-    /// A dispatch at `sel` that [`held`] did not make, `refused`: skipped where its stage's fill
-    /// failed or breached ([`skipped`]), its command buffer failing with `Internal` (1)
-    /// ([`Kept::fail_internal`]); otherwise rt's refusal.
-    fn unmade(&self, sel: &'static str, refused: Refused<rt::Error>) -> Stop {
-        if let Some(end) = refused.fill
-            && skipped(sel, end)
-        {
-            self.kept.fail_internal();
-            return Stop::Counted;
-        }
-        Stop::Rt(refused.error)
-    }
-
     /// Encodes `cmd` but `endEncoding`, which the caller ends.
     fn command(&self, open: &mut Open, cmd: ComputeCmd<'_, RtPlatform>) -> Result<(), Stop> {
         let sel = cmd.selector();
@@ -214,7 +221,7 @@ impl RtComputeEncoder {
                 let threads = size(threads_per_threadgroup)?;
                 let dispatch = || e.dispatch_threadgroups(groups, threads);
                 held(&self.fills, dispatch, unfilled_at_dispatch)
-                    .map_err(|refused| self.unmade(sel, refused))?;
+                    .map_err(|refused| unmade(sel, refused))?;
                 DIRECT_DISPATCHES.fetch_add(1, Ordering::Relaxed);
             }
             ComputeCmd::DispatchThreadgroupsIndirect {
@@ -229,7 +236,7 @@ impl RtComputeEncoder {
                 let dispatch =
                     || e.dispatch_threadgroups_with_indirect_buffer(buffer.rt(), offset, threads);
                 held(&self.fills, dispatch, unfilled_at_dispatch)
-                    .map_err(|refused| self.unmade(sel, refused))?;
+                    .map_err(|refused| unmade(sel, refused))?;
                 INDIRECT_DISPATCHES.fetch_add(1, Ordering::Relaxed);
             }
             ComputeCmd::DispatchThreads {
@@ -241,27 +248,44 @@ impl RtComputeEncoder {
                 let threads = size(threads_per_threadgroup)?;
                 let dispatch = || e.dispatch_threads(grid, threads);
                 held(&self.fills, dispatch, unfilled_at_dispatch)
-                    .map_err(|refused| self.unmade(sel, refused))?;
+                    .map_err(|refused| unmade(sel, refused))?;
                 DIRECT_DISPATCHES.fetch_add(1, Ordering::Relaxed);
             }
-            ComputeCmd::DispatchThreadsIndirect { .. } => {
-                return Err(Stop::Unbuilt(Unbuilt::ComputeCommand));
-            }
-            ComputeCmd::EncodeStartDoWhile
-            | ComputeCmd::EncodeStartElse
-            | ComputeCmd::EncodeStartIf { .. }
-            | ComputeCmd::EncodeStartWhile { .. } => {
-                return Err(Stop::Unbuilt(Unbuilt::Predication));
-            }
-            ComputeCmd::EndEncoding | ComputeCmd::CompressedTextureReinterpretationFlush => {}
+            ComputeCmd::EndEncoding => {}
             // rt's, which records nothing: rt runs the encoder's commands after the queue's work
             // encoded before them, all stages after all stages (render.rs's arm says how).
             ComputeCmd::BarrierAfterQueueStages { .. } => e.barrier_after_queue_stages(),
-            ComputeCmd::ExecuteCommandsIndirect { .. }
-            | ComputeCmd::ExecuteCommandsInBuffer { .. } => {
-                return Err(Stop::Metal(
-                    "an indirect command buffer of draws executed in a compute encoder",
-                ));
+            ComputeCmd::ExecuteCommandsIndirect {
+                indirect_commandbuffer,
+                indirect_range_buffer,
+                indirect_buffer_offset,
+            } => {
+                if indirect_commandbuffer.inherits_state() {
+                    set(*pipeline)?;
+                }
+                let (commands, ranges) = (indirect_commandbuffer.rt(), indirect_range_buffer.rt());
+                let execution = || {
+                    e.execute_commands_in_buffer_with_range(
+                        commands,
+                        ranges,
+                        indirect_buffer_offset,
+                    )
+                };
+                held(&self.fills, execution, unfilled_at_dispatch)
+                    .map_err(|refused| unmade(sel, refused))?;
+            }
+            ComputeCmd::ExecuteCommandsInBuffer {
+                indirect_command_buffer,
+                execution_range,
+            } => {
+                if indirect_command_buffer.inherits_state() {
+                    set(*pipeline)?;
+                }
+                let range = super::icb::commands(execution_range)?;
+                let commands = indirect_command_buffer.rt();
+                let execution = || e.execute_commands_in_buffer(commands, range.clone());
+                held(&self.fills, execution, unfilled_at_dispatch)
+                    .map_err(|refused| unmade(sel, refused))?;
             }
             ComputeCmd::MemoryBarrierWithResources { .. }
             | ComputeCmd::MemoryBarrierWithScope { .. } => e.memory_barrier(),
@@ -351,7 +375,7 @@ impl RtComputeEncoder {
             ComputeCmd::SetTexture { texture, index } => {
                 e.set_texture(texture.map(|t| t.rt()), small(index)?)?;
                 if let Some(texture) = texture {
-                    self.kept.used(texture, Use::DispatchSlot);
+                    self.kept.used(texture, Use::Slot);
                 }
             }
             ComputeCmd::SetTextures { textures, range } => {
@@ -359,7 +383,7 @@ impl RtComputeEncoder {
                 for (texture, index) in textures.iter().zip(at) {
                     e.set_texture(texture.map(|t| t.rt()), index)?;
                     if let Some(texture) = texture {
-                        self.kept.used(texture, Use::DispatchSlot);
+                        self.kept.used(texture, Use::Slot);
                     }
                 }
             }
@@ -417,7 +441,6 @@ fn dispatches(cmd: &ComputeCmd<'_, RtPlatform>) -> bool {
         ComputeCmd::DispatchThreadgroups { .. }
             | ComputeCmd::DispatchThreadgroupsIndirect { .. }
             | ComputeCmd::DispatchThreads { .. }
-            | ComputeCmd::DispatchThreadsIndirect { .. }
     )
 }
 
@@ -436,7 +459,7 @@ pub(super) fn small(value: u64) -> Result<u32, Stop> {
 }
 
 /// A grid's or a threadgroup's size as rt's.
-fn size(size: MtlSize) -> Result<[u32; 3], Stop> {
+pub(super) fn size(size: MtlSize) -> Result<[u32; 3], Stop> {
     Ok([small(size.width)?, small(size.height)?, small(size.depth)?])
 }
 
@@ -488,7 +511,7 @@ pub(super) fn declared<'r>(
 
 /// Notes the copies `cmd` uses in `used` ([`Used`]): those the buffers it sets, the heaps and
 /// resources it declares and its indirect buffers lie over, each in a use that can write it but
-/// an indirect or condition buffer's and a resource's declared for reading alone. Its textures are
+/// an indirect buffer's and a resource's declared for reading alone. Its textures are
 /// noted as they bind ([`Kept::used`]).
 fn note_copies(used: &Used, cmd: &ComputeCmd<'_, RtPlatform>) {
     if !super::copied::any() {
@@ -498,15 +521,7 @@ fn note_copies(used: &Used, cmd: &ComputeCmd<'_, RtPlatform>) {
         ComputeCmd::DispatchThreadgroupsIndirect {
             indirect_buffer: buffer,
             ..
-        }
-        | ComputeCmd::DispatchThreadsIndirect {
-            indirect_buffer: buffer,
-            ..
-        }
-        | ComputeCmd::EncodeStartIf { buffer, .. }
-        | ComputeCmd::EncodeStartWhile { buffer, .. } => {
-            buffer.iter().for_each(|b| used.buffer_read(b));
-        }
+        } => buffer.iter().for_each(|b| used.buffer_read(b)),
         ComputeCmd::ExecuteCommandsIndirect {
             indirect_range_buffer: buffer,
             ..
@@ -568,7 +583,7 @@ pub(super) fn note_declared(
 impl RtObj<RtComputeEncoder> {
     /// `cmd` on rt's encoder (the module's docs); `endEncoding` ends rt's encoder. Whether rt
     /// recorded it: refused where it stopped, at Metal's refusal, an unbuilt piece or rt's own,
-    /// each counted ([`report`]).
+    /// each counted ([`report`]), as its stop answers ([`Stop::answer`]).
     fn send(&self, cmd: ComputeCmd<'_, RtPlatform>) -> Encoded {
         let sel = cmd.selector();
         let ending = matches!(cmd, ComputeCmd::EndEncoding);
@@ -594,86 +609,28 @@ impl RtObj<RtComputeEncoder> {
         let Some(stop) = stopped else {
             return Encoded::RECORDED;
         };
+        self.kept.stopped(&stop);
+        let answer = stop.answer();
         naming_functions(functions, || report(sel, stop));
-        Encoded::REFUSED
+        answer
     }
 }
 
 impl ComputeEncoder<RtPlatform> for RtObj<RtComputeEncoder> {
     /// rt's command ([`Self::send`]), answering whether rt recorded it: refused where it stopped,
     /// at Metal's refusal, an unbuilt piece or rt's own, each counted ([`report`]).
-    fn encode(&self, on: OnFault, cmd: ComputeCmd<'_, RtPlatform>) -> RaiseResult<Encoded> {
-        let recorded_call = crate::recorder::rec_call!(@cmd self, cmd);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Encoded> {
-            let _ = on;
-            Ok(self.send(cmd))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+    fn encode(&self, cmd: ComputeCmd<'_, RtPlatform>) -> Encoded {
+        recorded!(crate::recorder::rec_call!(@cmd self, cmd), || -> Encoded {
+            self.send(cmd)
+        })
     }
 
     /// rt's `updateFence:` ([`Self::send`]), answering whether rt recorded it.
-    fn update_fence(
-        &self,
-        on: OnFault,
-        fence: &<RtPlatform as Platform>::Fence,
-    ) -> RaiseResult<Encoded> {
+    fn update_fence(&self, fence: &<RtPlatform as Platform>::Fence) -> Encoded {
         let cmd = ComputeCmd::UpdateFence { fence };
-        let recorded_call = crate::recorder::rec_call!(@cmd self, cmd);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Encoded> {
-            let _ = on;
-            Ok(self.send(cmd))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
-    /// Unbuilt: NO, as with nothing open ([`Unbuilt::Predication`]).
-    fn encode_end_do_while(
-        &self,
-        buffer: Option<&<RtPlatform as Platform>::Buffer>,
-        offset: u64,
-        comparison: u64,
-        reference_value: u32,
-    ) -> RaiseResult<bool> {
-        let recorded_call = crate::recorder::rec_call!(
-            "encodeEndDoWhile:offset:comparison:referenceValue:",
-            self,
-            buffer,
-            offset,
-            comparison,
-            reference_value
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<bool> {
-            let _ = (buffer, offset, comparison, reference_value);
-            let sel = "encodeEndDoWhile:offset:comparison:referenceValue:";
-            refuse(Unbuilt::Predication, sel);
-            Ok(false)
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
-    /// Unbuilt: NO, as with nothing open ([`Unbuilt::Predication`]).
-    fn encode_end_if(&self) -> RaiseResult<bool> {
-        let recorded_call = crate::recorder::rec_call!("encodeEndIf", self);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<bool> {
-            refuse(Unbuilt::Predication, "encodeEndIf");
-            Ok(false)
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
-    /// Unbuilt: NO, as with nothing open ([`Unbuilt::Predication`]).
-    fn encode_end_while(&self) -> RaiseResult<bool> {
-        let recorded_call = crate::recorder::rec_call!("encodeEndWhile", self);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<bool> {
-            refuse(Unbuilt::Predication, "encodeEndWhile");
-            Ok(false)
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        recorded!(crate::recorder::rec_call!(@cmd self, cmd), || -> Encoded {
+            self.send(cmd)
+        })
     }
 }
 
@@ -682,15 +639,15 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::answer::counted;
     use crate::core::num::ToU64 as _;
     use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
     use crate::core::platform::device::GpuDevice as _;
     use crate::core::platform::resource::{Buffer as _, Heap as _, Library as _};
     use crate::core::platform::types::{CommandBufferStatus, MtlOrigin, MtlRegion};
     use crate::core::platform::values::{
-        ComputePassDesc, HeapDesc, OptionSet, SamplerDesc, TextureDesc,
+        ComputePassDesc, FullComputePipelineDesc, HeapDesc, OptionSet, SamplerDesc, TextureDesc,
     };
-    use crate::rt_platform::diag::gaps_named;
     use crate::rt_platform::unbuilt::RtRefusal;
     use crate::rt_platform::{RtBuffer, RtComputePipeline, RtQueue};
 
@@ -703,12 +660,39 @@ mod tests {
     /// imageblock's width and height to buffer 0.
     const IMAGEBLOCK: &[u8] =
         include_bytes!("../../../../tests/shaders/mutdec_imageblock.metallib");
+    /// Kernels of 28, 29 and 31 buffers (`compute_wide.metal`).
+    const WIDE: &[u8] = include_bytes!("../../../../tests/shaders/compute_wide.metallib");
     const NUMBERED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/numbered_samplers.metallib"));
 
-    fn counted(code: &str) -> u64 {
-        (crate::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
+    /// A stage's breach that rt keeps drops every dispatch of the stage, which fails its command
+    /// buffer: the one whose fill breached, skipped, and one of a later command buffer, which rt
+    /// refuses with no fill asked. So do a refusal left after a fill that filled the store and a
+    /// compile the driver failed; Metal's own refusal does not.
+    #[test]
+    fn a_dispatch_whose_kernel_does_not_compile_is_dropped() {
+        use crate::core::platform::stage::FillEnd;
+        let sel = "dispatchThreads:threadsPerThreadgroup:";
+        let breach = || {
+            let cause = rt::StageGap::Breach(rt::StageBreach::Memory);
+            rt::Error::Unsupported(rt::Gap::StageSize { weight: 1, cause })
+        };
+        let compile = || rt::Error::Vulkan {
+            call: "vkCreateComputePipelines",
+            result: ash::vk::Result::ERROR_UNKNOWN,
+        };
+        let metal = || rt::Error::Refused(rt::Refusal::NoPipeline);
+        for (error, fill, answer) in [
+            (breach(), Some(FillEnd::Breached), Encoded::DROPPED),
+            (breach(), Some(FillEnd::Failed), Encoded::DROPPED),
+            (breach(), None, Encoded::DROPPED),
+            (breach(), Some(FillEnd::Filled), Encoded::DROPPED),
+            (compile(), None, Encoded::DROPPED),
+            (metal(), None, Encoded::REFUSED),
+        ] {
+            let said = format!("{error:?} after {fill:?}");
+            let stop = unmade(sel, Refused { error, fill });
+            assert_eq!(stop.answer(), answer, "{said}");
+        }
     }
 
     /// The first `n` words of the Shared `buffer`.
@@ -726,23 +710,19 @@ mod tests {
         pass: Option<&ComputePassDesc>,
         cmds: Vec<ComputeCmd<'_, RtPlatform>>,
     ) -> CommandBufferStatus {
-        let on = OnFault::Return;
-        let made = queue.command_buffer(on).expect("never a raise");
+        let made = queue.command_buffer();
         let made = made.expect("a command buffer");
         let encoder = match pass {
             Some(pass) => made.compute_encoder_for_pass(pass),
-            None => made.compute_encoder(on),
+            None => made.compute_encoder(),
         };
-        let encoder = encoder.expect("never a raise").expect("a compute encoder");
+        let encoder = encoder.expect("a compute encoder");
         for cmd in cmds {
-            assert_eq!(encoder.encode(on, cmd).map(Encoded::go_on), Ok(()));
+            encoder.encode(cmd).go_on();
         }
-        assert_eq!(
-            encoder.encode(on, ComputeCmd::EndEncoding),
-            Ok(Encoded::RECORDED)
-        );
-        assert_eq!(made.commit(on), Ok(()));
-        assert_eq!(made.wait_until_completed(on), Ok(()));
+        assert_eq!(encoder.encode(ComputeCmd::EndEncoding), Encoded::RECORDED);
+        assert_eq!(made.commit(), Ok(()));
+        made.wait_until_completed();
         made.status()
     }
 
@@ -764,6 +744,492 @@ mod tests {
         }
     }
 
+    /// The dispatches a buffer's commands hold run as the CPU encoded them, with the encoder's
+    /// pipeline state and buffers or their own, over a range the CPU gives and one a buffer holds:
+    /// by threadgroups and by threads, one with a barrier after what those before it wrote. A
+    /// command never encoded, one reset by its own call, by the buffer's or by a blit's, and one
+    /// whose dispatch was refused run nothing; a blit's copy runs as its source, at its threadgroup
+    /// memory's length. The buffer's render command, a compute command of a buffer of draws, an
+    /// execution of either kind in the other's encoder, and one with no pipeline state set where
+    /// the commands inherit it are Metal's refusals. Draws and dispatches in one buffer make none.
+    /// Where rt makes no indirect command buffer on the device, the test prints so and stops.
+    #[test]
+    fn the_cpu_encodes_indirect_dispatches_on_vulkan() {
+        use crate::core::platform::blit::{BlitCmd, BlitEncoder as _};
+        use crate::core::platform::icb::{
+            IcbComputeCmd as Icb, IndirectCommandBuffer as _, IndirectComputeCommand as _,
+        };
+        use crate::core::platform::values::IcbDesc;
+        use crate::rt_platform::RtIcb;
+        /// `MTLIndirectCommandTypeConcurrentDispatch` and `ConcurrentDispatchThreads`.
+        const DISPATCHES: u64 = 1 << 5 | 1 << 6;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let queue = device.new_command_queue().expect("a command queue");
+        let done = CommandBufferStatus::COMPLETED;
+        let (metal, gap) = (RtRefusal::Refused.code(), RtRefusal::Gap.code());
+        let holding = |values: &[u32]| {
+            let made = device.new_buffer_of_length(4 * values.len().to_u64(), 0);
+            let made = made.expect("a buffer");
+            // SAFETY: the Shared buffer's contents are mapped, `values` long.
+            unsafe {
+                let at = made.contents().as_ptr::<u32>();
+                at.copy_from_nonoverlapping(values.as_ptr(), values.len());
+            }
+            made
+        };
+        let state = |bytes: &[u8], name: &str| -> RtObj<RtComputePipeline> {
+            let library = device.new_library(bytes);
+            let library = library.expect("a metallib").expect("a library");
+            let kernel = library.new_function(name).expect("a kernel of the table");
+            let mut desc = FullComputePipelineDesc::new(&kernel);
+            desc.fields.support_indirect_command_buffers = true;
+            let made = device.new_compute_pipeline_state_full(&desc);
+            made.expect("a compute state").expect("a compute state")
+        };
+        let of = |state: bool, buffers: bool, command_types: u64| IcbDesc {
+            command_types,
+            inherit_pipeline_state: state,
+            inherit_buffers: buffers,
+            max_vertex_buffer_bind_count: 2,
+            max_kernel_buffer_bind_count: 2,
+            max_kernel_threadgroup_memory_bind_count: 1,
+            ..IcbDesc::default()
+        };
+        let make = |desc: IcbDesc| device.new_indirect_command_buffer(&desc, 5, 0);
+        if make(of(false, false, 1)).is_none() {
+            println!("rt makes no indirect command buffer on this device");
+            return;
+        }
+        let before = counted(gap);
+        assert!(
+            make(of(false, false, 1 | DISPATCHES)).is_none(),
+            "draws and dispatches"
+        );
+        assert_eq!(counted(gap), before + 1);
+
+        let encoded = |icb: &RtObj<RtIcb>, index: u64, cmds: Vec<Icb<'_, RtPlatform>>| {
+            let command = icb.compute_command(index).expect("a command");
+            cmds.into_iter().for_each(|cmd| command.encode(cmd));
+        };
+        let groups = |n, size| Icb::ConcurrentDispatchThreadgroups {
+            threadgroups_per_grid: MtlSize::new(n, 1, 1),
+            threads_per_threadgroup: MtlSize::new(size, 1, 1),
+        };
+        let grid = |n, size| Icb::ConcurrentDispatchThreads {
+            threads_per_grid: MtlSize::new(n, 1, 1),
+            threads_per_threadgroup: MtlSize::new(size, 1, 1),
+        };
+        fn slot<'a>(buffer: &'a RtObj<RtBuffer>, offset: u64, index: u64) -> Icb<'a, RtPlatform> {
+            Icb::SetKernelBuffer {
+                buffer: Some(buffer),
+                offset,
+                index,
+            }
+        }
+        fn uses<'a>(all: &'a [Option<ResourceRef<'a, RtPlatform>>]) -> ComputeCmd<'a, RtPlatform> {
+            ComputeCmd::UseResources {
+                resources: all,
+                usage: 3,
+            }
+        }
+        fn over(icb: &RtObj<RtIcb>, (at, length): (u64, u64)) -> ComputeCmd<'_, RtPlatform> {
+            ComputeCmd::ExecuteCommandsInBuffer {
+                indirect_command_buffer: icb,
+                execution_range: NsRange::new(at, length),
+            }
+        }
+        let concurrent = ComputePassDesc {
+            dispatch_type: Some(1),
+        };
+        let add = state(ADD, "add_one");
+        // Four words of input at byte 256, a later command's place of four words at each 256.
+        let mut words_in = vec![0; 64];
+        words_in.extend([7, 8, 9, 10]);
+        let input = holding(&words_in);
+        let filled = |out: &RtObj<RtBuffer>, n: usize| -> [u32; 4] {
+            let all = words(out, 64 * 5);
+            std::array::from_fn(|i| all[64 * n + i])
+        };
+
+        // Command 0 adds one, by threadgroups; 1 adds one to 0's answer, behind its barrier, by
+        // threads in threadgroups they don't fill; 2 is never encoded; 3 is 0 at another place.
+        for inherits in [false, true] {
+            let before = (counted(metal), counted(gap));
+            let icb = make(of(inherits, false, DISPATCHES)).expect("a buffer of dispatches");
+            let (out, all) = (holding(&[0; 64 * 5]), icb.gpu_resource_id());
+            assert_ne!(all, 0);
+            let own = |mut cmds: Vec<_>| {
+                if !inherits {
+                    cmds.push(Icb::SetComputePipelineState {
+                        pipeline_state: Some(&add),
+                    });
+                }
+                cmds
+            };
+            let at = |n: u64| 256 * n;
+            encoded(
+                &icb,
+                0,
+                own(vec![slot(&out, 0, 0), slot(&input, 256, 1), groups(2, 2)]),
+            );
+            encoded(
+                &icb,
+                1,
+                own(vec![
+                    slot(&out, at(1), 0),
+                    slot(&out, 0, 1),
+                    Icb::SetBarrier,
+                    grid(4, 3),
+                ]),
+            );
+            encoded(
+                &icb,
+                3,
+                own(vec![slot(&out, at(3), 0), slot(&input, 256, 1), grid(4, 4)]),
+            );
+            let used = [
+                Some(ResourceRef::Buffer(&out)),
+                Some(ResourceRef::Buffer(&input)),
+            ];
+            let ran = |execution| {
+                let mut cmds = vec![uses(&used), execution];
+                if inherits {
+                    cmds.insert(0, ComputeCmd::SetComputePipelineState { state: Some(&add) });
+                }
+                assert_eq!(run(&queue, Some(&concurrent), cmds), done);
+                let seen: [_; 4] = std::array::from_fn(|n| filled(&out, n));
+                // SAFETY: the Shared buffer's contents are mapped, and its writers completed.
+                unsafe { out.contents().as_ptr::<u32>().write_bytes(0, 64 * 5) };
+                seen
+            };
+            let (one, two, none) = ([8, 9, 10, 11], [9, 10, 11, 12], [0; 4]);
+            assert_eq!(ran(over(&icb, (0, 5))), [one, two, none, one], "{inherits}");
+            assert_eq!(ran(over(&icb, (2, 2))), [none, none, none, one]);
+            assert_eq!(ran(over(&icb, (2, 0))), [none; 4]);
+            let ranges = holding(&[0xeeee_eeee, 0, 2]);
+            let ranged = |offset| ComputeCmd::ExecuteCommandsIndirect {
+                indirect_commandbuffer: &icb,
+                indirect_range_buffer: &ranges,
+                indirect_buffer_offset: offset,
+            };
+            assert_eq!(ran(ranged(4)), [one, two, none, none]);
+            assert_eq!((counted(metal), counted(gap)), before);
+
+            // A barrier taken back leaves the commands to run at once, which these two may.
+            encoded(&icb, 1, vec![Icb::ClearBarrier, slot(&input, 256, 1)]);
+            assert_eq!(ran(over(&icb, (0, 2))), [one, one, none, none]);
+
+            // A dispatch refused for a size past 32 bits runs nothing; the next one runs.
+            encoded(&icb, 0, vec![groups(1 << 32, 1)]);
+            assert_eq!(ran(over(&icb, (0, 1))), [none; 4]);
+            assert_eq!(counted(metal), before.0 + 1);
+            encoded(&icb, 0, vec![groups(4, 1)]);
+            assert_eq!(ran(over(&icb, (0, 1))), [one, none, none, none]);
+
+            // Reset each way, then encoded again.
+            encoded(&icb, 0, vec![Icb::Reset]);
+            icb.reset_with_range(1, 1);
+            assert_eq!(ran(over(&icb, (0, 5))), [none, none, none, one]);
+            let made = queue.command_buffer().expect("a command buffer");
+            let blit = made.blit_encoder().expect("a blit encoder");
+            for cmd in [
+                BlitCmd::CopyIndirectCommandBuffer {
+                    source: &icb,
+                    source_range: NsRange::new(3, 1),
+                    destination: &icb,
+                    destination_index: 4,
+                },
+                BlitCmd::ResetCommandsInBuffer {
+                    buffer: &icb,
+                    range: NsRange::new(3, 1),
+                },
+                BlitCmd::EndEncoding,
+            ] {
+                assert_eq!(blit.encode(cmd), Encoded::RECORDED);
+            }
+            assert_eq!(made.commit(), Ok(()));
+            made.wait_until_completed();
+            assert_eq!(ran(over(&icb, (0, 4))), [none; 4]);
+            assert_eq!(ran(over(&icb, (4, 1))), [none, none, none, one]);
+
+            // Metal's refusals, each running nothing.
+            assert!(icb.render_command(0).is_none());
+            assert!(icb.compute_command(5).is_none());
+            encoded(&icb, 0, vec![slot(&out, 0, 2)]);
+            assert_eq!(counted(metal), before.0 + 4);
+            assert_eq!(ran(over(&icb, (4, 2))), [none; 4]);
+            assert_eq!(counted(metal), before.0 + 5);
+            encoded(
+                &icb,
+                0,
+                vec![Icb::SetComputePipelineState {
+                    pipeline_state: inherits.then_some(&add),
+                }],
+            );
+            assert_eq!(counted(metal), before.0 + 6);
+            if inherits {
+                assert_eq!(run(&queue, None, vec![over(&icb, (4, 1))]), done);
+                assert_eq!(counted(metal), before.0 + 7);
+            }
+            assert_eq!(counted(gap), before.1);
+        }
+
+        // Commands of their own states and the encoder's buffers, with threadgroup memory of the
+        // length each was given, the copy's its source's: a threadgroup's thread writes what the
+        // thread opposite it put there.
+        let before = (counted(metal), counted(gap));
+        let icb = make(of(false, true, DISPATCHES)).expect("a buffer of dispatches");
+        encoded(
+            &icb,
+            0,
+            vec![
+                Icb::SetComputePipelineState {
+                    pipeline_state: Some(&state(TGMEM, "tg_reverse")),
+                },
+                Icb::SetThreadgroupMemoryLength {
+                    length: 16,
+                    index: 0,
+                },
+                groups(1, 4),
+            ],
+        );
+        let made = queue.command_buffer().expect("a command buffer");
+        let blit = made.blit_encoder().expect("a blit encoder");
+        for cmd in [
+            BlitCmd::CopyIndirectCommandBuffer {
+                source: &icb,
+                source_range: NsRange::new(0, 1),
+                destination: &icb,
+                destination_index: 1,
+            },
+            BlitCmd::EndEncoding,
+        ] {
+            assert_eq!(blit.encode(cmd), Encoded::RECORDED);
+        }
+        assert_eq!(made.commit(), Ok(()));
+        for command in [0, 1] {
+            let out = holding(&[0; 4]);
+            let bound = [Some(&out)];
+            let cmds = vec![bind(&bound), over(&icb, (command, 1))];
+            assert_eq!(run(&queue, None, cmds), done);
+            assert_eq!(words(&out, 4), [9, 6, 3, 0], "command {command}");
+        }
+        assert_eq!((counted(metal), counted(gap)), before);
+    }
+
+    /// A save reads what the CPU gave a buffer's dispatches that their bytes don't hold, and a load
+    /// gives it to a new buffer's, whose save reads the same: the pipeline state, by the id the
+    /// guest holds it under, the buffers' strides, the threadgroup memory lengths, the imageblock's
+    /// size, the barrier and the dispatch, by threads where they leave a threadgroup partly filled.
+    /// A command given a state and no dispatch keeps the state, and one given nothing isn't kept. A
+    /// state the guest let go of refuses the save, and one that wasn't made again the load. Where
+    /// rt makes no indirect command buffer on the device, the test prints so and stops.
+    #[test]
+    fn a_save_keeps_what_indirect_dispatches_were_given_on_vulkan() {
+        use crate::core::platform::icb::{
+            IcbComputeCmd as Icb, IndirectCommandBuffer as _, IndirectComputeCommand as _,
+            KeptCommands, KeptCompute, KeptDispatch, LiveStates,
+        };
+        use crate::core::platform::values::IcbDesc;
+        use crate::rt_platform::icb::NO_STATES;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let desc = IcbDesc {
+            command_types: 1 << 5 | 1 << 6,
+            max_kernel_buffer_bind_count: 2,
+            max_kernel_threadgroup_memory_bind_count: 2,
+            support_dynamic_attribute_stride: true,
+            ..IcbDesc::default()
+        };
+        let make = || device.new_indirect_command_buffer(&desc, 6, 0);
+        let Some(icb) = make() else {
+            println!("rt makes no indirect command buffer on this device");
+            return;
+        };
+        let library = device.new_library(ADD);
+        let library = library.expect("a metallib").expect("a library");
+        let kernel = library.new_function("add_one").expect("the kernel");
+        let mut of = FullComputePipelineDesc::new(&kernel);
+        of.fields.support_indirect_command_buffers = true;
+        let state = device.new_compute_pipeline_state_full(&of);
+        let state = state.expect("a compute state").expect("a compute state");
+        crate::rt_platform::fault::name_compute_pipeline(&state, 7);
+        let buffer = device.new_buffer_of_length(64, 0).expect("a buffer");
+
+        let before = [RtRefusal::Refused, RtRefusal::Gap].map(|of| counted(of.code()));
+        let groups = |n, size| Icb::ConcurrentDispatchThreadgroups {
+            threadgroups_per_grid: MtlSize::new(n, 1, 1),
+            threads_per_threadgroup: MtlSize::new(size, 1, 1),
+        };
+        let threads = |n, size| Icb::ConcurrentDispatchThreads {
+            threads_per_grid: MtlSize::new(n, 2, 1),
+            threads_per_threadgroup: MtlSize::new(size, 1, 1),
+        };
+        let states = || Icb::SetComputePipelineState {
+            pipeline_state: Some(&state),
+        };
+        let given: Vec<(u64, Vec<Icb<'_, RtPlatform>>)> = vec![
+            (0, vec![states(), groups(3, 2)]),
+            (1, vec![states(), groups(3, 2)]),
+            (
+                2,
+                vec![
+                    states(),
+                    Icb::SetKernelBufferAttributeStride {
+                        buffer: Some(&buffer),
+                        offset: 0,
+                        stride: 12,
+                        index: 1,
+                    },
+                    Icb::SetThreadgroupMemoryLength {
+                        length: 48,
+                        index: 1,
+                    },
+                    Icb::SetImageblockWidth {
+                        width: 16,
+                        height: 8,
+                    },
+                    Icb::SetBarrier,
+                    threads(5, 4),
+                ],
+            ),
+            (4, vec![states()]),
+            (5, vec![states(), threads(8, 4)]),
+        ];
+        for (index, cmds) in given {
+            let command = icb.compute_command(index).expect("a command");
+            cmds.into_iter().for_each(|cmd| command.encode(cmd));
+        }
+        let run = |first, count, compute| KeptCommands {
+            first,
+            count,
+            pipeline: 7,
+            draw: None,
+            strides: Vec::new(),
+            barrier: false,
+            compute,
+        };
+        let dispatched = |threads, grid, size| KeptCompute {
+            dispatch: Some(KeptDispatch {
+                threads,
+                grid,
+                threadgroup: [size, 1, 1],
+            }),
+            threadgroup_memory: Vec::new(),
+            imageblock: [1; 2],
+        };
+        let kept = vec![
+            run(0, 2, Some(dispatched(false, [3, 1, 1], 2))),
+            KeptCommands {
+                strides: vec![0, 12],
+                barrier: true,
+                ..run(
+                    2,
+                    1,
+                    Some(KeptCompute {
+                        threadgroup_memory: vec![0, 48],
+                        imageblock: [16, 8],
+                        ..dispatched(true, [5, 2, 1], 4)
+                    }),
+                )
+            },
+            run(4, 1, None),
+            run(5, 1, Some(dispatched(false, [2, 2, 1], 4))),
+        ];
+        let live = LiveStates {
+            compute: &|id| (id == 7).then(|| state.clone_ref()),
+            ..NO_STATES
+        };
+        assert_eq!(device.kept_commands(&icb, &live), Ok(kept.clone()));
+        let again = make().expect("another such buffer");
+        assert_eq!(device.kept_commands(&again, &live), Ok(Vec::new()));
+        assert_eq!(device.keep_commands_again(&again, &kept, &live), Ok(()));
+        assert_eq!(device.kept_commands(&again, &live), Ok(kept.clone()));
+        let refused = device.kept_commands(&icb, &NO_STATES);
+        assert!(refused.is_err_and(|why| why.contains("let go of")));
+        let refused = device.keep_commands_again(&again, &kept, &NO_STATES);
+        assert!(refused.is_err_and(|why| why.contains("missing")));
+        let after = [RtRefusal::Refused, RtRefusal::Gap].map(|of| counted(of.code()));
+        assert_eq!(after, before, "rt refused nothing");
+    }
+
+    /// A pipeline state of OpenCL mode binds a kernel's buffers three past their own indices, past
+    /// the 31 of Metal's own table too: a kernel whose last buffer is at index 30, one whose last is
+    /// at 31, and one that declares more that it never uses each read all their buffers.
+    #[test]
+    fn opencl_kernels_bind_buffers_past_metals_table() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let queue = device.new_command_queue().expect("a command queue");
+        let library = device.new_library(WIDE);
+        let library = library.expect("a metallib").expect("a library");
+        let state = |name: &str, open_cl_mode: bool| {
+            let kernel = library.new_function(name).expect("a kernel of the table");
+            let mut desc = FullComputePipelineDesc::new(&kernel);
+            desc.fields.open_cl_mode = open_cl_mode;
+            device.new_compute_pipeline_state_full(&desc)
+        };
+
+        assert!(state("sums_29", false).expect("a state").is_some());
+
+        let holding = |values: [u32; 4]| {
+            let made = device.new_buffer_of_length(16, 0).expect("a buffer");
+            // SAFETY: the Shared buffer's contents are mapped, four words long.
+            unsafe { made.contents().as_ptr::<[u32; 4]>().write_unaligned(values) };
+            made
+        };
+        // The hidden buffer, which these kernels never read, and the inputs, each with a bit of its
+        // own.
+        let hidden = holding([0; 4]);
+        let inputs: Vec<_> = (1..31_u32).map(|n| holding([1 << n, n, 1, 0])).collect();
+        for (name, buffers, last) in [
+            ("sums_28", 28, 27),
+            ("sums_29", 29, 28),
+            ("sums_28_of_31", 31, 27),
+        ] {
+            // The sums of the inputs 1 to `last`.
+            let sums: [u32; 4] = [(2 << last) - 2, last * (last + 1) / 2, last, 0];
+            let made = state(name, true).expect("a state").expect("a state");
+            let out = holding([0; 4]);
+            let own = [Some(&out)].into_iter().chain(inputs.iter().map(Some));
+            let bound: Vec<_> = [Some(&hidden); 3]
+                .into_iter()
+                .chain(own.take(buffers))
+                .collect();
+            let offsets = vec![0; bound.len()];
+            let binds =
+                (bound.chunks(1).zip(0_u64..)).map(|(buffers, index)| ComputeCmd::SetBuffers {
+                    buffers,
+                    offsets: &offsets[..1],
+                    range: NsRange::new(index, 1),
+                });
+            // One bind a buffer, the last first, then all in one.
+            let mut cmds: Vec<_> = binds.collect();
+            cmds.reverse();
+            cmds.push(ComputeCmd::SetComputePipelineState { state: Some(&made) });
+            cmds.push(threads(4));
+            assert_eq!(run(&queue, None, cmds), CommandBufferStatus::COMPLETED);
+            assert_eq!(words(&out, 4), sums, "{name}, one bind a buffer");
+
+            // SAFETY: as above, and no command buffer runs.
+            unsafe { out.contents().as_ptr::<[u32; 4]>().write_unaligned([0; 4]) };
+            let cmds = vec![
+                ComputeCmd::SetComputePipelineState { state: Some(&made) },
+                ComputeCmd::SetBuffers {
+                    buffers: &bound,
+                    offsets: &offsets,
+                    range: NsRange::new(0, bound.len().to_u64()),
+                },
+                threads(4),
+            ];
+            assert_eq!(run(&queue, None, cmds), CommandBufferStatus::COMPLETED);
+            assert_eq!(words(&out, 4), sums, "{name}, one bind of all");
+        }
+    }
+
     /// Compute encoders run rt's dispatches in their order, serial ones with the barriers their
     /// hazards need and concurrent ones at their barriers, over buffers, threadgroup memory,
     /// textures and sampler states; their command buffers keep the pipeline states they set
@@ -775,13 +1241,12 @@ mod tests {
     fn compute_encoders_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
         let queue = device.new_command_queue().expect("a command queue");
         let done = CommandBufferStatus::COMPLETED;
         let metal = RtRefusal::Refused.code();
         let buffer = |length: u64| {
-            let made = device.new_buffer_of_length(on, length, 0);
-            made.expect("never a raise").expect("a buffer")
+            let made = device.new_buffer_of_length(length, 0);
+            made.expect("a buffer")
         };
         let holding = |values: &[u32]| {
             let made = buffer(4 * values.len().to_u64());
@@ -793,9 +1258,9 @@ mod tests {
             made
         };
         let state = |bytes: &[u8], name: &str| -> RtObj<RtComputePipeline> {
-            let library = device.new_library(bytes).expect("never a raise");
+            let library = device.new_library(bytes);
             let library = library.expect("a metallib").expect("a library");
-            let function = library.new_function(on, name).expect("never a raise");
+            let function = library.new_function(name);
             let function = function.expect("a function of the table");
             let made = device.new_compute_pipeline_state_for_function(Some(&function));
             made.expect("a compute state").expect("a compute state")
@@ -810,7 +1275,7 @@ mod tests {
             pinned_gpu_address: None,
             pin_block: None,
         });
-        let heap = heap.expect("never a raise").heap.expect("a heap");
+        let heap = heap.heap.expect("a heap");
         let (input, once, twice) = (holding(&[7, 8, 9, 10]), buffer(16), buffer(16));
         let status = run(
             &queue,
@@ -874,17 +1339,14 @@ mod tests {
         assert_eq!(words(&reversed, 4), [9, 6, 3, 0]);
 
         // A texture written, then sampled left of its edge through a clamping sampler state.
-        let made = device.new_texture(
-            on,
-            &platform.texture_descriptor(&TextureDesc {
-                width: 4,
-                usage: 3,
-                ..TextureDesc::default()
-            }),
-        );
-        let texture = made.expect("never a raise").expect("a texture");
+        let made = device.new_texture(&platform.texture_descriptor(&TextureDesc {
+            width: 4,
+            usage: 3,
+            ..TextureDesc::default()
+        }));
+        let texture = made.expect("a texture");
         let sampler = device.new_sampler_state(&SamplerDesc::default());
-        let sampler = sampler.expect("never a raise").expect("a sampler state");
+        let sampler = sampler.expect("a sampler state");
         let sampled = buffer(16);
         let status = run(
             &queue,
@@ -928,22 +1390,19 @@ mod tests {
         let held = device.numbering().held();
         let numbered = state(NUMBERED, "numbered_sample");
         assert_eq!(device.numbering().held(), held + 1);
-        let made = queue.command_buffer(on).expect("never a raise");
+        let made = queue.command_buffer();
         let made = made.expect("a command buffer");
-        let encoder = made.compute_encoder(on).expect("never a raise");
+        let encoder = made.compute_encoder();
         let encoder = encoder.expect("a compute encoder");
         let set = ComputeCmd::SetComputePipelineState {
             state: Some(&numbered),
         };
-        assert_eq!(encoder.encode(on, set), Ok(Encoded::RECORDED));
-        assert_eq!(
-            encoder.encode(on, ComputeCmd::EndEncoding),
-            Ok(Encoded::RECORDED)
-        );
+        assert_eq!(encoder.encode(set), Encoded::RECORDED);
+        assert_eq!(encoder.encode(ComputeCmd::EndEncoding), Encoded::RECORDED);
         drop(numbered);
         assert_eq!(device.numbering().held(), held + 1);
-        assert_eq!(made.commit(on), Ok(()));
-        assert_eq!(made.wait_until_completed(on), Ok(()));
+        assert_eq!(made.commit(), Ok(()));
+        made.wait_until_completed();
         for _ in 0..1000 {
             if device.numbering().held() == held {
                 break;
@@ -952,34 +1411,19 @@ mod tests {
         }
         assert_eq!(device.numbering().held(), held);
 
-        // What rt has no form of, what Metal's validation stops, and what records nothing.
-        let (unbuilt, predication) = (Unbuilt::ComputeCommand.code(), Unbuilt::Predication.code());
-        let (before, unbuilt_before, predication_before) =
-            (counted(metal), counted(unbuilt), counted(predication));
+        // What rt has not built, what Metal's validation stops, and what records nothing.
+        let before = counted(metal);
         let ours = (RtRefusal::Ours.code(), counted(RtRefusal::Ours.code()));
         let gap = (RtRefusal::Gap.code(), counted(RtRefusal::Gap.code()));
-        let indirect_region = "StageIn-IndirectRegion";
-        let indirect_region_before = gaps_named(indirect_region);
-        let made = queue.command_buffer(on).expect("never a raise");
+        let made = queue.command_buffer();
         let made = made.expect("a command buffer");
-        let encoder = made.compute_encoder(on).expect("never a raise");
+        let encoder = made.compute_encoder();
         let encoder = encoder.expect("a compute encoder");
         let cmds = [
-            ComputeCmd::DispatchThreadsIndirect {
-                indirect_buffer: Some(&input),
-                indirect_buffer_offset: 0,
-            },
             ComputeCmd::SetStageInRegionIndirect {
                 indirect_buffer: &input,
                 indirect_buffer_offset: 0,
             },
-            ComputeCmd::EncodeStartIf {
-                buffer: None,
-                offset: 0,
-                comparison: 0,
-                reference_value: 0,
-            },
-            ComputeCmd::EncodeStartElse,
             threads(4),
             ComputeCmd::SetComputePipelineState { state: Some(&add) },
             ComputeCmd::DispatchThreadgroupsIndirect {
@@ -1014,7 +1458,6 @@ mod tests {
                 width: 16,
                 height: 16,
             },
-            ComputeCmd::CompressedTextureReinterpretationFlush,
             ComputeCmd::SetVisibleFunctionTable {
                 function_table: None,
                 buffer_index: 0,
@@ -1026,45 +1469,37 @@ mod tests {
                 },
             },
         ];
-        let answers: Vec<Encoded> = (cmds.into_iter())
-            .map(|cmd| encoder.encode(on, cmd).expect("never a raise"))
-            .collect();
+        let answers: Vec<Encoded> = (cmds.into_iter()).map(|cmd| encoder.encode(cmd)).collect();
         // Each command answers whether rt recorded it: refused where it stopped, each stop
-        // counted below (the indirect dispatchThreads, the indirect stage-in region, the two
-        // predication starts, six of Metal's refusals and rt's own), recorded otherwise.
+        // counted below (the indirect stage-in region past its buffer's end, six of Metal's
+        // refusals and rt's own), recorded otherwise.
         let refused = answers.iter().filter(|a| !a.recorded()).count();
-        assert_eq!(refused, 1 + 1 + 2 + 6 + 1, "{answers:?}");
+        assert_eq!(refused, 1 + 6 + 1, "{answers:?}");
         assert_eq!(
-            (answers[0], answers[5], answers[answers.len() - 1]),
+            (answers[0], answers[2], answers[answers.len() - 1]),
             (Encoded::REFUSED, Encoded::RECORDED, Encoded::RECORDED),
-            "the indirect dispatchThreads, a pipeline state, the stage-in region"
+            "the indirect stage-in region, a pipeline state, the stage-in region"
         );
-        assert_eq!(encoder.encode_end_if(), Ok(false));
-        assert_eq!(encoder.encode_end_while(), Ok(false));
-        assert_eq!(encoder.encode_end_do_while(None, 0, 0, 0), Ok(false));
-        assert_eq!(
-            encoder.encode(on, ComputeCmd::EndEncoding),
-            Ok(Encoded::RECORDED)
-        );
+        // None leaves out work Metal runs: not Metal's refusals, nor the offset set on an empty
+        // slot.
+        assert_eq!(answers.iter().filter(|a| a.dropped()).count(), 0);
+        assert_eq!(encoder.encode(ComputeCmd::EndEncoding), Encoded::RECORDED);
         let after = ComputeCmd::SetBufferOffset {
             offset: 0,
             index: 0,
         };
-        assert_eq!(encoder.encode(on, after), Ok(Encoded::REFUSED));
-        assert_eq!(made.commit(on), Ok(()));
-        assert_eq!(made.wait_until_completed(on), Ok(()));
+        assert_eq!(encoder.encode(after), Encoded::REFUSED);
+        assert_eq!(made.commit(), Ok(()));
+        made.wait_until_completed();
         assert_eq!(made.status(), done);
-        // The indirect dispatchThreads alone; the indirect stage-in region is rt's gap, by its
-        // kind.
-        assert_eq!(counted(unbuilt), unbuilt_before + 1);
-        assert_eq!(counted(gap.0), gap.1 + 1);
-        assert_eq!(gaps_named(indirect_region), indirect_region_before + 1);
-        assert_eq!(counted(predication), predication_before + 5);
+        assert_eq!(counted(gap.0), gap.1);
         // A dispatch with none set, a nil indirect buffer, a dispatch with nil set, lengths
         // apart, usage 8, an index past 32 bits, and a command after `endEncoding`; and rt's
-        // refusal on a rule of its own of an empty slot's offset (`Refusal::NoBufferAtIndex`).
+        // refusals on rules of its own of a stage-in region past its buffer's end
+        // (`Refusal::IndirectArgumentsPastEnd`) and of an empty slot's offset
+        // (`Refusal::NoBufferAtIndex`).
         assert_eq!(counted(metal), before + 7);
-        assert_eq!(counted(ours.0), ours.1 + 1);
+        assert_eq!(counted(ours.0), ours.1 + 2);
 
         // A nil resource of a concurrent encoder, and a dispatch type Metal names none of.
         let before = counted(metal);
@@ -1073,12 +1508,12 @@ mod tests {
             usage: 1,
         };
         assert_eq!(run(&queue, Some(&concurrent), vec![nil]), done);
-        let made = queue.command_buffer(on).expect("never a raise");
+        let made = queue.command_buffer();
         let made = made.expect("a command buffer");
         let unknown = ComputePassDesc {
             dispatch_type: Some(7),
         };
-        assert!(matches!(made.compute_encoder_for_pass(&unknown), Ok(None)));
+        assert!(made.compute_encoder_for_pass(&unknown).is_none());
         assert_eq!(counted(metal), before + 2);
         drop(made);
     }
@@ -1091,13 +1526,12 @@ mod tests {
     fn each_dispatch_rt_encodes_counts_by_its_form_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
         let queue = device.new_command_queue().expect("a command queue");
         let done = CommandBufferStatus::COMPLETED;
         let holding = |values: &[u32]| {
             let length = 4 * values.len().to_u64();
-            let made = device.new_buffer_of_length(on, length, 0);
-            let made = made.expect("never a raise").expect("a buffer");
+            let made = device.new_buffer_of_length(length, 0);
+            let made = made.expect("a buffer");
             // SAFETY: the Shared buffer's contents are mapped, `values` long.
             unsafe {
                 let at = made.contents().as_ptr::<u32>();
@@ -1105,10 +1539,10 @@ mod tests {
             }
             made
         };
-        let library = device.new_library(ADD).expect("never a raise");
+        let library = device.new_library(ADD);
         let library = library.expect("a metallib").expect("a library");
-        let kernel = library.new_function(on, "add_one");
-        let kernel = kernel.expect("never a raise").expect("the kernel");
+        let kernel = library.new_function("add_one");
+        let kernel = kernel.expect("the kernel");
         let made = device.new_compute_pipeline_state_for_function(Some(&kernel));
         let add = made.expect("a compute state").expect("a compute state");
         let counts = || {
@@ -1164,14 +1598,13 @@ mod tests {
     fn a_kernel_s_imageblock_runs_at_its_encoder_s_size_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
         let queue = device.new_command_queue().expect("a command queue");
         let done = CommandBufferStatus::COMPLETED;
         let metal = RtRefusal::Refused.code();
         let holding = |values: &[u32]| {
             let length = 4 * values.len().to_u64();
-            let made = device.new_buffer_of_length(on, length, 0);
-            let made = made.expect("never a raise").expect("a buffer");
+            let made = device.new_buffer_of_length(length, 0);
+            let made = made.expect("a buffer");
             // SAFETY: the Shared buffer's contents are mapped, `values` long.
             unsafe {
                 let at = made.contents().as_ptr::<u32>();
@@ -1179,10 +1612,10 @@ mod tests {
             }
             made
         };
-        let library = device.new_library(IMAGEBLOCK).expect("never a raise");
+        let library = device.new_library(IMAGEBLOCK);
         let library = library.expect("a metallib").expect("a library");
-        let kernel = library.new_function(on, "mutdec_imageblock");
-        let kernel = kernel.expect("never a raise").expect("the kernel");
+        let kernel = library.new_function("mutdec_imageblock");
+        let kernel = kernel.expect("the kernel");
         let made = device.new_compute_pipeline_state_for_function(Some(&kernel));
         let state = made.expect("a compute state").expect("a compute state");
         // Each dispatch's extent, in a buffer of its own that no dispatch wrote before.
@@ -1259,17 +1692,16 @@ mod tests {
     #[test]
     fn a_kernel_s_stage_in_is_fetched_by_the_stage_in_region_on_vulkan() {
         use crate::core::platform::values::{
-            AttributeDesc, BufferLayoutDesc, FullComputePipelineDesc, StageInputDesc,
+            AttributeDesc, BufferLayoutDesc, ComputeFields, FullComputePipelineDesc, StageInputDesc,
         };
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
         let queue = device.new_command_queue().expect("a command queue");
         let done = CommandBufferStatus::COMPLETED;
         let holding = |values: &[u32]| {
             let length = 4 * values.len().to_u64();
-            let made = device.new_buffer_of_length(on, length, 0);
-            let made = made.expect("never a raise").expect("a buffer");
+            let made = device.new_buffer_of_length(length, 0);
+            let made = made.expect("a buffer");
             // SAFETY: the Shared buffer's contents are mapped, `values` long.
             unsafe {
                 let at = made.contents().as_ptr::<u32>();
@@ -1277,10 +1709,10 @@ mod tests {
             }
             made
         };
-        let library = device.new_library(STAGEIN).expect("never a raise");
+        let library = device.new_library(STAGEIN);
         let library = library.expect("a metallib").expect("a library");
-        let kernel = library.new_function(on, "stage_in_k");
-        let kernel = kernel.expect("never a raise").expect("the kernel");
+        let kernel = library.new_function("stage_in_k");
+        let kernel = kernel.expect("the kernel");
         // Attribute 0, a `UInt` at offset 0 of buffer 1, whose one layout is `layout`.
         let stage_input = |layout: BufferLayoutDesc| StageInputDesc {
             layouts: vec![layout],
@@ -1302,7 +1734,10 @@ mod tests {
         };
         let make = |layout: BufferLayoutDesc| {
             let desc = FullComputePipelineDesc {
-                stage_input: Some(stage_input(layout)),
+                fields: ComputeFields {
+                    stage_input: Some(stage_input(layout)),
+                    ..ComputeFields::default()
+                },
                 ..FullComputePipelineDesc::new(&kernel)
             };
             device.new_compute_pipeline_state_full(&desc)
@@ -1374,11 +1809,12 @@ mod tests {
             assert_eq!(written, expected, "step {step}, rate {rate}");
         }
 
-        // A region read from a buffer (origin 0, size 4) is refused, counted, and the region set
-        // before it (origin 2) is the one the dispatch fetches by.
+        // A region read from a buffer (origin 0, size 4) takes the place of the one set before it
+        // (origin 2), and one past the buffer's end is refused and takes no place.
         let state = made(layout(4, by_x, 1));
         let (out, indirect) = (holding(&[0; 4]), holding(&[0, 0, 0, 4, 1, 1]));
-        let refused = gaps_named("StageIn-IndirectRegion");
+        let (gap, refused) = (RtRefusal::Gap.code(), RtRefusal::Ours.code());
+        let before = (counted(gap), counted(refused));
         let status = run(
             &queue,
             None,
@@ -1394,12 +1830,16 @@ mod tests {
                     indirect_buffer: &indirect,
                     indirect_buffer_offset: 0,
                 },
+                ComputeCmd::SetStageInRegionIndirect {
+                    indirect_buffer: &indirect,
+                    indirect_buffer_offset: 4,
+                },
                 threads(4),
             ],
         );
         assert_eq!(status, done);
-        assert_eq!(gaps_named("StageIn-IndirectRegion"), refused + 1);
-        assert_eq!(words(&out, 4), [0x112, 0x113, 0x114, 0x115]);
+        assert_eq!((counted(gap), counted(refused)), (before.0, before.1 + 1));
+        assert_eq!(words(&out, 4), [0x110, 0x111, 0x112, 0x113]);
 
         // A layout of `MTLBufferLayoutStrideDynamic` stepped by X, its stride the bind's: thread
         // `x` reads the word at byte `offset + stride * (origin + x)` of buffer 1, as Metal's docs
@@ -1445,17 +1885,16 @@ mod tests {
     fn a_declaration_of_no_usage_is_no_refusal_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
         let queue = device.new_command_queue().expect("a command queue");
         let done = CommandBufferStatus::COMPLETED;
         let metal = RtRefusal::Refused.code();
         let buffer = || {
-            let made = device.new_buffer_of_length(on, 16, 0);
-            made.expect("never a raise").expect("a buffer")
+            let made = device.new_buffer_of_length(16, 0);
+            made.expect("a buffer")
         };
-        let library = device.new_library(ADD).expect("never a raise");
+        let library = device.new_library(ADD);
         let library = library.expect("a metallib").expect("a library");
-        let function = library.new_function(on, "add_one").expect("never a raise");
+        let function = library.new_function("add_one");
         let function = function.expect("a function of the table");
         let add = device.new_compute_pipeline_state_for_function(Some(&function));
         let add = add.expect("a compute state").expect("a compute state");
@@ -1495,23 +1934,22 @@ mod tests {
         }
     }
 
-    /// A placement heap's buffers are one resource to a serial encoder's hazards, as Metal tracks a
-    /// heap's resources as one: a dispatch that reads one of its buffers after a dispatch wrote
-    /// another, at other bytes, waits for it behind a barrier, where two buffers of no heap take
-    /// none.
+    /// A placement heap's buffers order a serial encoder's dispatches where their bytes meet: one
+    /// that reads a buffer over bytes an earlier one wrote through another buffer waits for it
+    /// behind a barrier, and one that reads other bytes of the heap takes none, as two buffers of
+    /// no heap take none.
     #[test]
-    fn a_heap_s_buffers_are_one_resource_on_vulkan() {
+    fn a_heap_s_buffers_wait_where_their_bytes_meet_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
         let queue = device.new_command_queue().expect("a command queue");
         let buffer = || {
-            let made = device.new_buffer_of_length(on, 16, 0);
-            made.expect("never a raise").expect("a buffer")
+            let made = device.new_buffer_of_length(16, 0);
+            made.expect("a buffer")
         };
-        let library = device.new_library(ADD).expect("never a raise");
+        let library = device.new_library(ADD);
         let library = library.expect("a metallib").expect("a library");
-        let function = library.new_function(on, "add_one").expect("never a raise");
+        let function = library.new_function("add_one");
         let function = function.expect("a function of the table");
         let add = device.new_compute_pipeline_state_for_function(Some(&function));
         let add = add.expect("a compute state").expect("a compute state");
@@ -1523,10 +1961,10 @@ mod tests {
             pinned_gpu_address: None,
             pin_block: None,
         });
-        let heap = heap.expect("never a raise").heap.expect("a placement heap");
-        let placed = |offset| {
-            let made = heap.new_buffer_of_length(16, 0, offset);
-            made.expect("never a raise").expect("a buffer in the heap")
+        let heap = heap.heap.expect("a placement heap");
+        let placed = |offset, length| {
+            let made = heap.new_buffer_of_length(length, 0, offset);
+            made.expect("a buffer in the heap")
         };
         let input = buffer();
         let barriers = || {
@@ -1553,8 +1991,10 @@ mod tests {
             assert_eq!(status, CommandBufferStatus::COMPLETED);
             barriers() - before
         };
-        let apart = barriers_between(&buffer(), &buffer());
-        let in_heap = barriers_between(&placed(0), &placed(0x100));
-        assert_eq!(in_heap, apart + 1);
+        let no_heap = barriers_between(&buffer(), &buffer());
+        let apart = barriers_between(&placed(0, 16), &placed(0x100, 16));
+        assert_eq!(apart, no_heap, "buffers side by side");
+        let over = barriers_between(&placed(0, 0x200), &placed(0x100, 16));
+        assert_eq!(over, no_heap + 1, "one over the other's bytes");
     }
 }

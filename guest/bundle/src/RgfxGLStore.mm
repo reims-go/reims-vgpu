@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <tuple>
+#include <unordered_set>
 
 #include "RgfxFiles.hpp"
 
@@ -28,6 +30,9 @@ constexpr size_t kNameLength = 2 * kHash + sizeof kSuffix - 1;
 // A file of the directory that is no entry (a write's own file, RgfxWriteFileWhole's, left by a
 // process that ended in it) goes at the next trim once it is this old.
 constexpr double kStaleFile = 3600;
+// An entry whose time is this near to now is not marked used again: past the cap entries go in the
+// order of their last use, to the hour.
+constexpr double kMarkedLately = 3600;
 
 void append(std::string &key, char tag, const void *bytes, size_t length)
 {
@@ -114,6 +119,15 @@ std::string RgfxGLStageInKey(const std::string &variantKey, const std::string &s
 	return key;
 }
 
+std::string RgfxGLLinkKey(const std::string &variantKey, const std::string &linkKey)
+{
+	std::string key(kKeyMagic, sizeof kKeyMagic);
+	append(key, 'L', nullptr, 0);
+	append(key, 'K', variantKey.data(), variantKey.size());
+	append(key, 'D', linkKey.data(), linkKey.size());
+	return key;
+}
+
 std::vector<uint8_t> RgfxGLEncodeLowered(const RgfxGLLowered &lowered)
 {
 	std::vector<uint8_t> out(kValueMagic, kValueMagic + sizeof kValueMagic);
@@ -154,16 +168,92 @@ struct RgfxGLStore::Writes {
 	bool held = false; // guarded by the store's lock_
 };
 
-RgfxGLStore::RgfxGLStore(std::string directory, uint64_t capBytes, std::string identity)
-    : directory_(std::move(directory)), cap_(capBytes), identity_(std::move(identity)),
+namespace {
+
+// One entry's read for a caller, which may stop waiting for it.
+struct EntryRead {
+	enum State { Asked, Done, Left }; // Left: by its caller, which waits no more
+	std::atomic<int> state{Asked};
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	int error = 0;
+	double modified = 0;
+	std::vector<uint8_t> bytes;
+};
+
+} // namespace
+
+struct RgfxGLStore::Reads {
+	// Whether the directory has a file of a name.
+	enum Has { No, Yes, Unknown };
+
+	const std::string directory;
+	const dispatch_queue_t queue = dispatch_queue_create(
+	    "ai.aneesiqbal.reims-graphics.gl-store-reads",
+	    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+	std::atomic<size_t> left{0};     // the reads their callers left that are not done
+	std::atomic<bool> closed{false}; // the store is gone: no more is read ahead
+	std::mutex lock;                 // guards everything below, and is never held over a file call
+	bool listed = false;             // names holds what the directory held
+	std::unordered_set<std::string> names;
+
+	explicit Reads(std::string d) : directory(std::move(d)) {}
+
+	Has has(const std::string &name)
+	{
+		std::lock_guard<std::mutex> hold(lock);
+		return names.count(name) != 0 ? Yes : listed ? No : Unknown;
+	}
+
+	// On the queue: the names, then the entries' bytes into the system's file cache.
+	static void list(const std::shared_ptr<Reads> &reads)
+	{
+		std::vector<std::string> names;
+		const int error = RgfxListNames(reads->directory, names);
+		if (error != 0 && !isMissing(error))
+			return; // each entry is asked for by its name (has: Unknown)
+		std::vector<std::string> entries;
+		for (const std::string &name : names)
+			if (name.size() == kNameLength && name.compare(2 * kHash, std::string::npos, kSuffix) == 0)
+				entries.push_back(name);
+		{
+			std::lock_guard<std::mutex> hold(reads->lock);
+			reads->listed = true;
+			reads->names.insert(entries.begin(), entries.end());
+		}
+		readAhead(reads, std::make_shared<const std::vector<std::string>>(std::move(entries)), 0);
+	}
+
+	// The entry `i` of `entries`, and then the next, behind what was asked for meanwhile. Both are
+	// taken by value: a block keeps a reference as one, and outlives what it refers to.
+	static void readAhead(std::shared_ptr<Reads> reads, std::shared_ptr<const std::vector<std::string>> entries,
+	                      size_t i)
+	{
+		if (i == entries->size())
+			return;
+		dispatch_async(reads->queue, ^{
+			if (reads->closed)
+				return;
+			std::vector<uint8_t> bytes;
+			RgfxReadFile(reads->directory + "/" + (*entries)[i], bytes);
+			readAhead(reads, entries, i + 1);
+		});
+	}
+};
+
+RgfxGLStore::RgfxGLStore(std::string directory, uint64_t capBytes, std::string identity, uint64_t readWait)
+    : directory_(std::move(directory)), cap_(capBytes), identity_(std::move(identity)), readWait_(readWait),
       writes_(new Writes{dispatch_queue_create(
           "ai.aneesiqbal.reims-graphics.gl-store",
-          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0))})
+          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0))}),
+      reads_(std::make_shared<Reads>(directory_))
 {
+	const std::shared_ptr<Reads> reads = reads_;
+	dispatch_async(reads->queue, ^{ Reads::list(reads); });
 }
 
 RgfxGLStore::~RgfxGLStore()
 {
+	reads_->closed = true;
 	holdWrites(false);
 	drain();
 }
@@ -182,6 +272,24 @@ void RgfxGLStore::putLater(std::string key, std::vector<uint8_t> value)
 		put(write->first, write->second);
 		queued_ -= size;
 		delete write;
+	});
+}
+
+void RgfxGLStore::markLater(const std::string &path, bool remove)
+{
+	if (marks_.fetch_add(1) >= kQueuedMarks) {
+		marks_--;
+		return;
+	}
+	auto *file = new std::string(path);
+	dispatch_async(writes_->queue, ^{
+		// The mark is the entry's first byte, its magic's, written over itself (RgfxTouchFile).
+		if (remove)
+			RgfxRemoveFile(*file);
+		else if (!off())
+			RgfxTouchFile(*file, static_cast<uint8_t>(kEntryMagic[0]));
+		marks_--;
+		delete file;
 	});
 }
 
@@ -207,7 +315,10 @@ void RgfxGLStore::holdWrites(bool held)
 		dispatch_resume(writes_->queue);
 }
 
-std::string RgfxGLStore::pathOf(const std::string &key) const
+namespace {
+
+// The name of the file an entry under `key` lives in.
+std::string nameOf(const std::string &key)
 {
 	uint8_t h[kHash];
 	sha256(reinterpret_cast<const uint8_t *>(key.data()), key.size(), h);
@@ -217,7 +328,14 @@ std::string RgfxGLStore::pathOf(const std::string &key) const
 		name.push_back(kHex[b >> 4]);
 		name.push_back(kHex[b & 15]);
 	}
-	return directory_ + "/" + name + kSuffix;
+	return name + kSuffix;
+}
+
+} // namespace
+
+std::string RgfxGLStore::pathOf(const std::string &key) const
+{
+	return directory_ + "/" + nameOf(key);
 }
 
 void RgfxGLStore::fail(const std::string &why)
@@ -250,19 +368,52 @@ bool RgfxGLStore::takeFirstFailure(std::string &why)
 	return true;
 }
 
-bool RgfxGLStore::get(const std::string &key, std::vector<uint8_t> &value)
+bool RgfxGLStore::get(const std::string &key, std::vector<uint8_t> &value, bool *unread)
 {
+	if (unread != nullptr)
+		*unread = false;
 	if (off())
 		return false;
-	const std::string path = pathOf(key);
-	std::vector<uint8_t> data;
-	if (const int error = RgfxReadFile(path, data)) {
+	const std::string name = nameOf(key);
+	if (reads_->has(name) == Reads::No)
+		return false;
+	const auto leave = [&] {
+		if (unread != nullptr)
+			*unread = reads_->has(name) == Reads::Yes;
+		return false;
+	};
+	if (reads_->left != 0)
+		return leave(); // the disk still owes an earlier caller its entry
+	const std::string path = directory_ + "/" + name;
+	const std::shared_ptr<Reads> reads = reads_;
+	const std::shared_ptr<EntryRead> read = std::make_shared<EntryRead>();
+	dispatch_async(reads->queue, ^{
+		// The names may have been read since it was asked for.
+		if (read->state != EntryRead::Left)
+			read->error =
+			    reads->has(name) != Reads::No ? RgfxReadFile(path, read->bytes, &read->modified) : ENOENT;
+		if (read->state.exchange(EntryRead::Done) == EntryRead::Left)
+			reads->left--;
+		dispatch_semaphore_signal(read->done);
+	});
+	const dispatch_time_t until = readWait_ == kWaitForRead
+	                                  ? DISPATCH_TIME_FOREVER
+	                                  : dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(readWait_));
+	if (dispatch_semaphore_wait(read->done, until) != 0) {
+		reads->left++;
+		int asked = EntryRead::Asked;
+		if (read->state.compare_exchange_strong(asked, EntryRead::Left))
+			return leave();
+		reads->left--; // it was done as the wait ended
+	}
+	if (const int error = read->error) {
 		if (!isMissing(error))
 			refuse(describe("could not read", path, error));
 		return false;
 	}
-	const uint8_t *bytes = data.data();
-	const size_t size = data.size();
+	const double modified = read->modified;
+	const uint8_t *bytes = read->bytes.data();
+	const size_t size = read->bytes.size();
 	uint64_t keyLength = 0, valueLength = 0;
 	std::string bad;
 	if (size < kHeader + kHash)
@@ -284,13 +435,13 @@ bool RgfxGLStore::get(const std::string &key, std::vector<uint8_t> &value)
 		}
 	}
 	if (!bad.empty()) {
-		RgfxRemoveFile(path);
+		markLater(path, true);
 		fail("the entry " + path + " " + bad + "; removed");
 		return false;
 	}
-	// Used now: past the cap the least recently used go first. The entry's first byte, its magic's,
-	// written over itself (RgfxTouchFile).
-	RgfxTouchFile(path, static_cast<uint8_t>(kEntryMagic[0]));
+	// Used now: past the cap the least recently used go first.
+	if (std::fabs(RgfxFileClockNow() - modified) > kMarkedLately)
+		markLater(path, false);
 	value.assign(bytes + kHeader + keyLength, bytes + kHeader + keyLength + valueLength);
 	return true;
 }
@@ -330,9 +481,17 @@ bool RgfxGLStore::put(const std::string &key, const std::vector<uint8_t> &value)
 		refuse(describe("could not write", path, error));
 		return false;
 	}
-	std::lock_guard<std::mutex> hold(lock_);
-	bytes_ += data.size();
-	if (!counted_ || bytes_ > cap_)
+	{
+		std::lock_guard<std::mutex> hold(reads_->lock);
+		reads_->names.insert(nameOf(key));
+	}
+	bool full = false;
+	{
+		std::lock_guard<std::mutex> hold(lock_);
+		bytes_ += data.size();
+		full = !counted_ || bytes_ > cap_;
+	}
+	if (full)
 		trim();
 	return true;
 }
@@ -341,8 +500,7 @@ void RgfxGLStore::trim()
 {
 	std::vector<RgfxDirectoryFile> files;
 	if (const int error = RgfxListFiles(directory_, files)) {
-		if (failure_.empty())
-			failure_ = describe("could not list", directory_, error);
+		fail(describe("could not list", directory_, error));
 		return;
 	}
 	std::vector<std::tuple<double, uint64_t, std::string>> entries;
@@ -358,20 +516,21 @@ void RgfxGLStore::trim()
 		entries.emplace_back(f.modified, f.size, path);
 		total += f.size;
 	}
+	if (total > cap_) {
+		std::sort(entries.begin(), entries.end(),
+		          [](const auto &a, const auto &b) { return std::get<0>(a) < std::get<0>(b); });
+		const uint64_t keep = cap_ / 4 * 3;
+		for (const auto &e : entries) {
+			if (total <= keep)
+				break;
+			const int gone = RgfxRemoveFile(std::get<2>(e));
+			if (gone == 0 || isMissing(gone))
+				total -= std::get<1>(e);
+		}
+	}
+	std::lock_guard<std::mutex> hold(lock_);
 	counted_ = true;
 	bytes_ = total;
-	if (total <= cap_)
-		return;
-	std::sort(entries.begin(), entries.end(),
-	          [](const auto &a, const auto &b) { return std::get<0>(a) < std::get<0>(b); });
-	const uint64_t keep = cap_ / 4 * 3;
-	for (const auto &e : entries) {
-		if (bytes_ <= keep)
-			break;
-		const int gone = RgfxRemoveFile(std::get<2>(e));
-		if (gone == 0 || isMissing(gone))
-			bytes_ -= std::get<1>(e);
-	}
 }
 
 namespace {
@@ -432,7 +591,8 @@ bool RgfxGLLowerKept(RgfxGLStore *store, const std::string &key,
 		return true;
 	}
 	std::vector<uint8_t> value;
-	if (store != nullptr && store->get(key, value)) {
+	bool unread = false;
+	if (store != nullptr && store->get(key, value, &unread)) {
 		if (RgfxGLDecodeLowered(value.data(), value.size(), out)) {
 			if (memo != nullptr)
 				memo->put(key, out);
@@ -445,7 +605,7 @@ bool RgfxGLLowerKept(RgfxGLStore *store, const std::string &key,
 	RgfxGLLowered lowered;
 	if (!lower(lowered, why))
 		return false;
-	if (store != nullptr)
+	if (store != nullptr && !unread)
 		store->putLater(key, RgfxGLEncodeLowered(lowered));
 	if (memo != nullptr)
 		memo->put(key, lowered);

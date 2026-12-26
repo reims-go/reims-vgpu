@@ -222,6 +222,13 @@ pub fn file_extent(key: &[u8], val: &[u8]) -> (u64, u64, u64, u8, u64) {
     )
 }
 
+/// A run of a source stream: `len` bytes from source block `phys`, or a hole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceRun {
+    pub len: u64,
+    pub phys: Option<u64>,
+}
+
 /// One data stream of a sealed volume: its identifier (an inode's private identifier, or an
 /// attribute stream's), the inode that owns it, the blocks it is given (its allocated size, as
 /// the seal records it), its size in bytes, and where its bytes are in the source volume.
@@ -232,7 +239,7 @@ pub struct SealedStream {
     pub blocks: u64,
     pub size: u64,
     /// The source's runs over the stream's `size` bytes, in order: `None` a hole.
-    pub runs: Vec<crate::write::copy::SourceRun>,
+    pub runs: Vec<SourceRun>,
 }
 
 /// An unsealed system volume made ready to seal: its canonical records in key order, the
@@ -248,37 +255,34 @@ pub struct SealedSet {
     pub shared_streams: u64,
 }
 
+/// The most [`sealed_set_until`] reads of a file's content before it asks again whether to stop.
+const PIECE: usize = 8 << 20;
+
 /// Read `vol`, an unsealed system volume, into the set its seal covers at mtree time `t`
 /// (nanoseconds): every record canonicalised ([`canonicalize`]), each regular file's content
 /// hashed into its `file_info` records ([`file_stream`], [`file_infos`]), and its data streams
 /// gathered from the file extents the seal leaves out.
 ///
-/// # Errors
-///
-/// The volume's records or a file's content fail their checks.
-pub fn sealed_set(vol: &crate::Volume, t: u64) -> crate::Result<SealedSet> {
-    sealed_set_until(vol, t, &|| false)
-}
-
-/// The most [`sealed_set_until`] reads of a file's content before it asks again whether to stop.
-const PIECE: usize = 8 << 20;
-
-/// [`sealed_set`], asking `stop` before each file's content is read and between the pieces of at
+/// It asks `stop` before each file's content is read and between the pieces of at
 /// most 8 MiB (`PIECE`) each read is made in: once it answers yes, nothing more is read, and the
 /// read fails as interrupted ([`std::io::ErrorKind::Interrupted`]). A restore stops its seal this
 /// way at Ctrl-C or SIGTERM. The files' contents are decoded and hashed on one thread fewer than
 /// the host runs at once, and at least one, while this thread reads them ([`sealed_set_on`]).
 ///
+/// `read` hears how many bytes of the files' content are read, as the volume stores them, and of
+/// how many, on the calling thread: after each piece, and as the reading ends, when they are equal.
+///
 /// # Errors
 ///
-/// As [`sealed_set`]'s, and the stop.
+/// The volume's records or a file's content fail their checks, and the stop.
 pub fn sealed_set_until(
     vol: &crate::Volume,
     t: u64,
     stop: &dyn Fn() -> bool,
+    read: &dyn Fn(u64, u64),
 ) -> crate::Result<SealedSet> {
     let host = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    sealed_set_on(vol, t, stop, host.saturating_sub(1))
+    sealed_set_on(vol, t, stop, read, host.saturating_sub(1))
 }
 
 /// The most bytes of file content [`sealed_set_on`] holds at once: the files read and not yet
@@ -290,10 +294,10 @@ pub fn sealed_set_until(
 /// 25.0 GB, about 97 KB each), enough to keep every worker busy while the reading goes on.
 const HASH_BUDGET: u64 = 512 << 20;
 
-/// [`sealed_set_until`], with the files' contents decoded and hashed on `workers` threads (at
-/// least one, and no more than `HASH_BUDGET` holds a piece of 8 MiB for each), while the calling
-/// thread reads them in order and asks `stop` as [`sealed_set_until`] says: `stop` is called on
-/// the calling thread alone, and every read is made there. Each file's records are kept by its
+/// [`sealed_set_until`], with the files' contents decoded and hashed on `workers` threads (at least
+/// one, and no more than `HASH_BUDGET` holds a piece of 8 MiB for each), while the calling thread
+/// reads them in order, asks `stop` and tells `read` as [`sealed_set_until`] says: both are called
+/// on the calling thread alone, and every read is made there. Each file's records are kept by its
 /// place in that order and joined in it, so the set is the same on any number of threads; where
 /// files fail, the first of them in that order gives the error, as on one thread.
 ///
@@ -304,11 +308,11 @@ pub fn sealed_set_on(
     vol: &crate::Volume,
     t: u64,
     stop: &dyn Fn() -> bool,
+    read: &dyn Fn(u64, u64),
     workers: usize,
 ) -> crate::Result<SealedSet> {
+    use std::cell::Cell;
     use std::collections::HashMap;
-
-    use crate::write::copy::SourceRun;
 
     let c = vol.container();
     let bs = u64::from(c.block_size());
@@ -321,10 +325,15 @@ pub fn sealed_set_on(
     for (i, (k, v)) in source.iter().enumerate() {
         let (oid, ty) = fs::key_header(k);
         match ty {
-            rec::FILE_EXTENT => extents
-                .entry(oid)
-                .or_default()
-                .push(fs::FileExtent::parse(k, v)),
+            rec::FILE_EXTENT => {
+                if k.len() < 16 || v.len() < 24 {
+                    return Err(crate::corrupt(0, "short file extent record"));
+                }
+                extents
+                    .entry(oid)
+                    .or_default()
+                    .push(fs::FileExtent::parse(k, v));
+            }
             rec::INODE => inodes.push((oid, i)),
             rec::XATTR => xattrs.entry(oid).or_default().push(i),
             _ => {}
@@ -362,6 +371,12 @@ pub fn sealed_set_on(
         }
         out
     };
+    // The files' content read so far, and in all once the files are listed below.
+    let (done_all, total_all) = (Cell::new(0u64), Cell::new(0u64));
+    let read_on = |n: u64| {
+        done_all.set(done_all.get() + n);
+        read(done_all.get(), total_all.get());
+    };
     let read_runs = |runs: &[SourceRun]| -> crate::Result<Vec<u8>> {
         let total: u64 = runs.iter().map(|r| r.len).sum();
         let mut out = vec![
@@ -382,7 +397,10 @@ pub fn sealed_set_on(
                     let m = (n - done).min(PIECE);
                     c.read_bytes(p, done as u64, &mut out[at + done..at + done + m])?;
                     done += m;
+                    read_on(m as u64);
                 }
+            } else {
+                read_on(r.len);
             }
             at += n;
         }
@@ -429,7 +447,10 @@ pub fn sealed_set_on(
     let first = |s: &SealedStream| s.runs.iter().find_map(|r| r.phys).unwrap_or(u64::MAX);
     streams.sort_by_key(|s| (first(s), s.id));
 
-    // The file_info hashes, files read in the order of their first block in the source.
+    // The file_info hashes, files read in the order of their first block in the source, a
+    // compressed file's the first of its resource fork, where its content is. An IPSW's image is
+    // read through an archive of segments, each decoded whole, so any other order decodes a
+    // segment again for each file read after it left the reader's cache.
     let by_id: HashMap<u64, usize> = streams.iter().enumerate().map(|(n, s)| (s.id, n)).collect();
     let mut files: Vec<(u64, u64, usize)> = Vec::new();
     for &(oid, i) in &inodes {
@@ -439,8 +460,23 @@ pub fn sealed_set_on(
         if inode.mode & 0o170000 != 0o100000 {
             continue;
         }
-        let at = by_id
-            .get(&inode.private_id)
+        let content = if inode.bsd_flags & crate::decmpfs::UF_COMPRESSED == 0 {
+            inode.dstream().map(|d| (inode.private_id, d.size))
+        } else {
+            let own = xattrs.get(&oid).map_or(&[][..], Vec::as_slice);
+            own.iter().find_map(|&x| {
+                let (k, v) = &source[x];
+                match fs::parse_xattr(v)
+                    .filter(|_| fs::xattr_name(k) == crate::decmpfs::RESOURCE_FORK)
+                {
+                    Some((_, fs::XattrData::Stream(id, d))) => Some((id, d.size)),
+                    _ => None,
+                }
+            })
+        };
+        total_all.set(total_all.get() + content.map_or(0, |(_, size)| size));
+        let at = content
+            .and_then(|(id, _)| by_id.get(&id))
             .map_or(u64::MAX, |&n| first(&streams[n]));
         files.push((at, oid, i));
     }
@@ -545,6 +581,7 @@ pub fn sealed_set_on(
         }
     });
     let infos = hashing.records()?;
+    read(total_all.get(), total_all.get());
 
     // The canonical records, the hashes among them, in key order.
     let mut records: Vec<Record> = Vec::with_capacity(source.len() + infos.len());

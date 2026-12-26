@@ -6,16 +6,22 @@
 // Each case prints "NAME: pass" or "NAME: FAIL (got r,g,b,a, want r,g,b,a)" (with the link log
 // where the program does not link), and the last line counts them. The cases run in a 4.1 core
 // context, except those named legacy-*, which run in a legacy one. Those named msaa-* draw into a
-// framebuffer of 4 samples, resolved into the one read, and those named point-* draw points. A
-// case with a draw of its own (the provoking-vertex and primitive-restart cases) draws with it in
-// place of the quad, and may check more pixels than the centre; one whose GL lacks what it draws
-// prints "NAME: skip (why)" and is not counted. GL_CASES_RENDERER=TEXT runs the cases on the first
-// renderer whose GL_RENDERER string holds TEXT (offline renderers included), and -v prints the
-// renderer each context runs on. It makes no window.
+// framebuffer of 4 samples, resolved into the one read, and those named point-* draw points. Those
+// named ortho-* draw at a depth of GL's whole clip space, -w to w, under a depth test, and what
+// they leave in the depth buffer is checked too; those named nodepth-* draw at one with no depth
+// buffer. nodepth-too-near fails on a Mac too where the renderer has NVIDIA's settings (forced on
+// an Apple M3 Max): it maps the near plane to 0 itself, and Metal clips at -w in its passes.
+// A case with a draw of its own (the provoking-vertex, primitive-restart, polygon-mode,
+// transform-feedback, multi-draw and validated-class cases) draws with it in place of the quad, and
+// may check more pixels than the centre; one whose GL lacks what it draws prints "NAME: skip (why)"
+// and is not counted. GL_CASES_RENDERER=TEXT runs the cases on the first renderer whose GL_RENDERER
+// string holds TEXT (offline renderers included), or on macOS's software renderer where TEXT is
+// "software", and -v prints the renderer each context runs on. It makes no window.
 // Our own code.
 #define GL_SILENCE_DEPRECATION 1
 #import <Foundation/Foundation.h>
 #import <OpenGL/OpenGL.h>
+#import <OpenGL/CGLRenderers.h>
 #import <OpenGL/gl3.h>
 #include <math.h>
 
@@ -94,6 +100,40 @@ static void setupTexture(GLuint p) {
 	glActiveTexture(GL_TEXTURE0);
 	texture2D(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 2, 2, px, GL_NEAREST);
 	glUniform1i(glGetUniformLocation(p, "t"), 0);
+}
+
+// The projection of the ortho-* cases, and a depth test against a buffer cleared to `cleared`.
+static void orthoDepth(GLuint p, GLclampd cleared, GLenum test) {
+	const float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -0.2f, 0, 0, 0, -1, 1};
+	glUniformMatrix4fv(glGetUniformLocation(p, "m"), 1, GL_FALSE, m);
+	glClearDepth(cleared);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	glDepthFunc(test);
+	glEnable(GL_DEPTH_TEST);
+}
+static void setupOrtho(GLuint p) { orthoDepth(p, 1, GL_LESS); }
+// The same projection with no depth buffer: the framebuffer's is taken off.
+static void setupOrthoNoDepth(GLuint p) {
+	orthoDepth(p, 1, GL_LESS);
+	glDisable(GL_DEPTH_TEST);
+	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+}
+static void setupOrthoReversed(GLuint p) { orthoDepth(p, 0, GL_GEQUAL); }
+static void setupOrthoCleared03(GLuint p) { orthoDepth(p, 0.3, GL_LESS); }
+static void setupOrthoCleared02(GLuint p) { orthoDepth(p, 0.2, GL_LESS); }
+// Window depths from 0.4 to 0.6: the quad's 0.25 is at 0.45.
+static void setupOrthoRange(GLuint p) {
+	orthoDepth(p, 1, GL_LESS);
+	glDepthRange(0.4, 0.6);
+}
+// Every depth at 0.3; and the range the other way round, where the quad's 0.25 is at 0.75.
+static void setupOrthoRangeSingle(GLuint p) {
+	orthoDepth(p, 1, GL_LESS);
+	glDepthRange(0.3, 0.3);
+}
+static void setupOrthoRangeReversed(GLuint p) {
+	orthoDepth(p, 1, GL_LESS);
+	glDepthRange(1, 0);
 }
 
 // Linear filtering of a 2x1 texture, black then white, sampled at its middle: grey.
@@ -338,6 +378,126 @@ static int drawProvokingLine(GLuint p, const char **skip) {
 	return 1;
 }
 
+// The strip's vertices as a fan over the framebuffer, red, green, blue and white: triangle 0
+// (vertices 0, 1, 2) right of the diagonal from (-1, -1) to (1, 1), triangle 1 (0, 2, 3) left of
+// it. Triangle i's provoking vertex is i + 2 under the last-vertex convention (blue right, white
+// left) and i + 1 under the first-vertex one (green right, blue left), as a fan's first vertex is
+// every triangle's.
+static const float kFan[24] = {-1, -1, 1, 0, 0, 1, 1, -1, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1, -1, 1, 1, 1, 1, 1};
+static int drawProvokingFan(GLuint p, const char **skip) {
+	vertices(p, kFan, 4);
+	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+	return 1;
+}
+
+// `count` indices into the bound vertex array's element buffer, of `type`.
+static void indices(GLenum type, const uint32_t *idx, int count) {
+	uint8_t bytes[4 * 16];
+	const size_t size = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
+	for (int i = 0; i < count; i++) memcpy(bytes + (size_t)i * size, &idx[i], size);
+	GLuint ibo = 0;
+	glGenBuffers(1, &ibo);
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+	glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(size * (size_t)count), bytes, GL_STATIC_DRAW);
+}
+
+// The strip drawn backwards by its indices, 3, 2, 1, 0: triangle 0 (vertices 3, 2, 1) above the
+// diagonal, triangle 1 (2, 1, 0) below it. Under the last-vertex convention green above and red
+// below, under the first-vertex one white above and blue below.
+static int drawProvokingIndexed(GLuint p, GLenum type) {
+	const uint32_t back[4] = {3, 2, 1, 0};
+	vertices(p, kStrip, 4);
+	indices(type, back, 4);
+	glDrawElements(GL_TRIANGLE_STRIP, 4, type, 0);
+	return 1;
+}
+static int drawProvokingIndex8(GLuint p, const char **skip) { return drawProvokingIndexed(p, GL_UNSIGNED_BYTE); }
+static int drawProvokingIndex16(GLuint p, const char **skip) { return drawProvokingIndexed(p, GL_UNSIGNED_SHORT); }
+static int drawProvokingIndex32(GLuint p, const char **skip) { return drawProvokingIndexed(p, GL_UNSIGNED_INT); }
+
+// The strip's two triangles as two draws of one call: from the vertices, each its three as a list,
+// and from 16-bit indices, each a strip of three. Flat as drawProvokingStrip's.
+static int drawMultiArrays(GLuint p, const char **skip) {
+	float v[36];
+	memcpy(v, kStrip, 18 * sizeof(float));
+	memcpy(v + 18, kStrip + 6, 18 * sizeof(float));
+	const GLint first[2] = {0, 3};
+	const GLsizei count[2] = {3, 3};
+	vertices(p, v, 6);
+	glMultiDrawArrays(GL_TRIANGLES, first, count, 2);
+	return 1;
+}
+static int drawMultiElements(GLuint p, const char **skip) {
+	const uint32_t idx[6] = {0, 1, 2, 1, 2, 3};
+	const GLsizei count[2] = {3, 3};
+	const void *const at[2] = {0, (const void *)(3 * sizeof(uint16_t))};
+	vertices(p, kStrip, 4);
+	indices(GL_UNSIGNED_SHORT, idx, 6);
+	glMultiDrawElements(GL_TRIANGLE_STRIP, count, GL_UNSIGNED_SHORT, (const GLvoid *const *)at, 2);
+	return 1;
+}
+
+// The strip drawn with its vertices' colours captured by transform feedback, two triangles of three:
+// the framebuffer holds what drawProvokingStrip draws where the first triangle's captured colours
+// are vertices 0, 1 and 2's in order, the second's are 1, 2 and 3's in some order, and GL counts
+// two triangles written; else magenta.
+static int drawFeedback(GLuint p, const char **skip) {
+	const char *varying = "c";
+	glTransformFeedbackVaryings(p, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+	glLinkProgram(p);
+	glUseProgram(p);
+	vertices(p, kStrip, 4);
+	GLuint captured = 0, query = 0, written = 0;
+	glGenBuffers(1, &captured);
+	glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, captured);
+	glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 24 * sizeof(float), NULL, GL_STATIC_READ);
+	glGenQueries(1, &query);
+	glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, query);
+	glBeginTransformFeedback(GL_TRIANGLES);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	glEndTransformFeedback();
+	glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+	glGetQueryObjectuiv(query, GL_QUERY_RESULT, &written);
+	float got[24] = {0};
+	glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof got, got);
+	int seen = 0; // the strip's vertices the second triangle holds, a bit each
+	BOOL same = written == 2;
+	for (int i = 0; i < 6; i++)
+		for (int k = 0; k < 4; k++) {
+			const BOOL is = memcmp(got + i * 4, kStrip + k * 6 + 2, 4 * sizeof(float)) == 0;
+			if (i < 3 && k == i) same = same && is;
+			if (i >= 3 && is) seen |= 1 << k;
+		}
+	if (!same || seen != 0xe) {
+		printf("    captured %u triangles, colours", written);
+		for (int i = 0; i < 6; i++) printf(" %g,%g,%g,%g", got[i * 4], got[i * 4 + 1], got[i * 4 + 2], got[i * 4 + 3]);
+		printf("\n");
+		glClearColor(1, 0, 1, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+	}
+	return 1;
+}
+
+// A triangle of white vertices at the centres of pixels (16, 16), (48, 16) and (16, 48), its
+// polygons drawn as points, the three pixels alone, or as lines, its edges alone.
+static int drawPolygonMode(GLuint p, GLenum mode) {
+	const float lo = 16.5f / 32 - 1, hi = 48.5f / 32 - 1;
+	const float v[18] = {lo, lo, 1, 1, 1, 1, hi, lo, 1, 1, 1, 1, lo, hi, 1, 1, 1, 1};
+	vertices(p, v, 3);
+	glPolygonMode(GL_FRONT_AND_BACK, mode);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	return 1;
+}
+static int drawPolygonPoints(GLuint p, const char **skip) { return drawPolygonMode(p, GL_POINT); }
+static int drawPolygonLines(GLuint p, const char **skip) { return drawPolygonMode(p, GL_LINE); }
+
+// The same as points of 9 pixels: GL gives a polygon's points the point size, so pixel (20, 16) is
+// in the first one.
+static int drawPolygonPointSize(GLuint p, const char **skip) {
+	glPointSize(9);
+	return drawPolygonMode(p, GL_POINT);
+}
+
 static void setupFirstVertex(GLuint p) {
 	glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
 }
@@ -363,22 +523,42 @@ static void restartVertices(GLuint p, int count, int at3) {
 	free(v);
 }
 
-// The strip drawn over 16- or 32-bit indices 0, 1, 2, `split`, 4, 5, 6.
-static void restartDraw(GLenum type, uint32_t split) {
+// The strip drawn over indices 0, 1, 2, `split`, 4, 5, 6 of `type`; as a fan or a list its two
+// triangles are the same.
+static void restartDrawAs(GLenum primitive, GLenum type, uint32_t split) {
 	const uint32_t idx[7] = {0, 1, 2, split, 4, 5, 6};
-	GLuint ibo = 0;
-	glGenBuffers(1, &ibo);
-	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
-	if (type == GL_UNSIGNED_SHORT) {
-		uint16_t idx16[7];
-		for (int i = 0; i < 7; i++) idx16[i] = (uint16_t)idx[i];
-		glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx16, idx16, GL_STATIC_DRAW);
-	} else
-		glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, idx, GL_STATIC_DRAW);
-	glDrawElements(GL_TRIANGLE_STRIP, 7, type, 0);
+	indices(type, idx, 7);
+	glDrawElements(primitive, 7, type, 0);
+}
+static void restartDraw(GLenum type, uint32_t split) {
+	restartDrawAs(GL_TRIANGLE_STRIP, type, split);
 }
 
-// Restart on at index 3, a vertex index the strip also uses: 16- and 32-bit.
+// Restart on at index 3, a vertex index the strip also uses: 8-, 16- and 32-bit, and 16-bit as a
+// fan and as a list, which GL restarts too.
+static int drawRestartIndex8(GLuint p, const char **skip) {
+	restartVertices(p, 7, 3);
+	glEnable(GL_PRIMITIVE_RESTART);
+	glPrimitiveRestartIndex(3);
+	restartDraw(GL_UNSIGNED_BYTE, 3);
+	return 1;
+}
+static int drawRestartFan(GLuint p, const char **skip) {
+	restartVertices(p, 7, 3);
+	glEnable(GL_PRIMITIVE_RESTART);
+	glPrimitiveRestartIndex(3);
+	restartDrawAs(GL_TRIANGLE_FAN, GL_UNSIGNED_SHORT, 3);
+	return 1;
+}
+// The list restarted is triangles (0, 1, 2) and (4, 5, 6); not restarted, its second is (3, 4, 5),
+// which covers pixel (60, 32).
+static int drawRestartList(GLuint p, const char **skip) {
+	restartVertices(p, 7, 3);
+	glEnable(GL_PRIMITIVE_RESTART);
+	glPrimitiveRestartIndex(3);
+	restartDrawAs(GL_TRIANGLES, GL_UNSIGNED_SHORT, 3);
+	return 1;
+}
 static int drawRestartIndex16(GLuint p, const char **skip) {
 	restartVertices(p, 7, 3);
 	glEnable(GL_PRIMITIVE_RESTART);
@@ -391,6 +571,40 @@ static int drawRestartIndex32(GLuint p, const char **skip) {
 	glEnable(GL_PRIMITIVE_RESTART);
 	glPrimitiveRestartIndex(3);
 	restartDraw(GL_UNSIGNED_INT, 3);
+	return 1;
+}
+
+// Restart on at index 3 in the strip of flat colours, each triangle's vertices red, green and blue
+// in turn: each strip's own provoking vertex, blue under the last-vertex convention and red under
+// the first-vertex one.
+static int drawRestartFlat(GLuint p, const char **skip) {
+	float v[42];
+	for (int i = 0; i < 7; i++) {
+		const int k = i % 4; // 3, the restart index's vertex, white
+		const float c[6] = {kRestart[i][0], kRestart[i][1], k == 0 || k == 3, k == 1 || k == 3, k == 2 || k == 3, 1};
+		memcpy(v + i * 6, c, sizeof c);
+	}
+	vertices(p, v, 7);
+	glEnable(GL_PRIMITIVE_RESTART);
+	glPrimitiveRestartIndex(3);
+	restartDraw(GL_UNSIGNED_SHORT, 3);
+	return 1;
+}
+
+// A line strip along row 32 through its left quarter and its right one, restarted between them.
+static int drawRestartLines(GLuint p, const char **skip) {
+	const float x[4] = {-1, -0.5f, 0.5f, 1};
+	const uint32_t idx[5] = {0, 1, 4, 2, 3};
+	float v[24];
+	for (int i = 0; i < 4; i++) {
+		const float c[6] = {x[i], 0.015625f, 1, 1, 1, 1};
+		memcpy(v + i * 6, c, sizeof c);
+	}
+	vertices(p, v, 4);
+	indices(GL_UNSIGNED_SHORT, idx, 5);
+	glEnable(GL_PRIMITIVE_RESTART);
+	glPrimitiveRestartIndex(4);
+	glDrawElements(GL_LINE_STRIP, 5, GL_UNSIGNED_SHORT, 0);
 	return 1;
 }
 
@@ -409,6 +623,22 @@ static int drawRestartOff(GLuint p, const char **skip) {
 	restartVertices(p, 0x10000, 0xffff);
 	glDisable(GL_PRIMITIVE_RESTART);
 	restartDraw(GL_UNSIGNED_SHORT, 0xffff);
+	return 1;
+}
+
+// The list of drawRestartList restarted at the 16-bit all-ones index, and with restart off, where
+// that index is a vertex: triangle (3, 4, 5) covers pixel (60, 32).
+static int drawRestartListAllOnes(GLuint p, const char **skip) {
+	restartVertices(p, 0x10000, 0xffff);
+	glEnable(GL_PRIMITIVE_RESTART);
+	glPrimitiveRestartIndex(0xffff);
+	restartDrawAs(GL_TRIANGLES, GL_UNSIGNED_SHORT, 0xffff);
+	return 1;
+}
+static int drawRestartListOff(GLuint p, const char **skip) {
+	restartVertices(p, 0x10000, 0xffff);
+	glDisable(GL_PRIMITIVE_RESTART);
+	restartDrawAs(GL_TRIANGLES, GL_UNSIGNED_SHORT, 0xffff);
 	return 1;
 }
 
@@ -452,21 +682,119 @@ static int drawLegacyFlat(GLuint p, const char **skip) {
 	return 1;
 }
 
+// Legacy flat shading of one quad over the framebuffer, its vertices red, green, blue and white: as
+// GL_QUADS the last vertex's colour, white, and as a polygon the first's, red.
+static int drawLegacyFlatFour(GLenum primitive) {
+	glShadeModel(GL_FLAT_LEGACY);
+	glBegin(primitive);
+	for (int i = 0; i < 4; i++) {
+		glColor4f(kFan[i * 6 + 2], kFan[i * 6 + 3], kFan[i * 6 + 4], 1);
+		glVertex2f(kFan[i * 6], kFan[i * 6 + 1]);
+	}
+	glEnd();
+	return 1;
+}
+static int drawLegacyFlatQuads(GLuint p, const char **skip) { return drawLegacyFlatFour(GL_QUADS); }
+static int drawLegacyFlatPolygon(GLuint p, const char **skip) { return drawLegacyFlatFour(GL_POLYGON); }
+
+// Legacy: a front-facing triangle over the centre where front faces are filled and back faces are
+// drawn as lines: orange.
+static int drawLegacyPolygonModes(GLuint p, const char **skip) {
+	glPolygonMode(GL_FRONT, GL_FILL);
+	glPolygonMode(GL_BACK, GL_LINE);
+	glColor4f(1, 0.5f, 0, 1);
+	glBegin(GL_TRIANGLES);
+	for (int i = 0; i < 3; i++) glVertex2f(kTriangle[i * 6], kTriangle[i * 6 + 1]);
+	glEnd();
+	return 1;
+}
+
 // --- the cases ------------------------------------------------------------------------------
 
 #define VS41 "#version 410\nin vec2 p; out vec2 uv; void main() { uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.5, 1.0); }\n"
 #define FS41(body) "#version 410\nin vec2 uv; out vec4 o;\n" body
 // One point of 32 pixels centred at window (32, 24): the centre pixel's coordinate in it is
 // (0.516, 0.234) from the upper-left origin and (0.516, 0.766) from the lower-left.
+// A program that reads whole numbers, `k` in its vertex function and `c` in its fragment function,
+// validated while a vertex array with floats at k's place is bound, as RuneLite's GPU plugin validates
+// each program it makes: macOS's renderer makes the pipeline of the two there and then. Where it is
+// refused, the renderer goes to software, vertices and pixels both, and the quad is not drawn here.
+// The draw is with whole numbers at k's place.
+static int drawValidatedClass(GLuint p, const char **skip) {
+	const struct {
+		float p[2], f[2];
+		GLint k;
+	} v[4] = {{{-1, -1}, {1, 1}, 5}, {{1, -1}, {1, 1}, 5}, {{-1, 1}, {1, 1}, 5}, {{1, 1}, {1, 1}, 5}};
+	const GLuint k = (GLuint)glGetAttribLocation(p, "k");
+	GLuint vao[2] = {0, 0}, vbo = 0;
+	glGenVertexArrays(2, vao);
+	glGenBuffers(1, &vbo);
+	glBindBuffer(GL_ARRAY_BUFFER, vbo);
+	glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+	for (int i = 0; i < 2; i++) {
+		glBindVertexArray(vao[i]);
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof v[0], 0);
+		glEnableVertexAttribArray(k);
+		if (i == 0)
+			glVertexAttribPointer(k, 2, GL_FLOAT, GL_FALSE, sizeof v[0], (const void *)offsetof(__typeof__(v[0]), f));
+		else
+			glVertexAttribIPointer(k, 1, GL_INT, sizeof v[0], (const void *)offsetof(__typeof__(v[0]), k));
+	}
+	CGLContextObj ctx = CGLGetCurrentContext();
+	GLint before[2] = {0, 0}, after[2] = {0, 0}, valid = 0;
+	CGLGetParameter(ctx, kCGLCPGPUVertexProcessing, &before[0]);
+	CGLGetParameter(ctx, kCGLCPGPUFragmentProcessing, &before[1]);
+	glBindVertexArray(vao[0]);
+	glValidateProgram(p);
+	glGetProgramiv(p, GL_VALIDATE_STATUS, &valid);
+	CGLGetParameter(ctx, kCGLCPGPUVertexProcessing, &after[0]);
+	CGLGetParameter(ctx, kCGLCPGPUFragmentProcessing, &after[1]);
+	glBindVertexArray(vao[1]);
+	if (valid && after[0] >= before[0] && after[1] >= before[1]) glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	return 1;
+}
+
 #define VSPOINT "#version 410\nin vec2 p; void main() { gl_PointSize = 32.0; gl_Position = vec4(0.0, -0.25, 0.5, 1.0); }\n"
 #define FSPOINT "#version 410\nout vec4 o; void main() { o = vec4(gl_PointCoord, 0.0, 1.0); }\n"
 // A flat colour from each vertex's.
 #define VSFLAT "#version 410\nin vec2 p; in vec4 col; flat out vec4 c; void main() { c = col; gl_Position = vec4(p, 0.5, 1.0); }\n"
 #define FSFLAT "#version 410\nflat in vec4 c; out vec4 o; void main() { o = c; }\n"
 #define FSWHITE FS41("void main() { o = vec4(1.0); }")
+#define CLEARED {64, 128, 191, 255}
+#define RED {255, 0, 0, 255}
+#define GREEN {0, 255, 0, 255}
+#define BLUE {0, 0, 255, 255}
+#define WHITE {255, 255, 255, 255}
 #define RESTART_MORE {{4, 4, {255, 255, 255, 255}}, {60, 60, {255, 255, 255, 255}}}, 2
 
+// The quad seen orthographically, `eye` units before the eye, whose near plane is at 0 and far plane
+// at 10: GL's clip space holds z from -1 (eye 0) to 1 (eye 10), and the window depth, which the
+// fragment shader writes as its red, is (z + 1) / 2.
+#define VSORTHO(eye) "#version 410\nin vec2 p; uniform mat4 m; void main() { gl_Position = m * vec4(p, -(" eye "), 1.0); }\n"
+#define FSDEPTH "#version 410\nout vec4 o; void main() { o = vec4(gl_FragCoord.z, 1.0, 0.0, 1.0); }\n"
+#define FSPLAIN "#version 410\nout vec4 o; void main() { o = vec4(1.0); }\n"
+
 static const Case kCases[] = {
+    {"ortho-near-plane", VSORTHO("0.0"), FSDEPTH, setupOrtho, 0, {0, 255, 0, 255}, 1},
+    {"ortho-near-half", VSORTHO("2.5"), FSDEPTH, setupOrtho, 0, {64, 255, 0, 255}, 1},
+    {"ortho-middle", VSORTHO("5.0"), FSDEPTH, setupOrtho, 0, {128, 255, 0, 255}, 1},
+    {"ortho-far-half", VSORTHO("7.5"), FSDEPTH, setupOrtho, 0, {191, 255, 0, 255}, 1},
+    {"ortho-too-near", VSORTHO("-1.0"), FSDEPTH, setupOrtho, 0, CLEARED, 1},
+    {"ortho-too-far", VSORTHO("11.0"), FSDEPTH, setupOrtho, 0, CLEARED, 1},
+    {"ortho-reversed-near-plane", VSORTHO("0.0"), FSDEPTH, setupOrthoReversed, 0, {0, 255, 0, 255}, 1},
+    {"ortho-reversed-near-half", VSORTHO("2.5"), FSDEPTH, setupOrthoReversed, 0, {64, 255, 0, 255}, 1},
+    {"ortho-reversed-middle", VSORTHO("5.0"), FSDEPTH, setupOrthoReversed, 0, {128, 255, 0, 255}, 1},
+    {"ortho-reversed-far-half", VSORTHO("7.5"), FSDEPTH, setupOrthoReversed, 0, {191, 255, 0, 255}, 1},
+    {"ortho-nearer-than-cleared", VSORTHO("2.5"), FSDEPTH, setupOrthoCleared03, 0, {64, 255, 0, 255}, 1},
+    {"ortho-farther-than-cleared", VSORTHO("2.5"), FSDEPTH, setupOrthoCleared02, 0, CLEARED, 1},
+    {"ortho-depth-range", VSORTHO("2.5"), FSDEPTH, setupOrthoRange, 0, {115, 255, 0, 255}, 1},
+    {"ortho-depth-range-single", VSORTHO("2.5"), FSDEPTH, setupOrthoRangeSingle, 0, {77, 255, 0, 255}, 1},
+    {"ortho-depth-range-reversed", VSORTHO("2.5"), FSDEPTH, setupOrthoRangeReversed, 0, {191, 255, 0, 255}, 1},
+    {"ortho-depth-range-reversed-near", VSORTHO("0.1"), FSDEPTH, setupOrthoRangeReversed, 0, {252, 255, 0, 255}, 1},
+    {"nodepth-near-half", VSORTHO("2.5"), FSPLAIN, setupOrthoNoDepth, 0, WHITE, 0},
+    {"nodepth-too-near", VSORTHO("-1.0"), FSPLAIN, setupOrthoNoDepth, 0, CLEARED, 1},
+    {"nodepth-too-far", VSORTHO("11.0"), FSPLAIN, setupOrthoNoDepth, 0, CLEARED, 1},
     {"constant", VS41, FS41("void main() { o = vec4(0.25, 0.5, 0.75, 1.0); }"), NULL, 0, {64, 128, 191, 255}, 1},
     {"varying", VS41, FS41("void main() { o = vec4(uv, 0.0, 1.0); }"), NULL, 0, {128, 128, 0, 255}, 2},
     {"fragcoord", VS41, FS41("void main() { o = vec4(gl_FragCoord.xy / 64.0, 0.0, 1.0); }"), NULL, 0, {129, 129, 0, 255}, 2},
@@ -542,6 +870,8 @@ static const Case kCases[] = {
      "#version 120\nvoid main() { gl_FragColor = gl_Color; }\n", setupTwoSide, 0, {255, 0, 0, 255}, 0},
     {"legacy-fixed-quads", NULL, NULL, setupLegacyTexture, GL_QUADS, {255, 255, 255, 255}, 0},
     {"legacy-fixed-polygon", NULL, NULL, NULL, GL_POLYGON, {255, 128, 0, 255}, 1},
+    {"validated-class", "#version 410\nin vec2 p; in int k; flat out int c; void main() { c = k; gl_Position = vec4(p, 0.5, 1.0); }\n",
+     "#version 410\nflat in int c; out vec4 o; void main() { o = vec4(float(c) / 5.0, 0.0, 0.0, 1.0); }\n", NULL, 0, RED, 0, drawValidatedClass},
     {"provoking-last", VSFLAT, FSFLAT, NULL, 0, {0, 0, 255, 255}, 0, drawProvokingTriangle},
     {"provoking-first", VSFLAT, FSFLAT, setupFirstVertex, 0, {255, 0, 0, 255}, 0, drawProvokingTriangle},
     {"provoking-strip-last", VSFLAT, FSFLAT, NULL, 0, {255, 255, 255, 255}, 0, drawProvokingStrip, 40, 40,
@@ -550,6 +880,31 @@ static const Case kCases[] = {
      {{20, 20, {255, 0, 0, 255}}}, 1},
     {"provoking-line-last", VSFLAT, FSFLAT, NULL, 0, {0, 255, 0, 255}, 0, drawProvokingLine},
     {"provoking-line-first", VSFLAT, FSFLAT, setupFirstVertex, 0, {255, 0, 0, 255}, 0, drawProvokingLine},
+    {"provoking-fan-last", VSFLAT, FSFLAT, NULL, 0, BLUE, 0, drawProvokingFan, 40, 20, {{20, 40, WHITE}}, 1},
+    {"provoking-fan-first", VSFLAT, FSFLAT, setupFirstVertex, 0, GREEN, 0, drawProvokingFan, 40, 20, {{20, 40, BLUE}}, 1},
+    {"provoking-index8-last", VSFLAT, FSFLAT, NULL, 0, GREEN, 0, drawProvokingIndex8, 40, 40, {{20, 20, RED}}, 1},
+    {"provoking-index8-first", VSFLAT, FSFLAT, setupFirstVertex, 0, WHITE, 0, drawProvokingIndex8, 40, 40, {{20, 20, BLUE}}, 1},
+    {"provoking-index16-last", VSFLAT, FSFLAT, NULL, 0, GREEN, 0, drawProvokingIndex16, 40, 40, {{20, 20, RED}}, 1},
+    {"provoking-index16-first", VSFLAT, FSFLAT, setupFirstVertex, 0, WHITE, 0, drawProvokingIndex16, 40, 40, {{20, 20, BLUE}}, 1},
+    {"provoking-index32-last", VSFLAT, FSFLAT, NULL, 0, GREEN, 0, drawProvokingIndex32, 40, 40, {{20, 20, RED}}, 1},
+    {"provoking-index32-first", VSFLAT, FSFLAT, setupFirstVertex, 0, WHITE, 0, drawProvokingIndex32, 40, 40, {{20, 20, BLUE}}, 1},
+    {"multidraw-arrays-last", VSFLAT, FSFLAT, NULL, 0, WHITE, 0, drawMultiArrays, 40, 40, {{20, 20, BLUE}}, 1},
+    {"multidraw-arrays-first", VSFLAT, FSFLAT, setupFirstVertex, 0, GREEN, 0, drawMultiArrays, 40, 40, {{20, 20, RED}}, 1},
+    {"multidraw-elements-last", VSFLAT, FSFLAT, NULL, 0, WHITE, 0, drawMultiElements, 40, 40, {{20, 20, BLUE}}, 1},
+    {"multidraw-elements-first", VSFLAT, FSFLAT, setupFirstVertex, 0, GREEN, 0, drawMultiElements, 40, 40, {{20, 20, RED}}, 1},
+    {"feedback-last", VSFLAT, FSFLAT, NULL, 0, WHITE, 0, drawFeedback, 40, 40, {{20, 20, BLUE}}, 1},
+    {"feedback-first", VSFLAT, FSFLAT, setupFirstVertex, 0, GREEN, 0, drawFeedback, 40, 40, {{20, 20, RED}}, 1},
+    {"polygon-point", VS41, FSWHITE, NULL, 0, WHITE, 0, drawPolygonPoints, 16, 16, {{48, 16, WHITE}, {24, 24, CLEARED}}, 2},
+    {"polygon-line", VS41, FSWHITE, NULL, 0, WHITE, 0, drawPolygonLines, 32, 16, {{16, 32, WHITE}, {24, 24, CLEARED}}, 2},
+    {"polygon-point-size", VS41, FSWHITE, NULL, 0, WHITE, 0, drawPolygonPointSize, 20, 16, {{16, 16, WHITE}, {24, 24, CLEARED}}, 2},
+    {"restart-index8", VS41, FSWHITE, NULL, 0, CLEARED, 0, drawRestartIndex8, 0, 0, RESTART_MORE},
+    {"restart-fan", VS41, FSWHITE, NULL, 0, CLEARED, 0, drawRestartFan, 0, 0, RESTART_MORE},
+    {"restart-list", VS41, FSWHITE, NULL, 0, CLEARED, 0, drawRestartList, 60, 32, RESTART_MORE},
+    {"restart-list-allones", VS41, FSWHITE, NULL, 0, CLEARED, 0, drawRestartListAllOnes, 60, 32, RESTART_MORE},
+    {"restart-list-off", VS41, FSWHITE, NULL, 0, WHITE, 0, drawRestartListOff, 60, 32, RESTART_MORE},
+    {"restart-flat-last", VSFLAT, FSFLAT, NULL, 0, CLEARED, 0, drawRestartFlat, 0, 0, {{4, 4, BLUE}, {60, 60, BLUE}}, 2},
+    {"restart-flat-first", VSFLAT, FSFLAT, setupFirstVertex, 0, CLEARED, 0, drawRestartFlat, 0, 0, {{4, 4, RED}, {60, 60, RED}}, 2},
+    {"restart-line", VS41, FSWHITE, NULL, 0, CLEARED, 0, drawRestartLines, 0, 0, {{8, 32, WHITE}, {56, 32, WHITE}}, 2},
     {"restart-index16", VS41, FSWHITE, NULL, 0, {64, 128, 191, 255}, 0, drawRestartIndex16, 0, 0, RESTART_MORE},
     {"restart-index32", VS41, FSWHITE, NULL, 0, {64, 128, 191, 255}, 0, drawRestartIndex32, 0, 0, RESTART_MORE},
     {"restart-allones", VS41, FSWHITE, NULL, 0, {64, 128, 191, 255}, 0, drawRestartAllOnes, 0, 0, RESTART_MORE},
@@ -557,6 +912,9 @@ static const Case kCases[] = {
     {"restart-on-then-off", VS41, FSWHITE, NULL, 0, {255, 255, 255, 255}, 0, drawRestartOnThenOff, 0, 0, RESTART_MORE},
     {"restart-fixed", VS41, FSWHITE, NULL, 0, {64, 128, 191, 255}, 0, drawRestartFixed, 0, 0, RESTART_MORE},
     {"legacy-flat", NULL, NULL, NULL, 0, {0, 0, 255, 255}, 0, drawLegacyFlat},
+    {"legacy-flat-quads", NULL, NULL, NULL, 0, WHITE, 0, drawLegacyFlatQuads},
+    {"legacy-polygon-modes", NULL, NULL, NULL, 0, {255, 128, 0, 255}, 1, drawLegacyPolygonModes},
+    {"legacy-flat-polygon", NULL, NULL, NULL, 0, RED, 0, drawLegacyFlatPolygon},
 };
 
 // --- running one ----------------------------------------------------------------------------
@@ -565,7 +923,7 @@ static const Case kCases[] = {
 static CGLContextObj contextOn(BOOL legacy, GLint rendererID) {
 	CGLPixelFormatAttribute attrs[12];
 	int a = 0;
-	attrs[a++] = kCGLPFAAccelerated;
+	if (rendererID != (GLint)kCGLRendererGenericFloatID) attrs[a++] = kCGLPFAAccelerated;
 	attrs[a++] = kCGLPFAOpenGLProfile;
 	attrs[a++] = (CGLPixelFormatAttribute)(legacy ? kCGLOGLPVersion_Legacy : kCGLOGLPVersion_GL4_Core);
 	attrs[a++] = kCGLPFAColorSize;
@@ -592,6 +950,7 @@ static GLint gRendererID = 0;
 static GLint pickRenderer(void) {
 	const char *want = getenv("GL_CASES_RENDERER");
 	if (!want || !want[0]) return 0;
+	if (strcmp(want, "software") == 0) return (GLint)kCGLRendererGenericFloatID;
 	CGLPixelFormatAttribute attrs[] = {kCGLPFAAccelerated, kCGLPFAAllowOfflineRenderers, kCGLPFAOpenGLProfile,
 	                                   (CGLPixelFormatAttribute)kCGLOGLPVersion_GL4_Core, (CGLPixelFormatAttribute)0};
 	CGLPixelFormatObj pf = NULL;
@@ -748,6 +1107,16 @@ static int runCase(const Case *c) {
 	if (!pass)
 		snprintf(detail, sizeof detail, " (%d,%d) got %u,%u,%u,%u, want %u,%u,%u,%u, glGetError 0x%x;", x, y, got[0], got[1],
 		         got[2], got[3], c->want[0], c->want[1], c->want[2], c->want[3], e);
+	// An ortho-* case that draws leaves in the depth buffer the depth it wrote as its red.
+	if (strncmp(c->name, "ortho-", 6) == 0 && c->want[1] == 255) {
+		float depth = -1;
+		glReadPixels(x, y, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+		if (fabsf(depth * 255 - (float)c->want[0]) > (float)c->tolerance) {
+			const size_t used = strlen(detail);
+			snprintf(detail + used, sizeof detail - used, " depth %g, want %g;", (double)depth, c->want[0] / 255.0);
+			pass = NO;
+		}
+	}
 	for (int m = 0; m < c->moreCount; m++) {
 		uint8_t more[4] = {0};
 		glReadPixels(c->more[m].x, c->more[m].y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, more);

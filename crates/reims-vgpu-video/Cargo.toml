@@ -11,10 +11,11 @@ license.workspace = true
 workspace = true
 
 [features]
-windows-qsv = []
-# The test-only delays at named points of the arms and the sessions (`video_delay`), and the
-# paravirtual protocol's key names (`paravirt::names`), for the host-only harness of reims-vgpu's
-# tests, whose `testkit` feature turns this on. Without it the delays are empty inline functions.
+# The test-only delays at named points of the arms and the sessions (`video_delay`), the
+# paravirtual protocol's key names (`paravirt::names`) and the render node a test of VA-API opens
+# (`vaapi::tested_node`), for the host-only harness of reims-vgpu's tests, whose `testkit` feature
+# turns this on; and the memory the examples' `--targets` decodes into (`vaapi::TargetMemory`),
+# which tools/lib.sh builds them with. Without it the delays are empty inline functions.
 testkit = []
 
 [dependencies]
@@ -24,6 +25,10 @@ log = { version = "0.4", features = ["kv"] }
 parking_lot.workspace = true
 # The Annex B start-code scan (`codec::h264::nal`), a vectorized substring search.
 memchr.workspace = true
+
+# The loaded objects and `madvise` (`library_pages`).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 # The examples' stream readers and writers, and their frame hashes.

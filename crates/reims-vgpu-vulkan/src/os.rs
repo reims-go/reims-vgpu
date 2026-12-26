@@ -21,12 +21,19 @@
 /// Pipeline compiles in a helper process, capped and ended with the library's process
 /// (`os/compile_helper.rs`).
 pub(crate) mod compile_helper;
+/// The host's free memory beside the guest's RAM, in bytes, less what of that RAM is not resident
+/// yet; `None` where the OS does not say. The compile helpers' processes are admitted by it, and
+/// the compile pool's compute creates in the VM's process (`reims-vgpu`'s `graphics::compile`).
+pub fn free_memory_beside_guest() -> Option<u64> {
+    compile_helper::room_of_host()
+}
 /// The longest a pipeline compile's helper process may run, its time cap: also the most the
 /// device's reset waits for the GPU work committed before it (`reims-vgpu`'s graphics device's
 /// settle).
 pub use compile_helper::TIME_MOST as COMPILE_HELPER_TIME_MOST;
 #[cfg(any(target_os = "linux", windows))]
 mod files;
+mod helper_work;
 #[cfg(unix)]
 mod home;
 #[cfg(target_os = "linux")]
@@ -47,6 +54,25 @@ use windows as host_os;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Whether the system ended every thread of the process but this one, at its exit, and what one
+/// writes on stderr then (`os/windows/exit.rs`).
+#[cfg(windows)]
+pub(crate) use host_os::{threads_ended, write_stderr};
+/// Whether the system ended every thread of the process but this one before the exit handlers run:
+/// never here, where they run while the others go on.
+#[cfg(not(windows))]
+pub(crate) fn threads_ended() -> bool {
+    false
+}
+/// Writes `bytes` on stderr, in one write where the file takes them so. What it does not take is
+/// lost: there is nowhere else to say it.
+#[cfg(not(windows))]
+pub(crate) fn write_stderr(bytes: &[u8]) {
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), bytes);
+}
+/// Work other than a compile in the library's helper program (`os/helper_work.rs`).
+pub use helper_work::{HelperWork, ask_helper};
+
 #[cfg(unix)]
 use home::cache_directory as host_cache_directory;
 #[cfg(windows)]
@@ -60,8 +86,26 @@ pub use compile_helper::{GuestRamHeld, hold_guest_ram};
 /// (`os/linux/vm.rs`).
 #[cfg(target_os = "linux")]
 pub use host_os::RegionMemory;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use host_os::Scattered;
 #[cfg(test)]
 pub(crate) use host_os::allocate_aliasable;
+/// The calling thread, one on the guest's wake path, asks for the user-initiated QoS class, the
+/// walk threads' own, on macOS, which takes no request for a thread's CPU slice
+/// (`os/macos/hints.rs`, "The wake path").
+#[cfg(target_os = "macos")]
+pub use host_os::ask_wake_slice;
+/// Asks for the wake slice for the process's threads of a name, on Linux (`os/linux/hints.rs`).
+#[cfg(target_os = "linux")]
+pub(crate) use host_os::give_wake_slice;
+/// The program's code and constants, and those of the GPU driver, whose function is given, put in
+/// memory of the process's own, which Linux does not drop as it drops pages of files, on a thread
+/// of its own, once in the process (`os/linux/code.rs`); nothing on other hosts.
+#[cfg(target_os = "linux")]
+pub use host_os::keep_code_in_memory;
+/// The code stays pages of its files on this host.
+#[cfg(not(target_os = "linux"))]
+pub fn keep_code_in_memory(_driver: usize) {}
 /// The calling thread keeps its whole name for the pacing line, which Linux cuts at 15 bytes
 /// (`os/linux/thread_times.rs`).
 #[cfg(target_os = "linux")]
@@ -70,23 +114,22 @@ pub(crate) use host_os::keep_thread_name;
 /// more is followed by a trim of the heap on a thread of its own, which hands back to Linux the
 /// memory the make's translation left free (`os/linux/heap_trim.rs`); nothing on other hosts.
 pub use host_os::make_ended;
-/// The calling thread's CPU slice, for the tests of the threads that ask for the wake slice, on
-/// Linux (`os/linux/hints.rs`).
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) use host_os::own_slice;
 /// The calling thread, one on the guest's wake path, asks the scheduler for the shortest CPU slice
-/// it grants, and one off it runs with the kernel's own slice in place of one it inherited, on
-/// Linux (`os/linux/hints.rs`, "The wake slice"); and the slice the first asks.
+/// it grants, on Linux (`os/linux/hints.rs`, "The wake slice"); and the slice it asks.
 #[cfg(target_os = "linux")]
-pub use host_os::{WAKE_SLICE_NS, ask_wake_slice, keep_kernel_slice};
-/// The calling thread, one on the guest's wake path, keeps its scheduling: macOS and Windows take
-/// no request for a thread's CPU slice.
-#[cfg(not(target_os = "linux"))]
+pub use host_os::{WAKE_SLICE_NS, ask_wake_slice};
+/// The calling thread's CPU slice, and those of the process's threads of a name, for the tests of
+/// the threads that ask for the wake slice, on Linux (`os/linux/hints.rs`).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use host_os::{own_slice, slices_of};
+/// The calling thread, one on the guest's wake path, keeps its scheduling: Windows takes no
+/// request for a thread's CPU slice.
+#[cfg(windows)]
 pub fn ask_wake_slice() {}
-/// The calling thread, one off the guest's wake path, keeps its scheduling: macOS and Windows take
-/// no request for a thread's CPU slice.
-#[cfg(not(target_os = "linux"))]
-pub fn keep_kernel_slice() {}
+/// The CPU time of the calling thread, in nanoseconds, by which `rt_platform::overlap` tells a
+/// slow make that waited from one that worked: `CLOCK_THREAD_CPUTIME_ID` on Linux and macOS
+/// (`os/<os>/clock.rs`), `GetThreadTimes` on Windows (`os/windows/thread_times.rs`).
+pub(crate) use host_os::thread_cpu_ns;
 /// Each live thread of the process, its OS ID, name and CPU time, read at a host's ask for the
 /// pacing line (`crate::pacing`): from `/proc/self/task` on Linux, with the Mach thread info calls
 /// on macOS, and from a ToolHelp snapshot with `GetThreadTimes` on Windows
@@ -103,7 +146,7 @@ pub(crate) use host_os::views_past_one_dma_buf;
 pub(crate) use host_os::{FreshImports, imports_need_files, several_dma_bufs_refused};
 pub use host_os::{
     GuestMemoryLease, OsClock, OsThreads, OsVm, default_driver_sizes, default_registry_id,
-    install_process_services, lease_guest_memory,
+    host_version, install_process_services, lease_guest_memory,
 };
 /// Dma-bufs of host memory lent to a device outside the runtime, and that memory mapped from its
 /// files for one that pins a pointer's pages, held so while it does, on Linux
@@ -118,14 +161,33 @@ pub(crate) use host_os::{PAGE, mapped, writable};
 /// Whether some of a range's pages lie in a view mapped through a dma-buf, which no kernel pin
 /// takes, as the rt platform asks before it hands rt their pointer, and dma-bufs of a range's
 /// pages cut for rt to bind behind one buffer where one dma-buf does not hold them, on Linux
-/// (`os/linux/device_lend.rs`).
+/// (`os/linux/device_lend.rs`). And one dma-buf of several imports' pages, and how many runs of
+/// file pages a range is.
 #[cfg(target_os = "linux")]
-pub(crate) use host_os::{dma_bufs_of_host, through_dma_bufs};
+pub(crate) use host_os::{dma_buf_of_members, dma_bufs_of_host, runs_behind, through_dma_bufs};
 /// The settings, from the rt platform's device as it is made and at rt's first refusal of a
 /// view's one dma-buf, of views mapped from their files for the imports of their pages, on Linux
 /// (`os/linux/import.rs`).
 #[cfg(target_os = "linux")]
 pub(crate) use host_os::{learn_dma_buf_granule, views_need_files};
+/// The Objective-C runtime's autorelease pool, pushed and popped around each unit of work
+/// ([`crate::core::work::Pool`]), on macOS (`os/macos.rs`).
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{pool_pop, pool_push};
+/// An autorelease pool's push: nothing where no Objective-C runs, its token null.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn pool_push() -> *mut std::ffi::c_void {
+    std::ptr::null_mut()
+}
+/// An autorelease pool's pop: nothing where no Objective-C runs.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn pool_pop(_token: *mut std::ffi::c_void) {}
+/// A window that is never shown, which the tests of a window's swapchain present to on Windows
+/// (`os/windows/hidden_window.rs`).
+#[cfg(all(test, windows))]
+pub(crate) use host_os::HiddenWindow;
+/// Whether a window waits no longer for its frames than it must on this OS.
+pub(crate) use host_os::SHORT_WAITS;
 /// The Objective-C message layer the window's AppKit side sends through, on macOS
 /// (`os/macos/msg.rs`).
 #[cfg(target_os = "macos")]
@@ -135,7 +197,7 @@ pub use macos::msg;
 pub(crate) use wsi::seen;
 /// The window system's extensions of the rt platform's instance and device
 /// (`crate::rt_platform::device`).
-pub(crate) use wsi::{rt_instance_extensions, rt_present_fences};
+pub(crate) use wsi::{PRESENT_WAIT, rt_instance_extensions, rt_present_fences};
 
 /// The rt platform's instance with `extensions`: on macOS with the Vulkan driver the platform
 /// runs there, Mesa's KosmicKrisp, which the process loads (`os/macos/rt_driver.rs`); elsewhere
@@ -153,9 +215,8 @@ pub(crate) fn rt_instance(
 }
 
 /// The user's cache directory, where the library keeps for the host's later processes what they
-/// would otherwise work out again: the shader cache and its device checks ([`cache_directory`])
-/// and the reims-graphics device's kept answers, each in a directory of its own in it. `.cache` under
-/// `HOME` on Linux and macOS (`os/home.rs`), and none where `HOME` is not set; on Windows
+/// would otherwise work out again: the shader cache and its device checks ([`cache_directory`]),
+/// each in a directory of its own in it. `.cache` under `HOME` on Linux and macOS (`os/home.rs`), and none where `HOME` is not set; on Windows
 /// `reims-vgpu` in the user's local application data folder (`os/windows/app_data.rs`), which a
 /// process has whatever its environment, as a QEMU started outside MSYS2's shell has no `HOME`.
 /// In a test build, the directory `TESTS_CACHE_DIRECTORY` names where it is set.
@@ -180,7 +241,7 @@ pub fn cache_directory() -> Option<PathBuf> {
 const CACHE: &str = "reims-vgpu-vulkan";
 
 /// A test build's cache directory, the tests' own: this crate's unit tests', and every crate's
-/// tests', which turn on its `testkit` feature (only dev-dependencies do, `cargo xtask testkit`).
+/// tests', which turn on its `testkit` feature (only dev-dependencies do, `cargo xtask check`).
 /// The tests write nothing into the one the library's hosts share, nor read the device checks kept
 /// there.
 #[cfg(any(test, feature = "testkit"))]
@@ -230,9 +291,9 @@ pub(crate) mod tests {
     }
 
     /// Each call takes whole pages as Mach's does, which this checks on macOS (measured on the M3
-    /// Max, macOS 27.0.1): a fixed overwrite and a remap take their length rounded up to whole
-    /// pages from the page of their address, a remap's source from the page of its first byte,
-    /// though the bytes run into the next page, and the remap answers the target's page; a
+    /// Max, macOS 27.0.1): a remap takes its length rounded up to whole pages from the page
+    /// of its address, its source from the page of its first byte, though the bytes run into the
+    /// next page, and answers the target's page; a
     /// protect and a deallocate take every page the bytes touch; a call of no bytes off a page's
     /// start changes nothing, a remap's refused as an invalid argument
     #[test]
@@ -265,11 +326,6 @@ pub(crate) mod tests {
         };
         let near_the_end = page - 0x80;
 
-        let zeroed = pages(0xa0);
-        vm.allocate_fixed_overwrite(zeroed.wrapping_add(near_the_end), 0x100)
-            .unwrap();
-        assert_eq!(bytes(zeroed), [0, 0xa1, 0xa2, 0xa3], "a fixed overwrite");
-
         let (source, target) = (pages(0x10), pages(0xb0));
         let into_page_1 = at(target, 1).wrapping_add(near_the_end);
         let remapped =
@@ -293,11 +349,12 @@ pub(crate) mod tests {
             .unwrap();
         let writable_pages: Vec<bool> = (0..4).map(|i| writable(at(target, i), page)).collect();
         assert_eq!(writable_pages, [false, false, true, true], "a protect");
+        let freed = pages(0xa0);
         assert!(
-            vm.deallocate(zeroed.wrapping_add(near_the_end), 0x100)
+            vm.deallocate(freed.wrapping_add(near_the_end), 0x100)
                 .is_success()
         );
-        let mapped_pages: Vec<bool> = (0..4).map(|i| mapped(at(zeroed, i))).collect();
+        let mapped_pages: Vec<bool> = (0..4).map(|i| mapped(at(freed, i))).collect();
         assert_eq!(mapped_pages, [false, false, true, true], "a deallocate");
 
         let off = at(target, 2).wrapping_add(0x80);
@@ -305,13 +362,12 @@ pub(crate) mod tests {
             vm.remap_shared_overwrite(off, source, 0),
             Err(KernReturn(4))
         );
-        vm.allocate_fixed_overwrite(off, 0).unwrap();
         vm.protect_max(off, 0, VmProt::NONE).unwrap();
         assert!(vm.deallocate(off, 0).is_success());
         assert_eq!(bytes(target)[2], 0xb2, "no bytes: the page as it was");
         assert!(mapped(at(target, 2)) && writable(at(target, 2), page));
 
-        for base in [zeroed, source, target] {
+        for base in [freed, source, target] {
             assert!(vm.deallocate(base, 4 * page).is_success());
         }
     }

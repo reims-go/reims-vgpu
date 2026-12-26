@@ -65,8 +65,9 @@ void fullFence()
 
 // Orders every store before it, write-combined ones among them, before every store after it:
 // the ring's data and the bodies and chunks a message names may lie in write-combined parts of
-// their blocks (RgfxRegion.hpp, WRITE-COMBINED PARTS), whose stores x86 does not keep in order
-// with others, as a release store does for write-back memory.
+// their blocks (RgfxRegion.hpp, WRITE-COMBINED PARTS), and a large command buffer is copied into its
+// write-back block with streaming stores (rgfxCopyToBlock). x86 keeps neither in order with other
+// stores, as a release store does for ordinary ones.
 void storeFence()
 {
 #if defined(__x86_64__) || defined(__i386__)
@@ -187,22 +188,7 @@ void armLater(const std::shared_ptr<RgfxRingLater> &later)
 	                 new std::shared_ptr<RgfxRingLater>(later), &laterFire);
 }
 
-// The thread's innermost RgfxRingLaterArms, where one lives.
-thread_local RgfxRingLaterArms *t_laterArms = nullptr;
-
 } // namespace
-
-RgfxRingLaterArms::RgfxRingLaterArms() : m_outer(t_laterArms)
-{
-	t_laterArms = this;
-}
-
-RgfxRingLaterArms::~RgfxRingLaterArms()
-{
-	t_laterArms = m_outer;
-	for (const std::shared_ptr<RgfxRingLater> &later : m_arms)
-		armLater(later);
-}
 
 RgfxRingWriter::RgfxRingWriter(volatile uint8_t *ring_base, uint32_t data_size, uint32_t ring_id,
                                RgfxDoorbell doorbell, void *doorbell_context)
@@ -281,12 +267,8 @@ bool RgfxRingWriter::postLater(uint32_t type, const void *message, uint32_t size
 		arm = !later->armed;
 		later->armed = true;
 	}
-	if (arm) {
-		if (t_laterArms != nullptr)
-			t_laterArms->m_arms.push_back(m_later);
-		else
-			armLater(m_later);
-	}
+	if (arm)
+		armLater(m_later);
 	return true;
 }
 
@@ -452,22 +434,20 @@ bool RgfxRingWriter::post(uint32_t type, const void *message, uint32_t size, uin
 	if (!fits(size))
 		return false;
 	uint32_t sleepUs = 0;
-	// Where the host posts room records (SUBMIT_ROOM), a post waits for them.
-	RgfxRingRoomEvents *records = m_roomRecords ? m_room.get() : nullptr;
 	for (;;) {
 		// The device stopped: nothing goes on the ring, which may be gone from the process.
 		if (m_room && m_room->stopped())
 			return false;
 		// The room records so far, read before the look: one that comes after it ends the wait.
-		const uint64_t seen = records ? records->seen() : 0;
+		const uint64_t seen = m_room ? m_room->seen() : 0;
 		if (tryPost(type, message, size, out_seqno, nullptr, beforePublish, answered, stampAt, via))
 			return true;
 		if (via != nullptr && via->refused)
 			return false;
-		// Where the host posts room records, it is told a post waits, then the ring is looked
+		// The host is told a post waits for its room record (SUBMIT_ROOM), then the ring is looked
 		// at once more: either this look finds what the host took, or the host's next take finds
 		// the flag and posts a record.
-		if (records) {
+		if (m_room) {
 			store32(m_header + kProducerWaiting, 1);
 			fullFence();
 			if (tryPost(type, message, size, out_seqno, nullptr, beforePublish, answered, stampAt,
@@ -484,11 +464,9 @@ bool RgfxRingWriter::post(uint32_t type, const void *message, uint32_t size, uin
 		sleepUs = sleepUs == 0 ? 20 : std::min<uint32_t>(sleepUs * 2, 1000);
 		const auto from = std::chrono::steady_clock::now();
 		bool byRecord = false;
-		if (records)
-			byRecord = records->waitPast(
+		if (m_room)
+			byRecord = m_room->waitPast(
 			    seen, std::chrono::microseconds(whileWaiting ? sleepUs : kRoomBackstopUs));
-		else if (m_room)
-			m_room->waitPast(m_room->seen(), std::chrono::microseconds(sleepUs)); // or the stop
 		else
 			std::this_thread::sleep_for(std::chrono::microseconds(sleepUs));
 		noteSleep(from, byRecord);

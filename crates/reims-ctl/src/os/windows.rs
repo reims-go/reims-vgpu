@@ -2,62 +2,56 @@
 
 use anyhow::{Context, Result};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 
+mod link;
 mod socket;
-#[cfg(test)]
+pub use link::{shortcut_target, write_shortcut};
+pub use reims_apfs::file_at::FileAt as FileExt;
 pub use socket::UnixListener;
 pub use socket::UnixStream;
 
 /// What a write to a closed pipe fails with: ERROR_NO_DATA, "The pipe is being closed".
 pub const CLOSED_PIPE: i32 = 232;
 
-/// Reads and writes at an offset of a file, as Unix's `FileExt` does them; on Windows each moves
-/// the file's cursor, which reims-ctl does not read where it uses these.
-pub trait FileExt {
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
-    fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()>;
-}
-
-impl FileExt for std::fs::File {
-    fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
-        use std::os::windows::fs::FileExt as _;
-        while !buf.is_empty() {
-            match self.seek_read(buf, offset) {
-                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(n) => {
-                    buf = &mut buf[n..];
-                    offset += n as u64;
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-
-    fn write_all_at(&self, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
-        use std::os::windows::fs::FileExt as _;
-        while !buf.is_empty() {
-            match self.seek_write(buf, offset) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => {
-                    buf = &buf[n..];
-                    offset += n as u64;
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Nothing: Windows keeps no Unix permissions, and runs a program by its name.
 pub fn set_mode(_p: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
+}
+
+/// The person's desktop, as the shell names it: a person, or OneDrive, can have moved it.
+pub fn desktop_dir() -> Option<PathBuf> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Desktop)
+}
+
+/// The Start menu's Programs, the person's own, as the shell names it: an administrator can have
+/// moved it. None where it is not there.
+pub fn programs_dir() -> Option<PathBuf> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Programs)
+}
+
+/// The folder that the shell knows as `id`.
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use windows_sys::Win32::Foundation::S_OK;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    let mut path: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: the folder of the process's own user (no token, no flags), into a live out-parameter
+    // the call sets to a string it allocates, freed below whatever the call returned.
+    let result = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut path) };
+    let folder = (result == S_OK && !path.is_null()).then(|| {
+        // SAFETY: a NUL-terminated wide string the call allocated.
+        let len = (0..).take_while(|&i| unsafe { *path.add(i) } != 0).count();
+        // SAFETY: `len` wide characters before the NUL.
+        let wide = unsafe { std::slice::from_raw_parts(path, len) };
+        PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(wide))
+    });
+    // SAFETY: the string the call allocated with the COM allocator, or null, which the free
+    // ignores; freed once.
+    unsafe { CoTaskMemFree(path.cast()) };
+    folder
 }
 
 /// Lets the user write `p`: clears its read-only attribute.
@@ -98,14 +92,7 @@ fn from_system_time(t: &SYSTEMTIME) -> super::LocalTime {
 
 /// Seconds since 1970 of `t`, a date and time of the proleptic Gregorian calendar.
 fn epoch_secs(t: &super::LocalTime) -> i64 {
-    // Days from civil, after Howard Hinnant's algorithm.
-    let (m, d) = (i64::from(t.month), i64::from(t.day));
-    let y = i64::from(t.year) - i64::from(m <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
+    let days = crate::logs::days_from_civil(t.year.into(), t.month.into(), t.day.into());
     days * 86_400 + i64::from(t.hour) * 3600 + i64::from(t.minute) * 60 + i64::from(t.second)
 }
 
@@ -157,10 +144,30 @@ fn stamp(fmt: &str, t: &super::LocalTime, offset: i64) -> String {
     out
 }
 
-/// The host's hybrid cores: Windows' are not read, so its VMs take the default of a CPU of one
-/// kind ([`crate::create::cpus_for`]).
-pub fn hybrid_cores() -> Option<crate::create::HybridCores> {
-    None
+/// The host's cores by kind ([`crate::create::HostCores::of_records`]); None where Windows does not
+/// say.
+pub fn host_cores() -> Option<crate::create::HostCores> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationProcessorCore,
+    };
+    let mut size = 0u32;
+    // SAFETY: with no buffer the call writes only the size it needs, and fails.
+    unsafe {
+        GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut size)
+    };
+    // Of 64-bit words, for the records' alignment.
+    let mut records = vec![0u64; (size as usize).div_ceil(8)];
+    let mut size = (records.len() * 8) as u32;
+    // SAFETY: the buffer holds `size` bytes, and the call writes no more, and into `size` how many.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            records.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    let records: Vec<u8> = records.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    crate::create::HostCores::of_records(records.get(..size as usize).filter(|_| ok != 0)?)
 }
 
 /// The logical CPUs this process may run on: the CPUs of its affinity mask
@@ -180,10 +187,22 @@ pub fn memory_mib() -> Option<u64> {
     memory_status().map(|m| m.ullTotalPhys / (1024 * 1024))
 }
 
+/// Whether the computer has no network at all: not asked on Windows, where Hyper-V's own switch is
+/// an interface that is up with no network too.
+pub fn no_network() -> bool {
+    false
+}
+
 /// The memory a new process can commit now, in MiB, where the host says: what is left of
 /// Windows' commit limit, the host's RAM and page file together (`ullAvailPageFile`).
 pub fn memory_room_mib() -> Option<u64> {
     memory_status().map(|m| m.ullAvailPageFile / (1024 * 1024))
+}
+
+/// The memory the host can give now without paging, in MiB, where the host says: the physical
+/// memory Windows counts as available (`ullAvailPhys`).
+pub fn memory_free_mib() -> Option<u64> {
+    memory_status().map(|m| m.ullAvailPhys / (1024 * 1024))
 }
 
 /// The host's memory now, as `GlobalMemoryStatusEx` says it.
@@ -197,6 +216,12 @@ fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMO
     }
 }
 
+/// Whether a VM's directory is taken to hold no Unix socket: any is, whatever its drive
+/// ([`crate::vm::Vm::qmp_socket_made`]).
+pub fn refuses_sockets(_dir: &Path) -> bool {
+    true
+}
+
 /// Makes `d`, a directory for QMP sockets outside the VMs' own. It is in the user's own
 /// temporary directory, whose access list keeps other users out, and the directory takes it.
 pub fn private_dir(d: &Path) -> Result<()> {
@@ -207,6 +232,14 @@ pub fn private_dir(d: &Path) -> Result<()> {
 /// takes that directory's access list.
 pub fn create_private_dir(d: &Path) -> io::Result<()> {
     std::fs::create_dir(d)
+}
+
+/// Nothing: Windows has no call that begins a write to the disk and does not wait for it.
+pub fn begin_write_back(_f: &std::fs::File, _at: u64, _len: u64) {}
+
+/// False: Windows' QEMU takes no lock on a disk it writes that another program could ask of.
+pub fn qemu_writes(_disk: &Path) -> bool {
+    false
 }
 
 /// Whether the file `m` describes is this user's: any in the user's own temporary directory,
@@ -342,6 +375,38 @@ pub fn alive(pid: i32) -> bool {
     match Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE) {
         Ok(p) => !p.ended(),
         Err(e) => e.raw_os_error() == Some(ERROR_ACCESS_DENIED),
+    }
+}
+
+/// The process that had a pid as it was looked at, held by a handle: Windows gives no other process
+/// its pid while the handle is open, and gives a pid out again soon after.
+pub struct Held {
+    pid: i32,
+    /// Open to end it and to see that it ended; None where this user may not.
+    process: Option<Process>,
+}
+
+impl Held {
+    /// The process that has the pid `pid` now.
+    pub fn of(pid: i32) -> Held {
+        use windows_sys::Win32::System::Threading::{PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+        Held {
+            pid,
+            process: Process::open(pid, PROCESS_SYNCHRONIZE | PROCESS_TERMINATE).ok(),
+        }
+    }
+
+    /// Whether it stays that process, whichever has its pid later.
+    pub fn keeps(&self) -> bool {
+        self.process.is_some()
+    }
+
+    /// [`alive`], of the process.
+    pub fn alive(&self) -> bool {
+        match &self.process {
+            Some(p) => !p.ended(),
+            None => alive(self.pid),
+        }
     }
 }
 
@@ -507,15 +572,21 @@ pub fn spawn_detached(cmd: Command, log: std::fs::File) -> io::Result<Detached> 
 pub struct Detached(Process);
 
 impl Detached {
-    pub fn pid(&self) -> Option<i32> {
-        // SAFETY: the process handle stays open for the lifetime of Detached.
-        let pid = unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.0.0) };
-        (pid != 0).then_some(pid as i32)
-    }
-
     /// Whether it has ended.
     pub fn ended(&self) -> bool {
         self.0.ended()
+    }
+
+    /// Whether [`Self::ended`] can tell, as it always can here.
+    pub fn watched(&self) -> bool {
+        true
+    }
+
+    /// Whether `pid` may be its pid: it is, or Windows does not tell its own.
+    pub fn may_be(&self, pid: i32) -> bool {
+        // SAFETY: the handle is open.
+        let own = unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.0.0) };
+        own == 0 || own == pid as u32
     }
 }
 
@@ -732,12 +803,59 @@ pub const ENDS: &[super::End] = &[super::End {
     quits: false,
 }];
 
-fn terminate(pid: i32) {
-    use windows_sys::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
-    if let Ok(p) = Process::open(pid, PROCESS_TERMINATE) {
-        // SAFETY: the handle is open with PROCESS_TERMINATE; pid is a QEMU's, checked by
-        // runtime::pid.
-        unsafe { TerminateProcess(p.0, 1) };
+fn terminate(p: &Held) {
+    use windows_sys::Win32::System::Threading::TerminateProcess;
+    if let Some(process) = &p.process {
+        // Its pid is no other process's while it is held.
+        raise_low_threads(p.pid as u32);
+        // SAFETY: the handle is open with PROCESS_TERMINATE.
+        unsafe { TerminateProcess(process.0, 1) };
+    }
+}
+
+/// Gives process `pid`'s threads of a priority below the normal one the normal one, so that it
+/// ends soon: it ends as its last thread does, which gives its memory back at its own priority, and
+/// Direct3D keeps threads of the idle priority in a QEMU. **Measured** on Windows 11 with every
+/// processor busy, 2026-12-25: a QEMU of an 8 GiB VM ended by TerminateProcess took 28.1 s to go,
+/// where a stop waits 5 s.
+fn raise_low_threads(pid: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessIdOfThread, GetThreadPriority, OpenThread, SetThreadPriority,
+        THREAD_PRIORITY_NORMAL, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    };
+    let access = THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION;
+    let mut entry = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: entry has its size set, and each handle is open while it is used and closed once.
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if all == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut more = Thread32First(all, &mut entry);
+        while more != 0 {
+            if entry.th32OwnerProcessID == pid {
+                let thread = OpenThread(access, 0, entry.th32ThreadID);
+                if !thread.is_null() {
+                    // A thread that ended since the list was made can have left its number to
+                    // another process's. The error GetThreadPriority returns is above them all.
+                    if GetProcessIdOfThread(thread) == pid
+                        && GetThreadPriority(thread) < THREAD_PRIORITY_NORMAL
+                    {
+                        SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
+                    }
+                    CloseHandle(thread);
+                }
+            }
+            more = Thread32Next(all, &mut entry);
+        }
+        CloseHandle(all);
     }
 }
 
@@ -771,6 +889,11 @@ pub fn install_script(shell: &Path, script: &Path) -> Result<Command> {
         .env("CHERE_INVOKING", "1");
     no_glob(&mut c);
     Ok(c)
+}
+
+/// Windows has no glibc.
+pub fn glibc() -> Option<(u32, u32)> {
+    None
 }
 
 /// Whether the Windows Hypervisor Platform answers that a hypervisor runs, as QEMU's WHPX asks it
@@ -808,6 +931,119 @@ pub fn whpx_present() -> Option<bool> {
     Some(hr >= 0 && u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) != 0)
 }
 
+/// How many Wi-Fi adapters Windows' Wi-Fi service (WLAN AutoConfig) lists, one that is switched off
+/// among them; or Windows' error: ERROR_MOD_NOT_FOUND where Windows has no such service, as a Windows
+/// Server without its feature, and ERROR_SERVICE_NOT_ACTIVE where it does not run. The DLL is loaded
+/// here, not linked, as [`whpx_present`]'s is. Neither call is one Windows asks the user's location
+/// for, so it asks nothing about reims-ctl.
+pub fn wifi_adapters() -> Result<u32, u32> {
+    wifi_states().map(|states| states.len() as u32)
+}
+
+/// How each of them stands, a WLAN_INTERFACE_STATE each: 0 for one that is off or not ready, 1 for
+/// one on a network, 4 for one on none, and others on the way between. It asks Windows as
+/// [`wifi_adapters`] does, and reads neither their names nor their networks'.
+pub fn wifi_states() -> Result<Vec<i32>, u32> {
+    use windows_sys::Win32::Foundation::{ERROR_MOD_NOT_FOUND, HANDLE};
+    use windows_sys::Win32::NetworkManagement::WiFi::{
+        WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows_sys::core::PCSTR;
+    type Void = core::ffi::c_void;
+    type Open = unsafe extern "system" fn(u32, *const Void, *mut u32, *mut HANDLE) -> u32;
+    type List =
+        unsafe extern "system" fn(HANDLE, *const Void, *mut *mut WLAN_INTERFACE_INFO_LIST) -> u32;
+    type Free = unsafe extern "system" fn(*const Void);
+    type Close = unsafe extern "system" fn(HANDLE, *const Void) -> u32;
+    let dll = wide("wlanapi.dll");
+    // SAFETY: a NUL-terminated name; the module stays loaded for the process's life.
+    let module = unsafe {
+        LoadLibraryExW(
+            dll.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if module.is_null() {
+        return Err(ERROR_MOD_NOT_FOUND);
+    }
+    let function = |name: &std::ffi::CStr| {
+        // SAFETY: a NUL-terminated name in a loaded module.
+        unsafe { GetProcAddress(module, name.as_ptr() as PCSTR) }.ok_or(ERROR_MOD_NOT_FOUND)
+    };
+    // SAFETY: wlanapi.h's signatures of the four.
+    let (open, list, free, close) = unsafe {
+        (
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Open>(function(
+                c"WlanOpenHandle",
+            )?),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, List>(function(
+                c"WlanEnumInterfaces",
+            )?),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Free>(function(
+                c"WlanFreeMemory",
+            )?),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Close>(function(
+                c"WlanCloseHandle",
+            )?),
+        )
+    };
+    let (mut version, mut client) = (0u32, std::ptr::null_mut());
+    // SAFETY: version 2 is Windows Vista's and later's; the call fills `version` and `client`.
+    let opened = unsafe { open(2, std::ptr::null(), &mut version, &mut client) };
+    if opened != 0 {
+        return Err(opened);
+    }
+    let mut adapters = std::ptr::null_mut();
+    // SAFETY: `client` is open; the list is the service's own until it is freed, and holds as many
+    // adapters as it says first.
+    unsafe {
+        let listed = list(client, std::ptr::null(), &mut adapters);
+        let states = if listed == 0 && !adapters.is_null() {
+            let count = (*adapters).dwNumberOfItems as usize;
+            let first = (&raw const (*adapters).InterfaceInfo).cast::<WLAN_INTERFACE_INFO>();
+            let states = (0..count).map(|i| (*first.add(i)).isState).collect();
+            free(adapters.cast());
+            Ok(states)
+        } else {
+            Err(listed)
+        };
+        close(client, std::ptr::null());
+        states
+    }
+}
+
+/// The number of Windows' build, 26100 for Windows 11 24H2.
+pub fn windows_build() -> Option<u32> {
+    let windows = Key::local_machine(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")?;
+    let build = windows.strings("", "CurrentBuildNumber");
+    build.first()?.parse().ok()
+}
+
+/// Whether the switches of Windows' location that a program outside its Store is under are on, as
+/// far as they were ever set: the PC's ("Location services"), the user's for apps, and the user's for
+/// desktop apps. Without it Windows, from 11 24H2 on, shows a program no Wi-Fi networks. None on an
+/// older Windows, which asks for none. It only reads them; Windows may refuse a program all the same.
+pub fn wifi_location() -> Option<bool> {
+    const ASKS_FROM_BUILD: u32 = 26100;
+    const SWITCHES: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location";
+    if windows_build()? < ASKS_FROM_BUILD {
+        return None;
+    }
+    let off = |key: Option<Key>, sub| {
+        key.is_some_and(|k| k.strings(sub, "Value").iter().any(|v| v == "Deny"))
+    };
+    Some(
+        !(off(Key::local_machine(SWITCHES), "")
+            || off(Key::current_user(SWITCHES), "")
+            || off(Key::current_user(SWITCHES), "NonPackaged")),
+    )
+}
+
 /// Whether Windows has a sound output device and a recording device, as waveOut and waveIn count
 /// them. QEMU's DirectSound opens the default of each as its voices start.
 pub fn sound_devices() -> super::SoundDevices {
@@ -836,8 +1072,8 @@ pub fn no_glob(c: &mut Command) {
     c.env("MSYS", msys);
 }
 
-/// Removes the reims-ctl and reims-util that scripts/install-ctl.sh set aside beside this
-/// reims-ctl as it installed new ones over them, where no process runs them any more
+/// Removes the reims-ctl, reims-util and reims-restore that scripts/install-ctl.sh set aside
+/// beside this reims-ctl as it installed new ones over them, where no process runs them any more
 /// (`update::remove_set_aside`).
 pub fn remove_set_aside_programs() {
     if let Some(bin) = std::env::current_exe()
@@ -992,11 +1228,26 @@ struct Key(windows_sys::Win32::System::Registry::HKEY);
 impl Key {
     /// `path` under `HKEY_LOCAL_MACHINE`.
     fn local_machine(path: &str) -> Option<Key> {
-        use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, KEY_READ, RegOpenKeyExW};
+        Key::open(
+            windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+            path,
+        )
+    }
+
+    /// `path` under `HKEY_CURRENT_USER`.
+    fn current_user(path: &str) -> Option<Key> {
+        Key::open(
+            windows_sys::Win32::System::Registry::HKEY_CURRENT_USER,
+            path,
+        )
+    }
+
+    fn open(root: windows_sys::Win32::System::Registry::HKEY, path: &str) -> Option<Key> {
+        use windows_sys::Win32::System::Registry::{KEY_READ, RegOpenKeyExW};
         let path = wide(path);
         let mut key = std::ptr::null_mut();
         // SAFETY: path is NUL-terminated, and the call fills `key`.
-        let r = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &mut key) };
+        let r = unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, KEY_READ, &mut key) };
         (r == 0).then_some(Key(key))
     }
 
@@ -1269,6 +1520,28 @@ pub fn bytes_on_disk(p: &Path) -> io::Result<u64> {
     Ok((u64::from(high) << 32) | u64::from(low))
 }
 
+/// Makes `link` lead to the directory `to` in place of what it led to: a junction, which needs no
+/// administrator, where a symbolic link needs one or Developer Mode. cmd's own mklink makes it.
+pub fn link_dir(to: &Path, link: &Path) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    if std::fs::symlink_metadata(link).is_ok() {
+        // The junction alone, not what it leads to.
+        std::fs::remove_dir(link)?;
+    }
+    let made = Command::new("cmd")
+        .raw_arg(format!(
+            "/d /c mklink /J \"{}\" \"{}\"",
+            link.display(),
+            to.display()
+        ))
+        .output()?;
+    if !made.status.success() {
+        let why = String::from_utf8_lossy(&made.stderr);
+        return Err(io::Error::other(why.trim().to_owned()));
+    }
+    Ok(())
+}
+
 /// Nothing: Windows syncs no directory as a file, and a rename (`MoveFileExW`) is a change of
 /// the volume's own metadata.
 pub fn sync_dir(_d: &Path) -> io::Result<()> {
@@ -1279,6 +1552,11 @@ pub fn sync_dir(_d: &Path) -> io::Result<()> {
 /// share of the clusters a block clone shares.
 pub fn private_bytes(_p: &Path) -> Option<u64> {
     None
+}
+
+/// Never: a file here opens to whom its folder's permissions let in, whoever made it.
+pub fn is_anothers(_p: &Path) -> bool {
+    false
 }
 
 /// Whether `a` and `b`, which exist, are on one volume: the same volume path
@@ -1299,45 +1577,6 @@ pub fn same_file_system(a: &Path, b: &Path) -> bool {
     matches!((volume(a), volume(b)), (Some(x), Some(y)) if x == y)
 }
 
-/// Whether the volume holding `dir` supports reparse points (NTFS / ReFS), which Windows
-/// requires to create an AF_UNIX socket file inside `dir`. exFAT and FAT32 do not.
-pub fn supports_unix_sockets(dir: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
-    const FILE_SUPPORTS_REPARSE_POINTS: u32 = 0x0000_0080;
-    let mut probe = dir;
-    while !probe.exists() {
-        let Some(parent) = probe.parent() else {
-            break;
-        };
-        if parent == probe {
-            break;
-        }
-        probe = parent;
-    }
-    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain([0]).collect();
-    let mut root = vec![0u16; 1024];
-    // SAFETY: wide is NUL-terminated, and root holds its length in UTF-16 units.
-    if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
-        return false;
-    }
-    let mut flags = 0u32;
-    // SAFETY: root is NUL-terminated from GetVolumePathNameW; optional output pointers are null.
-    let ok = unsafe {
-        GetVolumeInformationW(
-            root.as_ptr(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut flags,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    ok != 0 && (flags & FILE_SUPPORTS_REPARSE_POINTS) != 0
-}
-
 /// Whether another process holds the file `p` open so that it can be neither deleted nor
 /// replaced: opened without FILE_SHARE_DELETE, as QEMU opens a drive's file
 /// (block/file-win32.c), so that an open of it for delete access fails with a sharing violation.
@@ -1355,6 +1594,34 @@ pub fn held_against_delete(p: &Path) -> bool {
     matches!(open, Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
 }
 
+/// Marks the file `p` as in use while the file returned lives, for [`marked_in_use`]: opened, as
+/// QEMU opens it, so that Windows refuses its delete ([`held_against_delete`]), while others read
+/// and write it. A lock would stop their writes. `None` where the file doesn't open so.
+pub fn mark_in_use(p: &Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let mut how = std::fs::OpenOptions::new();
+    how.read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    how.open(p).ok()
+}
+
+/// Whether a reims-ctl has the file `p` marked as in use ([`mark_in_use`]), or another program
+/// holds it against a delete.
+pub fn marked_in_use(p: &Path) -> bool {
+    held_against_delete(p)
+}
+
+/// Whether a process runs one of `programs`, whoever runs it: Windows refuses to open the file of
+/// a running program for writing. One this can't tell of counts as run.
+pub fn any_running(programs: &[std::path::PathBuf]) -> bool {
+    let busy = |p: &std::path::PathBuf| match std::fs::OpenOptions::new().write(true).open(p) {
+        Ok(_) => false,
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    };
+    programs.iter().any(busy)
+}
+
 /// The flag [`set_at_interrupt`] gave, for its console handler.
 static INTERRUPT_FLAG: std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicBool> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
@@ -1364,6 +1631,9 @@ static INTERRUPT_FLAG: std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicBoo
 unsafe extern "system" fn interrupted(ctrl: u32) -> windows_sys::core::BOOL {
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    if ctrl == CTRL_C_EVENT && super::take_first_interrupt() {
+        return true.into();
+    }
     let ours = ctrl == CTRL_C_EVENT || ctrl == CTRL_BREAK_EVENT;
     let flag = INTERRUPT_FLAG.load(Ordering::SeqCst);
     // SAFETY: a null pointer, or the &'static flag set_at_interrupt stored.
@@ -1384,6 +1654,9 @@ pub fn set_at_interrupt(flag: &'static std::sync::atomic::AtomicBool) {
     // SAFETY: interrupted is a function for the process's life.
     unsafe { SetConsoleCtrlHandler(Some(interrupted), 1) };
 }
+
+/// Nothing here: only a suspend outlives its session, and no VM on Windows is suspended.
+pub fn outlive_the_session() {}
 
 /// Ctrl+C and Ctrl+Break set `flag` while the guard lives ([`set_at_interrupt`]), and then do
 /// what they did before: set the flag an earlier [`set_at_interrupt`] gave, or end the process.
@@ -1409,6 +1682,29 @@ impl Drop for AtInterrupt {
     }
 }
 
+/// Nothing here: Windows ends a process whose console closes within seconds, whatever it does with
+/// them, and no VM on Windows is suspended.
+pub fn at_close_while() -> io::Result<AtClose> {
+    Ok(AtClose(()))
+}
+
+/// False: see [`at_close_while`].
+pub fn closed() -> bool {
+    false
+}
+
+/// False: see [`at_close_while`].
+pub fn says_closed(_: &io::Error) -> bool {
+    false
+}
+
+/// What [`at_close_while`] gives.
+pub struct AtClose(());
+
+impl Drop for AtClose {
+    fn drop(&mut self) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1419,6 +1715,57 @@ mod tests {
         let mut c = Command::new(cmd);
         c.args(["/c", &format!("ping -n {} 127.0.0.1", secs + 1)]);
         c
+    }
+
+    /// Windows' Wi-Fi service and its location switches are asked without a crash, whatever this
+    /// host has: an error of the service is one of Windows' numbers.
+    #[test]
+    fn the_wifi_questions_are_answered() {
+        let adapters = wifi_adapters();
+        assert!(adapters.map_or_else(|error| error != 0, |count| count < 100));
+        println!(
+            "Wi-Fi adapters {adapters:?}, location {:?}",
+            wifi_location()
+        );
+    }
+
+    /// A process's threads below the normal priority get it before it is ended, and its others keep
+    /// theirs: its last thread gives its memory back at its own priority.
+    #[test]
+    fn a_process_s_low_threads_are_raised_and_no_others() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_NORMAL,
+        };
+        let before = [
+            THREAD_PRIORITY_IDLE,
+            THREAD_PRIORITY_BELOW_NORMAL,
+            THREAD_PRIORITY_NORMAL,
+            THREAD_PRIORITY_ABOVE_NORMAL,
+        ];
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let ended = std::sync::Arc::new(std::sync::Mutex::new(ended));
+        let threads = before.map(|priority| {
+            let ended = ended.clone();
+            let thread = std::thread::spawn(move || ended.lock().unwrap().recv().is_err());
+            // SAFETY: the thread's handle is open while its JoinHandle lives.
+            assert_ne!(
+                unsafe { SetThreadPriority(thread.as_raw_handle(), priority) },
+                0
+            );
+            thread
+        });
+        raise_low_threads(std::process::id());
+        // SAFETY: as above.
+        let after = threads
+            .each_ref()
+            .map(|t| unsafe { GetThreadPriority(t.as_raw_handle()) });
+        drop(end);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(after, before.map(|p| p.max(THREAD_PRIORITY_NORMAL)));
     }
 
     /// The null device, as a detached process's log.

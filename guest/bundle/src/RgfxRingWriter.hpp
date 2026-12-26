@@ -142,24 +142,6 @@ constexpr uint64_t kRgfxLaterNs = 1000000;
 
 struct RgfxRingLater;
 
-/// While one lives on a thread, the postLater() calls the thread makes arm no timer: the timers
-/// they would have armed are armed as it ends, each then posting what is held setBatch's time
-/// later at most. A command buffer's delivery holds one from the release of what the buffer kept
-/// to its waiters' release, so the arm, a wake of the dispatch manager's thread (about 15 us of
-/// the delivery's on a 780M host, 11-14), comes after the waiters are let go, not before.
-class RgfxRingLaterArms {
-public:
-	RgfxRingLaterArms();
-	~RgfxRingLaterArms();
-	RgfxRingLaterArms(const RgfxRingLaterArms &) = delete;
-	RgfxRingLaterArms &operator=(const RgfxRingLaterArms &) = delete;
-
-private:
-	friend class RgfxRingWriter;
-	RgfxRingLaterArms *m_outer;
-	std::vector<std::shared_ptr<RgfxRingLater>> m_arms;
-};
-
 class RgfxRingWriter {
 public:
 	/// A writer over the ring whose header is at `ring_base`, with a byte ring
@@ -252,7 +234,7 @@ public:
 	/// others where the writer batches (setBatch): held, to go in the order held before anything
 	/// the writer posts after it (each tryPost, tryPostKnown and tryPostShared posts the held first),
 	/// at flushLater(), once the held reach the batch's bytes, or setBatch's time after the first
-	/// held (after the end of the RgfxRingLaterArms the thread that held it was in, where it was).
+	/// held.
 	/// Else, or for a message larger than a batch, posted as tryPost() posts it. True once
 	/// held or posted; false, holding nothing more, where the held had to go first to make room
 	/// and the route refused them. A held message the route refuses stays held, first, and the
@@ -333,16 +315,12 @@ public:
 	uint32_t dataSize() const { return m_dataSize; }
 
 	/// The ring's room events, which the queue's reader hands over and stops at the device's
-	/// stop: set once, before the first post. `records` where the device's word holds
-	/// RGFX_FEATURE_SUBMIT_ROOM, so the host posts its room records there; without them a post
-	/// sleeps between looks, and the events only end its wait at the stop. A forwarding writer
-	/// takes none.
-	void setRoomEvents(std::shared_ptr<RgfxRingRoomEvents> room, bool records = true)
+	/// stop: set once, before the first post. A writer with none sleeps between looks. A
+	/// forwarding writer takes none.
+	void setRoomEvents(std::shared_ptr<RgfxRingRoomEvents> room)
 	{
-		if (m_header != nullptr) {
+		if (m_header != nullptr)
 			m_room = std::move(room);
-			m_roomRecords = records;
-		}
 	}
 
 	/// Where the device's word holds RGFX_FEATURE_DOORBELL_ASKS: a post that rings for a command
@@ -376,7 +354,7 @@ private:
 	                 const std::function<void(uint64_t)> &beforePublish);
 
 	// Counts one sleep of post's from `from` (byRecord: a room record ended it), and logs the
-	// counts at the first sleep and then at most every second.
+	// counts at the first sleep and then at most once a minute.
 	void noteSleep(std::chrono::steady_clock::time_point from, bool byRecord);
 	// The room line, with the counts `seen`.
 	void logSleeps(const RgfxRingRoomSleeps &seen) const;
@@ -386,8 +364,7 @@ private:
 	std::shared_ptr<RgfxRingLater> m_later;
 
 	std::shared_ptr<RgfxRingRoomEvents> m_room; // setRoomEvents'
-	bool m_roomRecords = false;                 // setRoomEvents': the host posts room records
-	// The posts' sleeps for room, under m_sleepsLock, logged at the first, at most every second
+	// The posts' sleeps for room, under m_sleepsLock, logged at the first, at most once a minute
 	// after it (post), and once more as the writer goes where sleeps came since the last line.
 	std::mutex m_sleepsLock;
 	RgfxRingRoomSleeps m_sleeps;

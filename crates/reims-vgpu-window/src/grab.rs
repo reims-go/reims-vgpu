@@ -25,12 +25,24 @@
 //! gains the keyboard ([`Grab::release`]), and ends a game's pointer lock. The title names it
 //! while the grab or a lock holds ([`Grab::title_suffix`]).
 //!
+//! While the VM or its picture stands (`crate::close`), the window holds nothing: the shell has its
+//! keys, and a game's lock ends, until it goes on ([`Grab::stands`]). A person before a full screen
+//! that answers nothing gets to the rest of the computer so, with no chord to know.
+//!
+//! The full-screen chord, Ctrl+Alt+Enter ([`full_screen_chord`]), takes the window into full
+//! screen and out of it on Linux and Windows, where the grab hands the guest the shell's own keys
+//! for that. macOS has the green button and ⌃⌘F.
+//!
 //! Each SDL window logs at info each gain and loss of the keyboard, with whether SDL then holds
 //! its keyboard grab, and each ask for the grab and each letting go, with what that left and,
 //! where the release chord let it go, the chord's keys as they went down ([`keyboard_line`]).
 //! Each line names the window by its id and title, and the time on the monotonic clock, so the
 //! lines of several windows show how the keyboard passed between them, and which keys made each
-//! release chord.
+//! release chord. On Windows a window that has the keyboard also logs that a program, and not a
+//! keyboard, makes keys it gets ([`ProgramKey`]), once each time it gains the keyboard and naming
+//! no key. Text typed into a window that also shows in another program's, while the window's lines
+//! have it hold the keyboard, was put there by a program that reads the keyboard itself: Windows
+//! hands each key to one window (`native/windows.rs`, "Which window gets a key").
 
 use reims_vgpu_vulkan::core::platform::os::MonoTime;
 
@@ -66,6 +78,21 @@ pub fn chord_name(host: HostOs) -> &'static str {
     }
 }
 
+/// Whether the key `usage`, going down while the guest was told the modifiers `held` are down, is
+/// the full-screen chord's: Enter, the keypad's too, with Ctrl and Alt of either side and neither
+/// Shift nor Super, whose chords stay the guest's.
+pub fn full_screen_chord(usage: u16, held: Modifiers) -> bool {
+    const ENTER: u16 = 0x28;
+    const KEYPAD_ENTER: u16 = 0x58;
+    let ctrl_alt = Modifiers {
+        control: true,
+        option: true,
+        command: false,
+        shift: false,
+    };
+    matches!(usage, ENTER | KEYPAD_ENTER) && held == ctrl_alt
+}
+
 /// What the title says on `host` while the keyboard grab holds (`keyboard`), a game's pointer
 /// lock holds (`pointer`), or both: the release chord, and what it lets go. Nothing while
 /// neither holds.
@@ -74,8 +101,8 @@ pub fn chord_name(host: HostOs) -> &'static str {
 /// (`handle::title`): SDL sets an X11 window's `WM_NAME` through `XmbTextListToTextProperty`, in
 /// the process's locale, which is C under QEMU, so a character past ASCII, an em dash among them,
 /// reaches the window manager as other bytes, or, where the locale has no such character, SDL
-/// sets neither `WM_NAME` nor `_NET_WM_NAME`. macOS's ⌃⌥⌘ stay: AppKit, and SDL's window on
-/// macOS, take the title as UTF-8.
+/// sets neither `WM_NAME` nor `_NET_WM_NAME`. macOS's ⌃⌥⌘ stay, as AppKit
+/// takes the title as UTF-8.
 pub fn held_suffix(host: HostOs, keyboard: bool, pointer: bool) -> &'static str {
     match (host, keyboard, pointer) {
         (_, false, false) => "",
@@ -97,6 +124,17 @@ pub fn held_suffix(host: HostOs, keyboard: bool, pointer: bool) -> &'static str 
     }
 }
 
+/// Where a key a window got on Windows came from, where a program made it and no keyboard sent it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramKey {
+    /// A program made the key for whichever window has the keyboard (`SendInput`), as one that
+    /// remaps keys or expands text does.
+    Made,
+    /// Windows does not say what sent the key, its answer for a key a program posted to this very
+    /// window.
+    Posted,
+}
+
 /// A change of a window's keyboard that its info line tells ([`keyboard_line`], the module doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyboardChange<'a> {
@@ -116,6 +154,8 @@ pub enum KeyboardChange<'a> {
         /// in the order they went down; empty otherwise.
         chord: &'a [u16],
     },
+    /// The first key since the window gained the keyboard that a program made this way.
+    Program(ProgramKey),
 }
 
 /// The info line of `change` to the keyboard of window `id`, titled `title`, at `at` on the
@@ -137,6 +177,15 @@ pub fn keyboard_line(id: u64, title: &str, at: MonoTime, change: KeyboardChange<
             let keys: Vec<String> = chord.iter().map(|&usage| key_name(usage)).collect();
             let keys = keys.join(", ");
             format!("{head}: {outcome}; by the release chord, its keys as they went down: {keys}")
+        }
+        KeyboardChange::Program(ProgramKey::Made) => {
+            format!("{head}: a program on the host, not a keyboard, makes keys the window gets")
+        }
+        KeyboardChange::Program(ProgramKey::Posted) => {
+            format!(
+                "{head}: Windows does not say what sent a key the window got, as where a program \
+                 posts it"
+            )
         }
     }
 }
@@ -169,10 +218,12 @@ pub fn pointer_outside_image(dragging: bool) -> bool {
 /// Whether the window holds the keyboard grab (the module doc).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Grab {
-    /// The VM's capture setting rejects the keyboard grab.
-    disabled: bool,
     /// The release chord gave the shell its keys, until the window next gains the keyboard.
     released: bool,
+    /// The launcher left the host in charge of the keyboard.
+    disabled: bool,
+    /// The VM or its picture stands ([`Grab::stands`]).
+    stands: bool,
 }
 
 impl Grab {
@@ -181,18 +232,17 @@ impl Grab {
         Grab::default()
     }
 
-    /// The VM keeps the host's keyboard shortcuts.
-    pub fn disabled() -> Grab {
-        Grab {
-            disabled: true,
-            ..Grab::default()
-        }
+    /// Whether the window on `host` asks for the keyboard grab: where its OS takes one, until the
+    /// release chord, and not while the VM or its picture stands (the module doc). The OS holds it
+    /// only while the window has the keyboard.
+    pub fn holds_keyboard(&self, host: HostOs) -> bool {
+        !self.disabled && host.grabs_the_keyboard() && !self.released && !self.stands
     }
 
-    /// Whether the window on `host` asks for the keyboard grab: where its OS takes one, until the
-    /// release chord (the module doc). The OS holds it only while the window has the keyboard.
-    pub fn holds_keyboard(&self, host: HostOs) -> bool {
-        host.grabs_the_keyboard() && !self.disabled && !self.released
+    /// The VM or its picture stands (`stands`), or goes on: the grab is let go meanwhile, and a
+    /// release by the chord stays one after it. Whether that changed.
+    pub fn stands(&mut self, stands: bool) -> bool {
+        std::mem::replace(&mut self.stands, stands) != stands
     }
 
     /// The window gained the keyboard: the grab is held again after a release. Whether it was
@@ -207,6 +257,12 @@ impl Grab {
     /// releases the grab ([`Grab::release`]) and ends the lock.
     pub fn release_chord(&self, held: Modifiers, host: HostOs, locked: bool) -> bool {
         held.control && held.option && held.command && (self.holds_keyboard(host) || locked)
+    }
+
+    /// Leave the host shortcuts available across focus changes.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pub(crate) fn disable(&mut self) {
+        self.disabled = true;
     }
 
     /// The release chord: the shell has its keys until the window next gains the keyboard.
@@ -243,16 +299,6 @@ mod tests {
         assert!(grab.holds_keyboard(HostOs::Linux));
         assert!(grab.holds_keyboard(HostOs::Windows));
         assert!(!grab.holds_keyboard(HostOs::MacOs));
-    }
-
-    #[test]
-    fn a_disabled_keyboard_grab_stays_disabled_after_refocusing() {
-        let mut grab = Grab::disabled();
-        assert!(!grab.holds_keyboard(HostOs::Windows));
-        grab.release();
-        grab.focus_gained();
-        assert!(!grab.holds_keyboard(HostOs::Windows));
-        assert!(!grab.release_chord(CHORD, HostOs::Windows, false));
     }
 
     /// ⌃⌥⌘ together, with or without Shift, gives the shell its keys until the window next
@@ -297,6 +343,66 @@ mod tests {
             assert!(grab.focus_gained());
             assert!(grab.holds_keyboard(host));
             assert!(!grab.focus_gained());
+        }
+    }
+
+    /// While the VM or its picture stands the window holds no keyboard, though it gains it
+    /// meanwhile, and the title names no chord; it holds it again as the VM goes on, but where the
+    /// release chord let it go before
+    #[test]
+    fn a_vm_that_stands_leaves_the_shell_its_keys() {
+        for host in [HostOs::Linux, HostOs::Windows] {
+            for released in [false, true] {
+                let mut grab = Grab::new();
+                if released {
+                    grab.release();
+                }
+                assert!(grab.stands(true) && !grab.stands(true));
+                assert!(!grab.holds_keyboard(host));
+                assert_eq!(grab.title_suffix(host, false), "");
+                assert!(!grab.release_chord(CHORD, host, false), "nothing to let go");
+                assert!(grab.stands(false));
+                assert_eq!(grab.holds_keyboard(host), !released);
+                grab.stands(true);
+                grab.focus_gained();
+                assert!(
+                    !grab.holds_keyboard(host),
+                    "{host:?}: gained while it stands"
+                );
+                grab.stands(false);
+                assert!(grab.holds_keyboard(host));
+            }
+        }
+    }
+
+    /// Enter, the keypad's too, with Ctrl and Alt alone is the full-screen chord; with either
+    /// missing, or Shift or Super down too, and any other key, it is not
+    #[test]
+    fn ctrl_alt_enter_alone_is_the_full_screen_chord() {
+        let ctrl_alt = Modifiers {
+            command: false,
+            ..CHORD
+        };
+        assert!(full_screen_chord(0x28, ctrl_alt));
+        assert!(full_screen_chord(0x58, ctrl_alt));
+        assert!(!full_screen_chord(0x29, ctrl_alt), "Escape");
+        for held in [
+            Modifiers::default(),
+            Modifiers {
+                control: false,
+                ..ctrl_alt
+            },
+            Modifiers {
+                option: false,
+                ..ctrl_alt
+            },
+            Modifiers {
+                shift: true,
+                ..ctrl_alt
+            },
+            CHORD,
+        ] {
+            assert!(!full_screen_chord(0x28, held), "{held:?}");
         }
     }
 
@@ -365,7 +471,7 @@ mod tests {
     /// to the microsecond, and the change: a gain or loss of the keyboard with whether SDL then
     /// holds the keyboard grab, or an ask for the grab or its letting go with what that left, and
     /// where the release chord let it go, the chord's keys as they went down, each by its usage
-    /// and a modifier by its name too
+    /// and a modifier by its name too; or that a program makes keys, with no key named
     #[test]
     fn a_keyboard_line_names_the_window_the_change_the_chord_and_the_time() {
         fn focus(gained: bool, grabbed: bool) -> String {
@@ -419,6 +525,20 @@ mod tests {
         assert_eq!(
             keyboard_line(7, "", MonoTime::from_nanos(0), change),
             "window 7 \"\" at 0.000000 s: x"
+        );
+        let program = |key| {
+            let at = MonoTime::from_nanos(5_000_000_000);
+            keyboard_line(1, "Reims vGPU", at, KeyboardChange::Program(key))
+        };
+        assert_eq!(
+            program(ProgramKey::Made),
+            "window 1 \"Reims vGPU\" at 5.000000 s: a program on the host, not a keyboard, makes \
+             keys the window gets"
+        );
+        assert_eq!(
+            program(ProgramKey::Posted),
+            "window 1 \"Reims vGPU\" at 5.000000 s: Windows does not say what sent a key the \
+             window got, as where a program posts it"
         );
     }
 

@@ -26,7 +26,7 @@
  * (RgfxNewSharedEventToken), else a connection of the kext's, whose send right the kernel makes
  * immovable, so it reaches no other process. Its handle is Metal's own MTLSharedEventHandle over
  * it, which NSXPC carries to another process, and the device makes an event from either
- * (+sharedEventFromPort:label:device:serializer:): the same host event, which both processes'
+ * (+sharedEventFromPort:label:device:serializer:reader:): the same host event, which both processes'
  * command buffers signal and wait on, its values from the other process's signals and sets
  * posted here as the host learns of them. An event made here from a port this process's own
  * event gave is that event's alias, every call of which is the event's, so each reads what the
@@ -95,11 +95,11 @@ mach_port_t RgfxShareEventByToken(const RgfxEventTokenCalls *calls, uint64_t eve
 /// token found by the port (IOSurfaceLookupFromMachPort), then the listen queue asked
 /// (`calls->listenQueue`), so a port that is no token's makes none, and the token imported, its
 /// values from the other holders going to that queue, its value in `*value`; the token held for the
-/// event of the port, as an export's is. False, nothing asked or held, where `calls` is null (the
-/// kext names no event by token) or the port is no IOSurface's; false, nothing held, where no
-/// listen queue was made or the kext or the device made nothing.
-bool RgfxTakeEventByToken(const RgfxEventTokenCalls *_Nullable calls, mach_port_t port,
-                          uint64_t event, uint64_t *value);
+/// event of the port, as an export's is. False, nothing asked or held, where the port is no
+/// IOSurface's; false, nothing held, where no listen queue was made or the kext or the device made
+/// nothing.
+bool RgfxTakeEventByToken(const RgfxEventTokenCalls *calls, mach_port_t port, uint64_t event,
+                          uint64_t *value);
 
 /// Whether this process holds a token for the event of port `port` (RgfxShareEventByToken,
 /// RgfxTakeEventByToken), let go of as that event goes.
@@ -130,8 +130,16 @@ bool RgfxHoldsSharedEventToken(mach_port_t port);
 /// a new event of the host event the port names, at its value. nil, the port's references as they
 /// were, for MACH_PORT_NULL, a dead name, a port this process receives, and a port that names no
 /// shared event, as Metal's answers are (measured, oracle_events machport.*). The event holds a
-/// send reference of the port of its own, let go at its dealloc, as Metal's does. Register a new
-/// one with the reply reader (-rgfxRegisterWithReplyReader:); an alias needs none.
+/// send reference of the port of its own, let go at its dealloc, as Metal's does. A new one is
+/// registered with `reader` (-rgfxRegisterWithReplyReader:) with no signal of the host's lost
+/// since the import (RgfxReplyReader::beginEventImport); an alias needs none.
++ (nullable instancetype)sharedEventFromPort:(mach_port_t)port
+                                       label:(nullable NSString *)label
+                                      device:(nullable id<MTLDevice>)device
+                                  serializer:(nullable RgfxSerializer *)serializer
+                                      reader:(nullable RgfxReplyReader *)reader;
+
+/// The same with no reader, whose event hears nothing of the host's: a unit test's.
 + (nullable instancetype)sharedEventFromPort:(mach_port_t)port
                                        label:(nullable NSString *)label
                                       device:(nullable id<MTLDevice>)device
@@ -140,8 +148,8 @@ bool RgfxHoldsSharedEventToken(mach_port_t port);
 /// Whether the event is another of this process's events' alias.
 @property(nonatomic, readonly) BOOL rgfxIsAlias;
 
-/// Metal's eventPort (SPI): the port of the kext's that names the event, asked of it at the first
-/// ask and the same name at each; MACH_PORT_NULL where the device carries no events across
+/// Metal's eventPort (SPI): the port of the token that names the event, asked of the kext at the
+/// first ask and the same name at each; MACH_PORT_NULL where the device carries no events across
 /// processes or the kext refused the port.
 - (mach_port_t)eventPort;
 
@@ -150,6 +158,11 @@ bool RgfxHoldsSharedEventToken(mach_port_t port);
 /// The listener is removed on dealloc. The Sync device slice calls this after the create; a unit
 /// test calls it directly before feeding the signal.
 - (void)rgfxRegisterWithReplyReader:(RgfxReplyReader *)reader;
+
+/// The host's event has reached `value`: this process's value rises to it where it is lower, and
+/// the notifyListener blocks it reached fire, each once. The host's EVENT_SIGNALLED calls it, and
+/// the completion of a command buffer that waited for the value (RgfxCmdBuffer's rgfxHostDone:).
+- (void)rgfxRaiseTo:(uint64_t)value;
 
 @end
 

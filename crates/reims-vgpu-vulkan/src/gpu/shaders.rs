@@ -1,10 +1,14 @@
 //! The library's own shaders: `shaders.metal` (the display's present functions), compiled by
-//! Apple's tools when this crate is built (`build.rs`) into [`METALLIB`], which the rt platform
-//! loads as the library core asks for with `newLibraryWithSource:options:error:`
+//! Apple's tools into [`METALLIB`], before this crate is built or as it is (`build.rs`), which the
+//! rt platform loads as the library core asks for with `newLibraryWithSource:options:error:`
 //! (`crate::rt_platform::library`).
 
-/// The metallib `build.rs` compiled `shaders.metal` into.
+/// The metallib of `shaders.metal`, as `build.rs` gives it.
 pub const METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
+
+/// The metallib of `gpu_check.metal`, as `build.rs` gives it: the shaders of the GPU check
+/// (reims-vgpu's `graphics::gpu_check`), which `reims-ctl report` runs.
+pub const GPU_CHECK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_check.metallib"));
 
 #[cfg(test)]
 mod tests {

@@ -6,10 +6,11 @@
 //! of its macOS downloads it again.
 //!
 //! A file a VM boots from (an offline installer, which a VM uses where it is) isn't deleted, nor
-//! one being downloaded.
+//! an installer a VM is being made with, nor one being downloaded.
 
 use crate::ipsw;
 use crate::paths;
+pub(crate) use crate::reims_util::size;
 use anyhow::{Context, Result, bail};
 use reims_restore::catalog;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,8 @@ pub struct Item {
     pub what: String,
     /// The space it takes on disk.
     pub bytes: u64,
+    /// Why it can't be deleted now, where that was asked ([`list_in_use`]).
+    pub in_use: Option<String>,
 }
 
 impl Item {
@@ -61,12 +64,40 @@ pub fn list() -> Vec<Item> {
                 what: what(&name),
                 // what it takes on disk: a sparse image takes less than its length
                 bytes: crate::os::allocated(&m).min(m.len()),
+                in_use: None,
             });
         }
     }
     out.sort_by_key(Item::name);
     out
 }
+
+/// [`list`], with what keeps each from being deleted.
+pub fn list_in_use() -> Vec<Item> {
+    let mut all = list();
+    for i in &mut all {
+        i.in_use = refuse_in_use(i).err().map(|e| format!("{e:#}"));
+    }
+    all
+}
+
+/// Refuses to delete `item` while something needs it.
+fn refuse_in_use(item: &Item) -> Result<()> {
+    let name = item.name();
+    if let Some(vm) = used_by(&item.path, &name)? {
+        bail!("{vm} boots from {name}: take it out first (reims-ctl eject {vm}), or delete {vm}");
+    }
+    if being_downloaded(&item.path) {
+        bail!("{name} is being downloaded now: delete it once its download ends or is stopped");
+    }
+    if crate::os::marked_in_use(&item.path) {
+        bail!("{name} is in use, as by a VM being made with it: delete it once that ends");
+    }
+    Ok(())
+}
+
+/// [`what`] of a file that isn't one reims-ctl downloads.
+pub const UNKNOWN: &str = "a file reims-ctl didn't download";
 
 /// What the file `name` is, from its name.
 pub fn what(name: &str) -> String {
@@ -92,15 +123,20 @@ pub fn what(name: &str) -> String {
             rest.replace('-', " ")
         );
     }
-    "a file reims-ctl didn't download".into()
+    UNKNOWN.into()
 }
 
-/// Space, as the list shows it: "25.6 GB".
-pub fn size(bytes: u64) -> String {
-    if bytes >= 1_000_000_000 {
-        format!("{:.1} GB", bytes as f64 / 1e9)
-    } else {
-        format!("{} MB", bytes.div_ceil(1_000_000))
+/// What to tell of `err`, a request's, where this computer's clock may be what is wrong
+/// ([`reims_restore::download::wrong_clock`]).
+pub fn wrong_clock(err: &anyhow::Error) -> Option<String> {
+    reims_restore::download::wrong_clock(err, &crate::os::now_stamp("%Y-%m-%d %H:%M"))
+}
+
+/// `err`, a download's, with [`wrong_clock`] after it.
+pub fn with_clock(err: anyhow::Error) -> anyhow::Error {
+    match wrong_clock(&err) {
+        Some(clock) => anyhow::anyhow!("{err:#}. {clock}"),
+        None => err,
     }
 }
 
@@ -110,12 +146,7 @@ pub fn delete(name: &str) -> Result<String> {
         .into_iter()
         .find(|i| i.name() == name)
         .with_context(|| format!("no download is named {name}: reims-ctl downloads lists them"))?;
-    if let Some(vm) = used_by(&item.path, name)? {
-        bail!("{vm} boots from {name}: take it out first (reims-ctl eject {vm}), or delete {vm}");
-    }
-    if being_downloaded(&item.path) {
-        bail!("{name} is being downloaded now: delete it once its download ends or is stopped");
-    }
+    refuse_in_use(&item)?;
     std::fs::remove_file(&item.path)
         .with_context(|| format!("delete {}", paths::tilde(&item.path)))?;
     Ok(format!("deleted {name}, freeing {}", size(item.bytes)))
@@ -136,18 +167,18 @@ fn used_by(path: &Path, name: &str) -> Result<Option<String>> {
 }
 
 /// Whether a download is writing `path`: an IPSW's part, whose download holds its lock file
-/// (reims-restore's download.rs), or an installer while reims-util downloads into the
-/// installers directory, which it locks.
+/// (reims-restore's download.rs), or an installer or its part while reims-util downloads into the
+/// installers directory, which reims-ctl locks (reims_util.rs).
 fn being_downloaded(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let lock = if let Some(base) = name.strip_suffix(".part") {
-        reims_restore::download::lock_path(path.parent().unwrap_or(Path::new(".")), base)
-    } else if catalog::name_parts(&path.file_name().unwrap_or_default().to_string_lossy()).is_some()
-    {
+    let is_ipsw = |n: &str| catalog::name_parts(n).is_some();
+    let lock = match name.strip_suffix(".part") {
+        Some(ipsw) if is_ipsw(ipsw) => {
+            reims_restore::download::lock_path(path.parent().unwrap_or(Path::new(".")), ipsw)
+        }
         // a whole IPSW is written no more
-        return false;
-    } else {
-        path.with_file_name(".lock")
+        None if is_ipsw(&name) => return false,
+        _ => path.with_file_name(".lock"),
     };
     let Ok(f) = std::fs::OpenOptions::new().read(true).open(&lock) else {
         return false;
@@ -180,7 +211,7 @@ mod tests {
             what("macOS-Tahoe-26.6.2-25G83-offline-installer.img"),
             "macOS Tahoe 26.6.2 (25G83) offline installer"
         );
-        assert_eq!(what("notes.txt"), "a file reims-ctl didn't download");
+        assert_eq!(what("notes.txt"), UNKNOWN);
         assert_eq!(size(25_595_954_706), "25.6 GB");
         assert_eq!(size(950_000_000), "950 MB");
     }
@@ -284,5 +315,28 @@ mod tests {
         assert!(!inst.join(ipsw).exists());
         let e = delete("nothing.ipsw").unwrap_err().to_string();
         assert!(e.starts_with("no download is named nothing.ipsw"), "{e}");
+    }
+
+    /// What reims-util writes isn't deleted while a download holds the installers directory's
+    /// lock: neither an installer nor its part, which reims-util renames to it at the end. A
+    /// part a stopped download left is deleted.
+    #[test]
+    fn an_installers_part_is_kept_while_reims_util_downloads() {
+        let _env = crate::testenv::Env::new("downloads-installer-part");
+        let [inst, _] = dirs();
+        std::fs::create_dir_all(&inst).unwrap();
+        let installer = "macOS-Tahoe-26.6.2-25G83-offline-installer.img";
+        let part = &format!("{installer}.part");
+        let lock = std::fs::File::create(inst.join(".lock")).unwrap();
+        lock.try_lock().unwrap();
+        for name in [installer, part] {
+            std::fs::write(inst.join(name), b"i").unwrap();
+            let e = delete(name).unwrap_err().to_string();
+            assert!(e.contains("is being downloaded now"), "{e}");
+            assert!(inst.join(name).exists());
+        }
+        drop(lock);
+        delete(part).unwrap();
+        assert!(!inst.join(part).exists());
     }
 }

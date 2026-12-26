@@ -8,7 +8,6 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <os/log.h>
-#include <time.h>
 
 #include <cstring>
 
@@ -91,7 +90,7 @@ RgfxRegion::SurfaceBlock RgfxRegion::acquireSurface(const void *plane, uint64_t 
 		releaseSurface(offset);
 		return out;
 	}
-	out.block = {offset, m_base + offset, size, true, 0};
+	out.block = {offset, m_base + offset, size, true, 0, false};
 	out.serial = serial;
 	out.fresh = fresh;
 	return out;
@@ -105,16 +104,28 @@ void RgfxRegion::setSurfacePagesSource(SurfacePagesFn acquire, uint64_t alignmen
 	m_pagesContext = context;
 }
 
+void RgfxRegion::setSurfacePagesLookSource(SurfacePagesLookFn look)
+{
+	std::lock_guard<std::mutex> guard(m_lock);
+	m_pagesLook = look;
+}
+
 RgfxRegion::SurfaceBlock RgfxRegion::acquireSurfacePages(const void *base, uint64_t length,
                                                          uint64_t size, uint32_t surfaceId,
                                                          bool cacheable,
                                                          const RgfxSurfacePagesLayout *layout,
-                                                         PagesAnswer *answer)
+                                                         PagesAnswer *answer, bool *look)
 {
 	SurfaceBlock out = {};
 	uint64_t offset = 0, serial = 0;
 	bool fresh = false, cached = false;
+	const bool looks = *look && m_pagesLook != nullptr;
+	*look = false;
+	bool looked = false;
 	auto ask = [&] {
+		if (looks)
+			return m_pagesLook(m_pagesContext, base, length, size, surfaceId, cacheable, layout,
+			                   &offset, &serial, &fresh, &cached, &looked);
 		return m_pagesAcquire(m_pagesContext, base, length, size, surfaceId, cacheable, layout,
 		                      &offset, &serial, &fresh, &cached);
 	};
@@ -130,7 +141,8 @@ RgfxRegion::SurfaceBlock RgfxRegion::acquireSurfacePages(const void *base, uint6
 		*answer = kPagesRefused;
 		return out;
 	}
-	out.block = {offset, m_base + offset, size, true, 0};
+	*look = looked;
+	out.block = {offset, m_base + offset, size, true, 0, false};
 	out.serial = serial;
 	out.fresh = fresh;
 	out.cached = cached;
@@ -289,11 +301,8 @@ RgfxRegion::Block RgfxRegion::acquirePages(const void *address, uint64_t length,
 	if (!writable && m_unchangingPages) {
 		// Read-only memory, classified (RgfxFilePages.hpp): the app's own pages named unchanging
 		// where they cannot change, and else with why not, which the host counts its copies by.
-		const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		const RgfxFilePages file = rgfxFilePagesOf(address, length, m_soleHolderPages);
-		const uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
 		uint32_t why = file.why;
-		bool refused = false;
 		if (file.clause != kRgfxFileNeither) {
 			const bool copyOnWrite =
 			    file.clause == kRgfxFileCopyOnWrite || file.clause == kRgfxAnonymousCopyOnWrite;
@@ -302,10 +311,8 @@ RgfxRegion::Block RgfxRegion::acquirePages(const void *address, uint64_t length,
 			    (file.clause == kRgfxAnonymousPrivate ? kPagesSoleHolder : 0);
 			given = m_pagesBlock(m_pagesBlockContext, address, length, unchanging, &offset, &size,
 			                     &gpuAddress);
-			refused = !given;
 			why = RGFX_PAGES_WHY_REFUSED;
 		}
-		rgfxFilePagesNote(file, length, ns, refused);
 		if (!given) {
 			const uint32_t readOnly = how | (why << kPagesWhyShift);
 			given = m_pagesBlock(m_pagesBlockContext, address, length, readOnly, &offset, &size,
@@ -315,8 +322,10 @@ RgfxRegion::Block RgfxRegion::acquirePages(const void *address, uint64_t length,
 		given = m_pagesBlock(m_pagesBlockContext, address, length, how, &offset, &size,
 		                     &gpuAddress);
 	}
-	if (!given)
+	if (!given) {
+		out.cannotWire = size == kPagesCannotWire;
 		return out; // ok == false
+	}
 	if (offset < m_floor || offset > m_size || size > m_size - offset) {
 		release(offset);
 		return out;

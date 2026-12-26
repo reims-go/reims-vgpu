@@ -432,8 +432,8 @@ impl<'a> GuestTarget<'a> {
     /// The same target, the bytes of each row past its samples, up to its pitch, the host's and
     /// read by no one, so that a device may write them, as a driver that writes rows out to whole
     /// alignments writes them (the VA crate's `ImportWrite::whole_rows`). A guest's buffer never
-    /// says so, its padding the guest's to read; a scratch of the host's that is read nowhere but
-    /// inside its samples' rows does.
+    /// says so, its padding the guest's to read; a scratch of the host's, or the memory of a
+    /// surface's images, read nowhere but inside its samples' rows, does.
     pub fn with_padding_unobserved(self) -> Self {
         Self {
             padding_unobserved: true,
@@ -607,6 +607,26 @@ impl<T: Send + Sync + 'static, V: ImportVariant> DeviceImports<T, V> {
         // Gone while it was made: its watch has run, or runs now, and drops
         // what was kept; this caller still writes under its hold.
         Ok(import)
+    }
+
+    /// Drops the imports kept that `goes` names, on this thread, for a backend
+    /// whose device they hold open: one a caller still holds goes as it lets
+    /// go of it, and the next ask makes one again.
+    pub fn drop_where(&self, goes: impl Fn(&T) -> bool) {
+        let gone: Vec<Arc<T>> = {
+            let mut state = self.shared.state.lock();
+            let keys: Vec<ImportKey<V>> = (state.entries.iter())
+                .filter(|(_, (import, _))| goes(import))
+                .map(|(key, _)| *key)
+                .collect();
+            let gone: Vec<Arc<T>> = (keys.iter())
+                .filter_map(|key| state.entries.remove(key).map(|(import, _)| import))
+                .collect();
+            state.dropped += gone.len().to_u64();
+            gone
+        };
+        // Outside the lock: an import's drop may call its driver.
+        drop(gone);
     }
 
     /// The reaper's sender, starting it if it has not started; `None` where

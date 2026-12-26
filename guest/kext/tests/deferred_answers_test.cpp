@@ -2,25 +2,15 @@
 // slot reserved for it, whatever order answers come in, until its context takes it; a context
 // holds at most its share of the slots, the table at most its size; a cancelled or dropped slot is
 // free again, and an answer no slot waits for is not kept. A slot posted for a kept answer's key
-// hands the key back where the device did not make the pipeline.
+// hands the key back where the device did not make the pipeline. A pipeline's await is answered with
+// a COMPLETE, and a thread that waits for any answer of a context's learns of each kind.
 #include "RgfxDeferredAnswers.hpp"
+#include "check.hpp"
 
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
 namespace {
-int checks = 0;
-
-void check(bool ok, const char *what)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "deferred_answers_test: FAILED: %s\n", what);
-		std::exit(1);
-	}
-}
-
 constexpr uint32_t kReplyMax = 128;
 typedef RgfxDeferredAnswers<8, 4, kReplyMax> Answers;
 
@@ -186,6 +176,25 @@ int main()
 	check(a.held(7) == 1 && a.state(9, 40) == Answers::kWaiting, "seqno 0 frees none");
 	a.drop(7);
 
+	// A close between a create's reserve and its stamp: the slot stays the create's, so what it
+	// stamps, or cancels, is no other context's.
+	for (const bool posted : {true, false}) {
+		const int between = a.reserve(7);
+		a.drop(7);
+		const int next = a.reserve(8);
+		check(between >= 0 && next >= 0 && next != between, "another context gets another slot");
+		stamp(a, next, 51);
+		if (posted) {
+			stamp(a, between, 50);
+			a.forget(50);
+		} else {
+			a.cancel(between);
+		}
+		check(a.held(7) == 0 && a.state(8, 51) == Answers::kWaiting && answer(a, 51, 0x151),
+		      "its own thread frees it, and the other's answer finds its slot");
+		a.drop(8);
+	}
+
 	// The table's size bounds every context together.
 	int held = 1; // context 9's
 	for (uint32_t c = 20; c < 24; c++)
@@ -244,6 +253,43 @@ int main()
 	               &refused, back) &&
 	          refused,
 	      "an answer too short to say it made the pipeline hands the key back");
+
+	// An await's slot takes a COMPLETE alone, a create's a reflection alone, and the two are taken
+	// together, each whole.
+	{
+		Answers b;
+		const auto complete = [&b](uint64_t seqno) {
+			RgfxComplete c = {};
+			c.header = {RGFX_EVT_COMPLETE, sizeof(c), seqno};
+			c.status = RGFX_STATUS_OK;
+			const auto *bytes = reinterpret_cast<const uint8_t *>(&c);
+			return b.answer(c.header, bytes + sizeof(RgfxMsgHeader),
+			                static_cast<uint32_t>(sizeof(c) - sizeof(RgfxMsgHeader)));
+		};
+		check(b.any(7) == Answers::kAbsent, "nothing posted, nothing to wait for");
+		const int create = b.reserve(7);
+		const int await = b.reserve(7, nullptr, RGFX_EVT_COMPLETE);
+		check(create >= 0 && await >= 0, "two slots");
+		check(b.any(7) == Answers::kAbsent, "neither is posted yet");
+		stamp(b, create, 40);
+		stamp(b, await, 41);
+		check(b.any(7) == Answers::kWaiting && b.any(8) == Answers::kAbsent &&
+		          b.any(0) == Answers::kAbsent,
+		      "both wait, and no other context's");
+		check(!complete(40) && !answer(b, 41, 0x141), "neither takes the other's event");
+		check(complete(41) && b.any(7) == Answers::kAnswered, "the await is answered first");
+		length = b.take(7, out, sizeof(out), &count);
+		RgfxComplete got = {};
+		check(count == 1 && length == sizeof(got), "its COMPLETE is taken whole");
+		std::memcpy(&got, out, sizeof(got));
+		check(got.header.type == RGFX_EVT_COMPLETE && got.header.size == sizeof(got) &&
+		          got.header.seqno == 41 && got.status == RGFX_STATUS_OK,
+		      "with its seqno and status");
+		check(b.any(7) == Answers::kWaiting, "the create still waits");
+		// The context's close: a thread that waits for any has none left.
+		b.drop(7);
+		check(b.any(7) == Answers::kAbsent && !answer(b, 40, 0x140), "its close drops it");
+	}
 
 	std::printf("deferred_answers_test: %d checks passed\n", checks);
 	return 0;

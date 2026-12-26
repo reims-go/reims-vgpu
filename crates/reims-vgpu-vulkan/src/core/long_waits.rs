@@ -27,10 +27,15 @@
 //!   decodes it comes after: its wait for the buffers that hold them to be committed, then for
 //!   each decode's planes to be said written.
 //! - `pool-take`: the pool's take of a block from rt.
-//! - `window-take`, `window-fence`, `window-scheduled` and `window-present`: a window's take of an
-//!   image, its wait for the image's fence, its wait for its frame's command buffer to be
-//!   scheduled, and its present, with the window system's lock; `window-idle`: its wait, without
-//!   present fences, for the presenting queue to idle.
+//! - `import-made` and `import-gone`: a wait, as a buffer over the guest's pages is made and as it is
+//!   let go of, for the merges of such imports.
+//! - `window-turn`, `window-take`, `window-fence`, `window-scheduled` and `window-present`: a FIFO
+//!   window's wait for its last frames to show, a window's take of an image, its wait for the image's
+//!   fence, its wait for its frame's command buffer to be scheduled, and its present, with the window
+//!   system's lock; `window-idle`: its wait, without present fences, for the presenting queue to
+//!   idle; `window-drawn`: on Windows, where its frames go through Direct3D, its wait for its frame's
+//!   command buffer to end; `window-ahead`: there, its wait for the thread that shows the frames
+//!   drawn ahead of their turn, whose waits are `window-drawn` and `window-take` too.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};

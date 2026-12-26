@@ -55,6 +55,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -103,7 +104,9 @@ struct RgfxAirConstant {
 	bool required = false;
 };
 
-// One entry point: its name, stage and binding arguments, in the module's order, and the function
+// One entry point: its name, stage and binding arguments, in the module's order, then the bindings
+// its module's program names at its own scope (`device uint *constant words [[buffer(2)]];`, Metal
+// 3.2), which the function reaches with no argument and may write; and the function
 // constants its module declares (`constantsRead` false where they did not read). `argumentsRead`
 // is false where an argument's node is not one the reader follows (a binding of a kind it does
 // not know, a texture of no access it knows, a binding it cannot read): which bindings the
@@ -126,6 +129,11 @@ struct RgfxAirFunction {
 	// not its arguments read; 0 where it states none, or one not of that form.
 	uint32_t maxTotalThreads = 0;
 };
+
+// The buffer binding indices 0 to 31 `function` may write, a bit an index: those of its buffer
+// arguments it does not only read. Every one where that is not known: no function, arguments that did
+// not read, or a written one whose index or count function constants set.
+uint32_t rgfxBuffersMayWrite(const RgfxAirFunction *function);
 
 // The entry points of the AIR module at `bitcode` (raw bitcode, or in LLVM's wrapper header),
 // each with its own answer: an entry point whose arguments the reader does not follow is listed,
@@ -349,9 +357,9 @@ struct RgfxAirNode {
 	bool hasLocation = false, indexIsGlobal = false, countIsGlobal = false;
 	uint32_t index = 0, count = 0;
 	uint64_t indexGlobal = UINT64_MAX, countGlobal = UINT64_MAX;
-	// Those globals' names in the module (empty where it names none), which Metal's refusal of a
+	// `indexGlobal`'s name in the module (empty where it names none), which Metal's refusal of a
 	// location the values do not decide prints (RgfxInvalidLocationError).
-	std::string indexGlobalName, countGlobalName;
+	std::string indexGlobalName;
 	RgfxAirAccess access = RgfxAirAccess::Unknown;
 	bool hasAddressSpace = false, hasBufferSize = false, hasTypeSize = false, hasTypeAlign = false;
 	uint32_t addressSpace = 0, bufferSize = 0, typeSize = 0, typeAlign = 0;
@@ -359,12 +367,10 @@ struct RgfxAirNode {
 	bool unused = false;
 	std::shared_ptr<const std::vector<RgfxAirMember>> layout;
 	// `air.render_target` n, its kind: a fragment function's input of colour attachment n's value;
-	// `renderTargetIsGlobal` where function constants compute n, which the module's initialiser
-	// stores in the global `renderTargetGlobal`, `renderTarget` then 0. `air.raster_order_group`:
-	// the input's raster order group, or a texture's.
+	// `renderTargetIsGlobal` where function constants compute n, `renderTarget` then 0.
+	// `air.raster_order_group`: the input's raster order group, or a texture's.
 	bool hasRenderTarget = false, renderTargetIsGlobal = false, hasRasterOrderGroup = false;
 	uint32_t renderTarget = 0, rasterOrderGroup = 0;
-	uint64_t renderTargetGlobal = UINT64_MAX;
 	// `air.imageblock`: its layout's name (`explicit`, `implicit`); `air.imageblock_data_size`: its
 	// data's size in bytes; `air.imageblock_master`: the master struct imageblock data views.
 	std::string imageblockLayout;
@@ -380,6 +386,9 @@ struct RgfxAirNode {
 	// `air.patch_control_point_input`, its kind: the control point's attributes, each a node of no
 	// kind and no position, its `index` the attribute's.
 	std::vector<RgfxAirNode> controlPoints;
+	// A binding the program names at its own scope: the global that holds it (UINT64_MAX: an
+	// argument's node). It has no position.
+	uint64_t programGlobal = UINT64_MAX;
 };
 
 enum class RgfxAirEntryStage : uint8_t { Kernel, Vertex, Fragment, Object, Mesh };
@@ -399,6 +408,11 @@ struct RgfxAirEntry {
 	// Its outputs (the entry's second node), in order: none for a kernel or a void function.
 	std::vector<RgfxAirOutput> outputs;
 	std::vector<RgfxAirNode> arguments;
+	// The bindings its module's program names at its own scope (`constant T *constant p
+	// [[buffer(n)]];`, Metal 3.2), by the names of their globals, as Metal lists them behind a
+	// function's own (measured: tests/program_scope.metal, the M3 Max under macOS 27). A function's
+	// module of a .metallib names those the function reaches, itself or through one it calls.
+	std::vector<RgfxAirNode> programScope;
 	// A kernel's `air.work_group_size` and its three sizes, a node of the entry's after its
 	// arguments' (an OpenCL C kernel's reqd_work_group_size, as Metal's compiler writes it for the
 	// GL renderer's programs; measured: macOS 26.7.1 and macOS 27).
@@ -410,6 +424,9 @@ struct RgfxAirEntry {
 	// tests/air_arguments.metal's reads_patch, as Apple's Metal compiler builds them); None for any
 	// other function.
 	RgfxAirPatch patch = RgfxAirPatch::None;
+	// Its [[user_annotation("...")]], from its node of `air.user_annotation` after its arguments';
+	// empty without one.
+	std::string annotation;
 };
 
 // The code of a module that declares function constants: its functions' bodies, as the reader
@@ -437,16 +454,13 @@ bool rgfxReadAirEntries(const uint8_t *bitcode, size_t size, RgfxAirEntries &out
 
 // What the three readers above answer for one module, from one read of its bitstream: each
 // `...Read` and its value are what that reader returns and puts in `out` for the same bytes. The
-// entry points' are there only where the read asked for them (`withEntries`).
+// entry points' are there only where the read asked for them (rgfxReadAirModule's `entries`).
 struct RgfxAirModule {
 	bool functionsRead = false;
 	std::vector<RgfxAirFunction> functions; // rgfxReadAirFunctions
 	bool visibleRead = false;
 	std::vector<RgfxAirVisible> visible; // rgfxReadAirVisible
-	// Whether the read took the entry points (rgfxReadAirModule's `entries`); where it did not,
-	// `entriesRead` is false and `entries` empty, whatever the module holds.
-	bool withEntries = false;
-	bool entriesRead = false;
+	bool entriesRead = false; // false, and `entries` empty, where the read did not take them
 	RgfxAirEntries entries; // rgfxReadAirEntries
 };
 
@@ -556,6 +570,9 @@ struct RgfxAirSpecialisation {
 	// use each of its parameters, by position.
 	bool bodyRead = false;
 	std::vector<bool> used;
+	// The globals of its `programScope` that its code and that of the functions it calls read
+	// whatever the constants' values are, and not under these.
+	std::set<uint64_t> unreadGlobals;
 };
 
 // The specialisation of `entry` of `module` by the `count` function constant values at `values`;
@@ -589,25 +606,20 @@ uint64_t rgfxAirBodiesFollowed();
 // universal one with no such slice, are left as they are.
 void rgfxMetallibAirSlice(const uint8_t *&bytes, size_t &size);
 
-// The bitcode of the function `name` in the .metallib at `lib` (one slice, as
-// rgfxMetallibAirSlice gives): false where the bytes are no .metallib, or it has no such function
-// or no bitcode for it.
-bool rgfxMetallibBitcode(const uint8_t *lib, size_t size, const std::string &name,
-                         const uint8_t **bitcode, size_t *bitcodeSize);
-
-// rgfxMetallibBitcode's answers for a .metallib, by function name, from one walk of its function
-// list: a lookup hashes the name where rgfxMetallibBitcode walks the list to it. The list's first
-// function of a name answers for it, and a function past the first one whose group does not read
-// answers nothing, as there.
+// The bitcode of each function of a .metallib, by name, from one walk of its function list. The
+// list's first function of a name answers for it, and a function past the first one whose group
+// does not read answers nothing.
 class RgfxMetallibBitcodeIndex {
 public:
 	// Walks the function list of the `size` bytes at `lib` (one slice, as rgfxMetallibAirSlice
 	// gives).
 	RgfxMetallibBitcodeIndex(const uint8_t *lib, size_t size);
 
-	// rgfxMetallibBitcode(bytes, size, name, ...), for `bytes` whose function list is the one the
-	// index walked: the same bytes, or bytes of the same content key (RgfxLibraryKey.hpp), whose
-	// function list and header are those bytes'. Bytes of another length or header are walked.
+	// The bitcode of the function `name` in `bytes`, whose function list is the one the index
+	// walked: the same bytes, or bytes of the same content key (RgfxLibraryKey.hpp), whose
+	// function list and header are those bytes'. Bytes of another length or header have an index
+	// made of their own. False where the bytes are no .metallib, or it has no such function or no
+	// bitcode for it.
 	bool find(const uint8_t *bytes, size_t size, const std::string &name, const uint8_t **bitcode,
 	          size_t *bitcodeSize) const;
 
@@ -621,6 +633,13 @@ private:
 	uint64_t list_ = 0, section_ = 0, sectionSize_ = 0;
 	std::unordered_map<std::string, Range> byName_;
 };
+
+// One function's bitcode, by an index made for it alone (the tests and tools).
+inline bool rgfxMetallibBitcode(const uint8_t *lib, size_t size, const std::string &name,
+                                const uint8_t **bitcode, size_t *bitcodeSize)
+{
+	return RgfxMetallibBitcodeIndex(lib, size).find(lib, size, name, bitcode, bitcodeSize);
+}
 
 // What `fn` does with the textures bound at `index` of its stage: true where an argument there
 // may write them (write or read_write), false where its arguments there only read or sample them

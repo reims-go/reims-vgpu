@@ -1,10 +1,13 @@
-//! The disk's GUID partition table, laid out as Virtualization.framework's restore lays it out
-//! (docs/design.md, "The disk"): three partitions, the iBoot system container, the main APFS
-//! container and the recoveryOS container, in 512-byte sectors.
+//! A disk's GUID partition table, in 512-byte sectors: an arm64 guest's, laid out as
+//! Virtualization.framework's restore lays it out (docs/design.md, "The disk"), of three
+//! partitions, the iBoot system container, the main APFS container and the recoveryOS container;
+//! and an x86-64 guest's, as macOS lays an erased disk out, of an EFI system partition and an APFS
+//! container.
 
 use std::io::{Seek, SeekFrom, Write};
 
 use anyhow::{Result, ensure};
+use reims_apfs::ondisk::part;
 use uuid::Uuid;
 
 /// The sector size of the table.
@@ -16,19 +19,18 @@ const ENTRY_SECTORS: u64 = (ENTRIES * ENTRY_LEN) as u64 / SECTOR;
 /// The first LBA a partition may use.
 const FIRST_USABLE: u64 = 2 + ENTRY_SECTORS;
 
-/// The iBoot system container's type, `Apple_APFS_ISC`.
-pub const ISC_TYPE: Uuid = Uuid::from_u128(0x69646961_6700_11aa_aa11_00306543ecac);
-/// The main container's type, `Apple_APFS`.
-pub const APFS_TYPE: Uuid = Uuid::from_u128(0x7c3457ef_0000_11aa_aa11_00306543ecac);
-/// The recoveryOS container's type, `Apple_APFS_Recovery`.
-pub const RECOVERY_TYPE: Uuid = Uuid::from_u128(0x52637672_7900_11aa_aa11_00306543ecac);
-
 /// The iBoot system container: 500 MiB from LBA 40.
 const ISC_FIRST: u64 = 40;
 const ISC_SECTORS: u64 = (500 << 20) / SECTOR;
 /// The recoveryOS container: 5 GiB less 40 KiB, ending 7 sectors before the last usable one.
 const RECOVERY_SECTORS: u64 = ((5 << 30) - (40 << 10)) / SECTOR;
 const RECOVERY_GAP: u64 = 7;
+
+/// An x86-64 guest's EFI system partition: 200 MiB from LBA 40, as macOS makes it.
+const EFI_FIRST: u64 = 40;
+pub const EFI_SECTORS: u64 = (200 << 20) / SECTOR;
+/// The sectors macOS leaves after the last partition of a disk it erases.
+const MAC_TAIL: u64 = 40;
 
 /// One partition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,20 +64,58 @@ impl Partition {
     }
 }
 
-/// The table of a disk.
+/// The table of a disk of `N` partitions, an arm64 guest's three unless told otherwise.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Table {
+pub struct Table<const N: usize = 3> {
     /// The disk's GUID.
     pub disk: Uuid,
     /// The disk's size in sectors.
     pub sectors: u64,
-    /// The iBoot system container, the main container and the recoveryOS container.
-    pub parts: [Partition; 3],
+    /// An arm64 guest's iBoot system container, main container and recoveryOS container, or an
+    /// x86-64 guest's EFI system partition and APFS container.
+    pub parts: [Partition; N],
+}
+
+impl Table<2> {
+    /// The table of an x86-64 guest's disk of `size` bytes, with random GUIDs: an EFI system
+    /// partition and an APFS container over the rest, where macOS puts them on a disk it erases.
+    pub fn mac(size: u64) -> Result<Self> {
+        ensure!(
+            size.is_multiple_of(4096),
+            "the disk's size, {size} bytes, is not a multiple of 4 KiB"
+        );
+        let sectors = size / SECTOR;
+        let main_first = EFI_FIRST + EFI_SECTORS;
+        ensure!(
+            sectors > main_first + MAC_TAIL + (512 << 20) / SECTOR,
+            "a disk of {size} bytes is too small for macOS's partitions"
+        );
+        Ok(Self {
+            disk: Uuid::new_v4(),
+            sectors,
+            parts: [
+                Partition {
+                    kind: part::EFI_SYSTEM,
+                    guid: Uuid::new_v4(),
+                    name: "EFI System Partition",
+                    first: EFI_FIRST,
+                    last: main_first - 1,
+                },
+                Partition {
+                    kind: part::APFS,
+                    guid: Uuid::new_v4(),
+                    name: "Macintosh HD",
+                    first: main_first,
+                    last: sectors - MAC_TAIL - 1,
+                },
+            ],
+        })
+    }
 }
 
 impl Table {
     /// The table of a disk of `size` bytes, with random GUIDs. The layout is that of a 64 GiB
-    /// disk Virtualization.framework restored (14.6.1 to 27.2.1, all alike) **[vz]**; on other
+    /// disk Virtualization.framework restored (14.6.1 to 27.2.1, all alike) **\[vz\]**; on other
     /// sizes the first and last partitions keep their places from each end.
     pub fn layout(size: u64) -> Result<Self> {
         let g = || Uuid::new_v4();
@@ -102,21 +142,21 @@ impl Table {
             sectors,
             parts: [
                 Partition {
-                    kind: ISC_TYPE,
+                    kind: part::APFS_ISC,
                     guid: guids[0],
                     name: "iBootSystemContainer",
                     first: ISC_FIRST,
                     last: main_first - 1,
                 },
                 Partition {
-                    kind: APFS_TYPE,
+                    kind: part::APFS,
                     guid: guids[1],
                     name: "Container",
                     first: main_first,
                     last: recovery_first - 1,
                 },
                 Partition {
-                    kind: RECOVERY_TYPE,
+                    kind: part::APFS_RECOVERY,
                     guid: guids[2],
                     name: "RecoveryOSContainer",
                     first: recovery_first,
@@ -140,7 +180,9 @@ impl Table {
     pub fn recovery(&self) -> &Partition {
         &self.parts[2]
     }
+}
 
+impl<const N: usize> Table<N> {
     /// The partition entries, as they are written twice.
     fn entries(&self) -> Vec<u8> {
         let mut e = vec![0u8; ENTRIES * ENTRY_LEN];
@@ -224,7 +266,7 @@ pub fn guid_bytes(u: Uuid) -> [u8; 16] {
 mod tests {
     use super::*;
 
-    /// The 64 GiB layout every reference guest has **[vz]**, with GUIDs of the tests' own.
+    /// The 64 GiB layout every reference guest has **\[vz\]**, with GUIDs of the tests' own.
     #[test]
     fn a_64_gib_disk_is_laid_out_as_vzs() {
         let t = Table::layout(64 << 30).unwrap();
@@ -254,11 +296,10 @@ mod tests {
         t.write(&mut disk).unwrap();
         let read = reims_apfs::gpt::read(&disk).unwrap();
         assert_eq!(read.sector_size, SECTOR);
-        assert_eq!(read.disk_guid, "00000000-0000-0000-0000-00000000D15C");
+        assert_eq!(read.disk_guid, t.disk);
         assert_eq!(read.partitions.len(), 3);
         for (r, p) in read.partitions.iter().zip(&t.parts) {
-            assert_eq!(r.type_guid, p.kind.to_string().to_uppercase());
-            assert_eq!(r.unique_guid, p.guid.to_string().to_uppercase());
+            assert_eq!((r.type_guid, r.unique_guid), (p.kind, p.guid));
             assert_eq!(r.name, p.name);
             assert_eq!((r.first_lba, r.last_lba), (p.first, p.last));
         }
@@ -282,6 +323,18 @@ mod tests {
             u64::from(u32::from_le_bytes(mbr[458..462].try_into().unwrap())),
             t.sectors - 1
         );
+    }
+
+    /// An erased 128 GiB disk's partitions, where macOS puts them.
+    #[test]
+    fn an_x86_64_disk_is_laid_out_as_macos_erases_one() {
+        let t = Table::mac(128 << 30).unwrap();
+        let [efi, main] = &t.parts;
+        assert_eq!((efi.first, efi.last), (40, 409_639));
+        assert_eq!((main.first, main.last), (409_640, (128 << 21) - 41));
+        assert!(main.offset().is_multiple_of(4096) && main.len().is_multiple_of(4096));
+        assert!(Table::mac(700 << 20).is_err());
+        assert!(Table::mac((128 << 30) + 512).is_err());
     }
 
     #[test]
@@ -334,10 +387,10 @@ mod tests {
         }
     }
 
-    impl reims_apfs::dev::Source for Sparse {
-        fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    impl reims_apfs::source::ReadAt for Sparse {
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
             buf.copy_from_slice(&self.bytes_at(off, buf.len()));
-            Ok(())
+            Ok(buf.len())
         }
         fn len(&self) -> u64 {
             self.len
