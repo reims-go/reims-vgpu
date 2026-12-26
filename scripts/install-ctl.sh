@@ -311,6 +311,14 @@ case "$OS/$ARCH" in
 esac
 EXE=""
 [[ $PLATFORM != windows-* ]] || EXE=.exe
+if [[ ${REIMS_INSTALL_SKIP_ARM64:-0} == 1 ]]; then
+  _filtered_targets=()
+  for t in "${QEMU_TARGETS[@]}"; do
+    [[ $t == aarch64-softmmu ]] || _filtered_targets+=("$t")
+  done
+  ((${#_filtered_targets[@]})) || die "REIMS_INSTALL_SKIP_ARM64=1 left no QEMU target for $OS on $ARCH"
+  QEMU_TARGETS=("${_filtered_targets[@]}")
+fi
 QEMU_BINARIES=()
 for t in "${QEMU_TARGETS[@]}"; do QEMU_BINARIES+=("qemu-system-${t%-softmmu}$EXE"); done
 QEMU_CONFIGURE=(--target-list="$(IFS=,; echo "${QEMU_TARGETS[*]}")" "${QEMU_CONFIGURE[@]}")

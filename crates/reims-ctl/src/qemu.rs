@@ -565,7 +565,11 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     // model names its own ("Intel Core Processor (Skylake, IBRS, no TSX)"). It names the CPU and
     // changes none of its features. `name=value` as well, so a VM's own `model-id=` in
     // `cpu_flags` replaces it; a comma in it is doubled, as QEMU's option syntax escapes one.
-    if let Some(brand) = &ctx.cpu_brand {
+    if let Some(brand) = ctx
+        .cpu_brand
+        .as_deref()
+        .and_then(crate::host::clean_cpu_brand)
+    {
         cpu.push_str(",model-id=");
         cpu.push_str(&brand.replace(',', ",,"));
     }
@@ -3409,6 +3413,15 @@ pub(crate) mod tests {
         let flags = default_cpu_flags();
         let vm = q35_vm();
         assert_eq!(cpu(&vm, None), format!("{head},{flags}"));
+        assert_eq!(cpu(&vm, Some(" \t\0junk")), format!("{head},{flags}"));
+        assert_eq!(
+            cpu(&vm, Some("AMD Custom APU 0932\0  AmdCcxVhFf3PeiInit Entry")),
+            format!("{head},model-id=AMD Custom APU 0932,{flags}")
+        );
+        assert_eq!(
+            cpu(&vm, Some(" Vendor,\r Model\u{80} 1 \0junk")),
+            format!("{head},model-id=Vendor,, Model 1,{flags}")
+        );
         assert_eq!(
             cpu(&vm, Some("AMD Ryzen 7 7840HS w/ Radeon 780M Graphics")),
             format!("{head},model-id=AMD Ryzen 7 7840HS w/ Radeon 780M Graphics,{flags}")

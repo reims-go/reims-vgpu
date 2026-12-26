@@ -491,6 +491,52 @@ mod tests {
         said
     }
 
+    #[test]
+    fn inspection_leaves_the_pending_opencore_migration_for_a_normal_command() -> Result<()> {
+        use crate::cli::{Cli, describe, main};
+        use crate::host::Host;
+        use clap::Parser;
+
+        let env = crate::testenv::Env::new("inspect-migration");
+        let dir = env.root.join("old");
+        vm(&dir);
+        let file = dir.join(CONFIG_FILE);
+        let mut text = std::fs::read_to_string(&file)?;
+        text.push_str("keep_opencore = true\n");
+        std::fs::write(&file, &text)?;
+        let mut reg = Registry::default();
+        reg.add("old", &dir)?;
+        reg.save()?;
+        save(&State {
+            done: 6,
+            deferred: vec![],
+        })?;
+        let guest = Vm::load(&dir)?;
+        let socket = || {
+            describe(&guest, Host::current(), None)
+                .into_iter()
+                .find(|(key, _)| key == "qmp socket")
+                .map(|(_, path)| path)
+        };
+        assert_eq!(socket(), None);
+        env.set("REIMS_CTL_INSPECT_ONLY", "1");
+        assert_eq!(socket(), Some(guest.qmp_socket().display().to_string()));
+        for args in [
+            &["ctl", "show", "old"][..],
+            &["ctl", "list"],
+            &["ctl", "list", "--json"],
+        ] {
+            assert_eq!(main(Cli::try_parse_from(args)?)?, 0);
+            assert_eq!(load()?.done, 6);
+            assert_eq!(std::fs::read_to_string(&file)?, text);
+        }
+        env.set("REIMS_CTL_INSPECT_ONLY", "01");
+        assert_eq!(main(Cli::try_parse_from(["ctl", "list"])?)?, 0);
+        assert_eq!(load()?.done, CURRENT);
+        assert!(!std::fs::read_to_string(file)?.contains("keep_opencore"));
+        Ok(())
+    }
+
     /// The migrations' record is on the disk before the save's rename gives it its name.
     #[test]
     fn the_migrations_record_is_synced_before_it_is_renamed() {

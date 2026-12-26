@@ -440,9 +440,7 @@ pub fn arm64_cpu_problem(host: Host) -> Option<String> {
     })
 }
 
-/// The host CPU's brand string, as CPUID's leaves 0x80000002 to 0x80000004 give it, without the
-/// spaces and NULs around it: "13th Gen Intel(R) Core(TM) i9-13900H", "AMD Ryzen 7 7840HS w/
-/// Radeon 780M Graphics". None on a host other than x86-64, or a CPU without the leaves.
+/// The name before the first NUL in CPUID's brand leaves, if present.
 pub fn cpu_brand() -> Option<String> {
     #[cfg(test)]
     if let Some(brand) = tests::BRAND.with(|b| b.borrow().clone()) {
@@ -465,8 +463,14 @@ fn cpuid_brand() -> Option<String> {
                 .flat_map(u32::to_le_bytes)
         })
         .collect();
-    let brand = String::from_utf8_lossy(&bytes);
-    let brand = brand.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    clean_cpu_brand(&String::from_utf8_lossy(&bytes))
+}
+
+/// The first NUL ends the name. On a Steam Deck, firmware text follows it in the 48 bytes
+/// CPUID returns. Keep control characters out of the name passed to QEMU and shown in logs.
+pub(crate) fn clean_cpu_brand(raw: &str) -> Option<String> {
+    let name = raw.split('\0').next()?.replace(char::is_control, "");
+    let brand = name.trim();
     (!brand.is_empty()).then(|| brand.to_string())
 }
 
@@ -1032,6 +1036,24 @@ pub(crate) mod tests {
         out
     }
 
+    #[test]
+    fn the_cpu_brand_ends_at_the_first_nul_and_has_no_controls() {
+        for (raw, expected) in [
+            ("Intel(R) Core(TM) i9-13900H", "Intel(R) Core(TM) i9-13900H"),
+            ("  AMD Ryzen 7  \0\0", "AMD Ryzen 7"),
+            (
+                "AMD Custom APU 0932\0  AmdCcxVhFf3PeiInit Entry",
+                "AMD Custom APU 0932",
+            ),
+            ("\u{2003}A\tM\u{85}D  CPU\u{7f}\n ", "AMD  CPU"),
+        ] {
+            assert_eq!(clean_cpu_brand(raw).as_deref(), Some(expected), "{raw:?}");
+        }
+        for raw in ["", "   ", "\0\0", "\0firmware", " \t\u{80}\n\0junk"] {
+            assert_eq!(clean_cpu_brand(raw), None, "{raw:?}");
+        }
+    }
+
     /// The brand string is CPUID's, with the padding Intel's older CPUs put before it gone; a
     /// host other than x86-64 has none.
     #[test]
@@ -1040,7 +1062,7 @@ pub(crate) mod tests {
         if cfg!(target_arch = "x86_64") {
             let b = brand.expect("an x86-64 CPU names itself");
             assert_eq!(b, b.trim(), "{b:?}");
-            assert!(!b.contains('\0'), "{b:?}");
+            assert!(!b.contains(char::is_control), "{b:?}");
         } else {
             assert_eq!(brand, None);
         }

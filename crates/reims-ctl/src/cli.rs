@@ -1775,17 +1775,24 @@ fn own(cmd: &Cmd) -> bool {
     )
 }
 
+fn inspect_only() -> bool {
+    std::env::var_os("REIMS_CTL_INSPECT_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 pub fn main(cli: Cli) -> Result<i32> {
+    // A client refreshing the VM list must leave pending updates and the host untouched.
+    let inspecting =
+        matches!(cli.command, Some(Cmd::List { .. } | Cmd::Show { .. })) && inspect_only();
     let host = Host::current();
     // On Windows, the programs an update set aside go where nothing runs them now; not while the
     // installer records its install, between its set-aside of reims-util and the put-back.
-    if !matches!(cli.command, Some(Cmd::RecordInstall { .. })) {
+    if !inspecting && !matches!(cli.command, Some(Cmd::RecordInstall { .. })) {
         crate::os::remove_set_aside_programs();
     }
     // On Linux, the markers that keep the host's usbmuxd off the iOS devices of VMs that no
     // longer run go, as when a guest shut down, and the host's drivers take the USB devices a
     // QEMU that died left without one: reims-ctl's own commands leave both to the user's.
-    if !cli.command.as_ref().is_some_and(own) {
+    if !inspecting && !cli.command.as_ref().is_some_and(own) {
         crate::usb::let_go(&[]);
         crate::app_entry::keep();
     }
@@ -1796,7 +1803,7 @@ pub fn main(cli: Cli) -> Result<i32> {
     // The first run after an update brings the VMs an older reims-ctl made up to date, telling
     // of it on stderr, so a command's output stays as it is; reims-ctl's own commands, which the
     // installer and reims-ctl run, leave it to the user's.
-    if !own(&cmd) {
+    if !inspecting && !own(&cmd) {
         crate::migrate::run(&mut |s| eprintln!("{s}"));
     }
     match cmd {
@@ -2203,6 +2210,8 @@ pub fn main(cli: Cli) -> Result<i32> {
             .save_around(|| {
                 // What an arm64 VM boots on, so its first start needs no network (ambrosia.rs).
                 if Profile::supported_on(host).contains(&Profile::VmappleArm64)
+                    && std::env::var_os("REIMS_INSTALL_SKIP_ARM64").as_deref()
+                        != Some(std::ffi::OsStr::new("1"))
                     && !crate::ambrosia::is_kept()
                 {
                     println!(
@@ -3092,6 +3101,9 @@ pub fn describe(vm: &Vm, host: Host, paused: Option<&runtime::Paused>) -> Vec<(S
     add("state", runtime::state_line(vm, runtime::pid(vm), paused));
     add("kind", c.profile.describe(host).into());
     add("directory", paths::tilde(&vm.dir));
+    if inspect_only() {
+        add("qmp socket", vm.qmp_socket().display().to_string());
+    }
     add("cpus", create::cpus_line(c, create::host_cpus()));
     add("memory", format_mib(c.memory_mib));
     // A disk in the VM's directory by its file name: the directory is the line above.
