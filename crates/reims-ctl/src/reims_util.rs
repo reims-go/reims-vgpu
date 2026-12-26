@@ -383,7 +383,7 @@ pub fn opencore(
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
     let args = opencore_args(mac, version, kexts, prev_lang);
-    make_opencore(image, &args, progress)
+    make_opencore(image, &args, None, progress)
 }
 
 /// The arguments that make a new Mac's image: [`opencore`]'s.
@@ -412,6 +412,7 @@ pub fn opencore_as(
     show_picker: bool,
     kexts: &[String],
     prev_lang: &str,
+    preboot: Option<&Path>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
     let mut args = identity_args(id, prev_lang);
@@ -420,7 +421,7 @@ pub fn opencore_as(
         args.push("--show-picker".to_string());
     }
     args.extend(kexts.iter().cloned());
-    make_opencore(image, &args, progress)
+    make_opencore(image, &args, preboot, progress)
 }
 
 /// Makes an OpenCore image at `image` presenting the Mac `id`, with `OVMF_CODE.fd` and
@@ -436,7 +437,7 @@ pub fn opencore_presenting(
 ) -> Result<()> {
     let mut args = identity_args(id, prev_lang);
     args.extend(kexts.iter().cloned());
-    make_opencore(image, &args, progress)
+    make_opencore(image, &args, None, progress)
 }
 
 /// The arguments that make reims-util's image present the Mac `id`, in the installer's language
@@ -463,9 +464,17 @@ fn lang_args(args: &mut Vec<String>, prev_lang: &str) {
     }
 }
 
-fn make_opencore(image: &Path, args: &[String], progress: &mut dyn FnMut(&str)) -> Result<()> {
+fn make_opencore(
+    image: &Path,
+    args: &[String],
+    preboot: Option<&Path>,
+    progress: &mut dyn FnMut(&str),
+) -> Result<()> {
     let mut all: Vec<&OsStr> = vec!["opencore".as_ref(), "-o".as_ref(), image.as_os_str()];
     all.extend(args.iter().map(OsStr::new));
+    if let Some(dir) = preboot {
+        all.extend([OsStr::new("--preboot-input"), dir.as_os_str()]);
+    }
     let r = run(&all, progress)?;
     if let Ok(o) = serde_json::from_value::<OpencoreResult>(r) {
         progress(&format!(
