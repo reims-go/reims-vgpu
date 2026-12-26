@@ -12,7 +12,6 @@ use crate::core::runtime::MonoTime;
 use crate::core::surfaces::crop_within;
 
 use super::display::{Display, Error};
-use super::export::SurfaceExport;
 use super::readback::{ReadbackTimes, plane_extents};
 use super::surface::{Rect, Surface, SurfaceFormat, SurfaceReadBack};
 use super::wait::{self, Deadline};
@@ -30,7 +29,8 @@ pub struct Frame {
     pub(crate) coded_size: (u32, u32),
     pub(crate) full_range: bool,
     /// The deadline of the decode call that gave the frame, which its
-    /// waits and read back share (`super::wait`).
+    /// waits and read back share (`super::wait`), until its landing begins
+    /// ([`Frame::landing_begins`]).
     pub(crate) deadline: Deadline,
 }
 
@@ -102,13 +102,6 @@ impl Frame {
             height,
         };
         Ok(())
-    }
-
-    /// The frame's surface as dma-bufs, for another device to read its planes
-    /// (`super::export`): its pool's export of the surface, made at the surface's first ask.
-    /// It reads the decode only once [`Frame::sync`] returned.
-    pub fn export(&self) -> Result<Arc<SurfaceExport>, Error> {
-        self.surface.export()
     }
 
     /// The frame's surface as the Direct3D 12 texture it is, on Windows, for the plane draws to
@@ -198,6 +191,19 @@ impl Frame {
     /// has one deadline.
     pub fn deadline(&self) -> MonoTime {
         self.deadline.at(self.surface.display())
+    }
+
+    /// Gives the frame a deadline of its own, from the first wait after this: its landing begins
+    /// now, apart from the decode call that gave it, however long it waited for that.
+    pub fn landing_begins(&mut self) {
+        self.deadline = Deadline::default();
+    }
+
+    /// `body`, which may wait for the frames landed before this one, the time it takes none of
+    /// the frame's work's ([`Self::deadline`]).
+    pub fn leave_out(&self, body: impl FnOnce()) {
+        let clock = &**self.surface.display().runtime();
+        self.deadline.leave_out(clock, body);
     }
 
     /// Waits until the frame is decoded.
@@ -297,35 +303,11 @@ impl ReadBack<'_> {
         )
     }
 
-    /// [`ReadBack::copy_nv12_to`] or [`ReadBack::copy_p010_to`], by the
-    /// frame's depth, into planes of `y_rows` and `uv_rows` rows that may
-    /// be smaller than the frame: they take its top left, as much as fits.
-    /// A guest's format description may be smaller than its stream, and
-    /// the guest's buffers are the description's size.
-    pub fn copy_fitting_to(
-        &self,
-        (y, y_stride, y_rows): (&mut [u8], usize, usize),
-        (uv, uv_stride, uv_rows): (&mut [u8], usize, usize),
-    ) -> Result<(), Error> {
-        self.copy_into(
-            PlaneRows {
-                bytes: y,
-                bytes_per_row: y_stride,
-                rows: y_rows,
-                row_bytes: y_stride,
-            },
-            PlaneRows {
-                bytes: uv,
-                bytes_per_row: uv_stride,
-                rows: uv_rows,
-                row_bytes: uv_stride,
-            },
-        )
-    }
-
-    /// [`ReadBack::copy_fitting_to`] into planes whose rows hold `row_bytes` of the picture each,
-    /// which may be fewer than their `bytes_per_row`: what lies past them in a row (another
-    /// texture's bytes, inside a larger plane) is left as it was.
+    /// Copies the frame, cropped, into planes of its depth, as much of its top left as fits: a
+    /// guest's format description may be smaller than its stream, and the guest's buffers are the
+    /// description's size. The planes' rows hold `row_bytes` of the picture each, which may be
+    /// fewer than their `bytes_per_row`: what lies past them in a row (another texture's bytes,
+    /// inside a larger plane) is left as it was.
     pub fn copy_into(&self, y: PlaneRows<'_>, uv: PlaneRows<'_>) -> Result<(), Error> {
         self.copy_rows_into(y, uv, self.frame.rect.height)
             .map(|_| ())
@@ -532,6 +514,8 @@ impl Frame {
     /// [`Self::write_to_guest`], calling `decoded` once the frame's decode is done and the runs
     /// that write it are issued behind it, before they are waited for: from then on the write is
     /// the GPU's work alone. Not called where the decode failed, or the runs were not issued.
+    /// It may wait for the frames written before this one, whose runs the GPU makes first: the
+    /// time it takes is none of the frame's deadline ([`Self::leave_out`]).
     pub fn write_to_guest_telling(
         &self,
         target: &GuestTarget<'_>,
@@ -545,6 +529,7 @@ impl Frame {
             target.height().min(coded_height.saturating_sub(rect.y)),
         );
         wait::by(&self.deadline, || {
+            let decoded = &mut || self.leave_out(&mut *decoded);
             super::zero_copy::write(self, target, &writes.0, size, decoded)
         })
     }

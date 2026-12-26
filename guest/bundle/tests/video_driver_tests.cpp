@@ -4,16 +4,17 @@
  * (src/RgfxVideoChannel.hpp) that counts what the driver opens, closes, forgets and sends. It
  * checks that a context the driver deletes, by DeleteContexts or by a CreateContexts that fails
  * part way, takes its session with it, closed and out of the live sessions, that a decode the
- * driver cannot send fails its schedule, that an HEIF grid's HEVC tile lands at its place in its
- * canvas, cropped to the canvas, that no answer of the driver AppleGVA may divide by is 0 (an
- * alignment, a plane's size or pitch, a budget, a limit, a decoder's tile parameter), that a tile
- * parameter it cannot write whole is refused rather than answered unwritten, that each driver
- * AppleGVA makes keeps bitstream pools of its own, and that a context's schedule waits only for
- * its own context's, not for another's held in its work. Of the encoder: that H.264 encode is
- * listed and its contexts made only where the host encodes it, that its pixel pools are given and
- * freed by kind, and that a frame is sent with the settings AppleGVA's records give and its access
- * unit published in AppleGVA's ring as it is queried done, a failed one failing the next schedule,
- * and that an HEVC-with-alpha stream's colour layer is published with a VPS of two layers.
+ * driver cannot send fails its schedule, and so does a command it carries out nowhere, that an
+ * HEIF grid's HEVC tile lands at its place in its canvas, cropped to the canvas, that no answer of
+ * the driver AppleGVA may divide by is 0 (an alignment, a plane's size or pitch, a budget, a
+ * limit, a decoder's tile parameter), that a tile parameter it cannot write whole is refused
+ * rather than answered unwritten, that each driver AppleGVA makes keeps bitstream pools of its
+ * own, and that a context's schedule waits only for its own context's, not for another's held in
+ * its work. Of the encoder: that H.264 encode is listed and its contexts made only where the host
+ * encodes it, that its pixel pools are given and freed by kind, and that a frame is sent with the
+ * settings AppleGVA's records give and its access unit published in AppleGVA's ring as it is
+ * queried done, a failed one failing the next schedule, and that an HEVC-with-alpha stream's
+ * colour layer is published with a VPS of two layers.
  *
  * Exits 0 and prints a one-line summary when every check passes; aborts on the first failure.
  */
@@ -244,6 +245,9 @@ int g_work;
 // for since a check cleared the count.
 int g_verdict = 1;
 int g_waits;
+// Where every work is (tokenStatus), and the holds of works taken (retainToken) less those let go.
+int g_status = 1;
+int g_holds;
 // The stand-in's decodes run on the schedules' threads, so what they record is under g_sentLock;
 // a decode on the session g_holdOn waits there until g_holdOn is cleared, as the driver's work for
 // a picture waits for the host (its output's first textures), g_held saying it is waiting.
@@ -439,14 +443,23 @@ bool encodeResult(void *token, RgfxVideoEncodeResult *result, const uint8_t **by
 	return false;
 }
 
-int tokenStatus(void *) { return 1; }
+int tokenStatus(void *) { return g_status; }
 int waitToken(void *)
 {
 	g_waits++;
 	return g_verdict;
 }
-void *retainToken(void *token) { return token; }
-void releaseToken(void *) {}
+void *retainToken(void *token)
+{
+	std::lock_guard<std::mutex> hold(g_sentLock);
+	g_holds += token != nullptr;
+	return token;
+}
+void releaseToken(void *token)
+{
+	std::lock_guard<std::mutex> hold(g_sentLock);
+	g_holds -= token != nullptr;
+}
 
 } // namespace rgfx::video
 
@@ -550,9 +563,10 @@ FunctionInfo decodeH264()
 }
 
 // Makes the contexts of `n` decodes of `codec` (H.264's unless named), of `width` x `height`
-// coded samples (1280x720 unless named): CreateContexts' answer, the contexts in `contexts`.
+// coded samples (1280x720 unless named), into frames of `output`: CreateContexts' answer, the
+// contexts in `contexts`.
 uint64_t makeContexts(uint32_t n, std::vector<void *> &contexts, uint64_t codec = kCodecH264,
-                      uint32_t width = 1280, uint32_t height = 720)
+                      uint32_t width = 1280, uint32_t height = 720, uint32_t output = 'NV12')
 {
 	static std::vector<FunctionInfo> infos;
 	static std::vector<const FunctionInfo *> list;
@@ -560,6 +574,7 @@ uint64_t makeContexts(uint32_t n, std::vector<void *> &contexts, uint64_t codec 
 	f.sub_id = codec;
 	f.width = width;
 	f.height = height;
+	f.output.fourcc = output;
 	infos.assign(n, f);
 	list.clear();
 	for (const FunctionInfo &f : infos)
@@ -639,6 +654,36 @@ void checkDecodeSizeAtCreate()
 		CHECK(contexts[0] == nullptr && contexts[1] == nullptr, "an %s context handed back",
 		      codec.name);
 	}
+}
+
+// An HEVC decode into 10-bit frames is refused at its create where the host's decode caps leave its
+// size out, both sides odd multiples of 16 once rounded up: VideoToolbox then decodes the stream in
+// software, where a picture refused at its schedule would end it in black. One into 8-bit frames,
+// one of another size, and any on a host that flags nothing, as an older one, is made.
+void checkMain10SizeAtCreate()
+{
+	const struct {
+		uint32_t width, height;
+		bool even;
+	} sizes[] = {{720, 400, false}, {432, 240, false}, {426, 240, false}, {1296, 720, false},
+	             {720, 480, true},  {1280, 720, true}, {1920, 1080, true}};
+	for (const uint32_t flags : {0u, (uint32_t)RGFX_VIDEO_DECODE_CAP_MAIN10_EVEN_SIDE})
+		for (const uint32_t output : {(uint32_t)'x420', (uint32_t)'xf20', (uint32_t)'NV12'})
+			for (const auto &z : sizes) {
+				g_decodeCaps.flags = flags;
+				const bool taken = !flags || output == 'NV12' || z.even;
+				g_opened.clear();
+				std::vector<void *> contexts;
+				CHECK(makeContexts(1, contexts, kCodecHevc, z.width, z.height, output) ==
+				          (taken ? kOk : kUnsupported),
+				      "an HEVC create of %ux%u into %x, flags %u", z.width, z.height, output, flags);
+				CHECK(g_opened.size() == (taken ? 1u : 0u), "%zu sessions opened", g_opened.size());
+				if (contexts[0]) {
+					ContextDelete del = {1, 0, &contexts[0]};
+					CHECK(call(kDeleteContexts, &del) == kOk, "DeleteContexts");
+				}
+			}
+	g_decodeCaps = {};
 }
 
 // DeleteContexts closes each context's session, which a later FreePixelBufferPool no longer
@@ -987,6 +1032,24 @@ void checkHostBounds()
 	sps.pic_width_in_luma_samples = 1280;
 	sps.pic_height_in_luma_samples = 720;
 
+	// Main 10 where both sides, rounded up to 16, are odd multiples of 16, on a host that flags
+	// it: at 10 bits alone, and with no flag, as from an older host, every size.
+	for (const uint32_t flags : {0u, (uint32_t)RGFX_VIDEO_DECODE_CAP_MAIN10_EVEN_SIDE})
+		for (const uint32_t deep : {0u, 2u})
+			for (const Size &z : {Size{720, 400, false}, Size{1296, 720, false}, Size{426, 240, false},
+			                      Size{720, 480, true}, Size{1280, 720, true}, Size{1920, 1080, true}}) {
+				g_decodeCaps.flags = flags;
+				sps.bit_depth_luma_minus8 = sps.bit_depth_chroma_minus8 = deep;
+				sps.pic_width_in_luma_samples = z.width;
+				sps.pic_height_in_luma_samples = z.height;
+				CHECK(sends(sps, pps) == (z.sent || !deep || !flags), "a %ux%u picture of %u bits, flags %u",
+				      z.width, z.height, 8 + deep, flags);
+			}
+	g_decodeCaps = {};
+	sps.bit_depth_luma_minus8 = sps.bit_depth_chroma_minus8 = 0;
+	sps.pic_width_in_luma_samples = 1280;
+	sps.pic_height_in_luma_samples = 720;
+
 	// Tile columns of 64, 64, 1088 and 64 samples; and of 128, 192, 640 and 320.
 	pps.tiles_enabled_flag = 1;
 	pps.num_tile_columns_minus1 = 3;
@@ -1085,6 +1148,58 @@ void checkHostVerdict()
 
 	ContextDelete del = {1, 0, &contexts[0]};
 	CHECK(call(kDeleteContexts, &del) == kOk, "DeleteContexts");
+	CHECK(callOn(g_driver, kFreeBitstreamBufferPool, (const void *)0) == kOk,
+	      "FreeBitstreamBufferPool");
+	CFRelease(surface);
+}
+
+// A picture carries its parameter sets where they changed, and the next one carries them again
+// where its work failed, as a command buffer that failed may have reached no ring: not while the
+// work still runs, and no more once it is done. A context's end lets go of the work it asks.
+void checkSetsOfAFailedWork()
+{
+	g_opened.clear();
+	std::vector<void *> contexts;
+	CHECK(makeContexts(1, contexts, kCodecHevc) == kOk, "a create of one HEVC decode");
+	const uint64_t bitstream = allocate(g_driver, 0, 0x10000);
+	CHECK(bitstream != 0, "the bitstream pool refused");
+	std::memset((void *)bitstream, 0x5a, 0x100);
+	IOSurfaceRef surface = canvas(1280, 720);
+	static rgfx::video::h265::Sps sps;
+	static rgfx::video::h265::Pps pps;
+	sps = {};
+	pps = {};
+	sps.chroma_format_idc = 1;
+	sps.log2_diff_max_min_luma_coding_block_size = 3; // CTBs of 64
+	sps.pic_width_in_luma_samples = 1280;
+	sps.pic_height_in_luma_samples = 720;
+	const std::vector<uint8_t> sets = setsOf(sps, pps);
+	// Whether the next picture carries the sets, the works before it at `status`.
+	auto carries = [&](int status) {
+		g_status = status;
+		g_sent.clear();
+		CHECK(scheduleHevc(contexts[0], HevcPicture(surface, sps, pps, 0, 0, 0x100)) == kOk,
+		      "a picture not scheduled");
+		CHECK(g_sent.size() == 1, "%zu decodes sent", g_sent.size());
+		CHECK(g_sent[0].sets.empty() || g_sent[0].sets == sets, "sets of %zu bytes",
+		      g_sent[0].sets.size());
+		return !g_sent[0].sets.empty();
+	};
+	CHECK(carries(1), "the first picture carried no sets");
+	CHECK(!carries(0), "the sets sent again while their picture runs");
+	CHECK(carries(-1), "the sets of a failed picture not sent again");
+	CHECK(carries(-1), "the sets of a second failed picture not sent again");
+	CHECK(!carries(1), "the sets sent again once their picture was done");
+	CHECK(!carries(-1), "the sets sent again for a failed picture that carried none");
+	ContextDelete del = {1, 0, &contexts[0]};
+	CHECK(call(kDeleteContexts, &del) == kOk, "DeleteContexts");
+
+	CHECK(makeContexts(1, contexts, kCodecHevc) == kOk, "a second create");
+	CHECK(carries(1), "the first picture of a second context carried no sets");
+	const int before = g_holds;
+	del = {1, 0, &contexts[0]};
+	CHECK(call(kDeleteContexts, &del) == kOk, "DeleteContexts");
+	CHECK(g_holds == before - 1, "%d holds let go at the context's end", before - g_holds);
 	CHECK(callOn(g_driver, kFreeBitstreamBufferPool, (const void *)0) == kOk,
 	      "FreeBitstreamBufferPool");
 	CFRelease(surface);
@@ -1710,27 +1825,38 @@ int listedChild(char **argv)
 	if (listed(kFunctionEncode, kEncodeHevc) != wantHevc ||
 	    listed(kFunctionProcess, kProcessFrameStatistics) != wantHevc)
 		return 3;
-	// The low-latency pair: on an x86-64 guest of macOS 26 or later (Darwin 25), where the host
+	// The low-latency pair: on an x86-64 guest of macOS 12 or later (Darwin 21), where the host
 	// encodes H.264 at a constant QP with guest-chosen references.
 	bool split = false;
 #if defined(__x86_64__)
-	split = g_darwin >= 25 && g_hostEncodes && (g_encodeRates & (1u << RGFX_VIDEO_RATE_CQP)) &&
-	        (g_encodeFlags & RGFX_VIDEO_ENCODE_CAP_INTERACTIVE);
+	split = g_darwin >= 21 && g_hostEncodes && (g_encodeFlags & RGFX_VIDEO_ENCODE_CAP_INTERACTIVE) &&
+	        (g_encodeRates & (1u << RGFX_VIDEO_RATE_CQP));
 #endif
 	if (listed(kFunctionEncode, 0x40) != split || listed(kFunctionEncode, 0x80) != split ||
 	    listed(kFunctionProcess, 0x800) != split)
 		return 4;
+	// The frame processing beside the pair is never listed from NV12: the driver carries none out,
+	// and VideoToolbox would hand it its copies and scales from '420v' to '420v'.
+	const CapabilityBlock *b = capabilities();
+	for (uint32_t f = 0; f < b->function_count; f++) {
+		const Function &fn = *b->functions[f];
+		if (fn.function_id != kFunctionProcess || fn.sub_id != 0x800)
+			continue;
+		for (uint32_t i = 0; i < fn.input_count; i++)
+			if (fn.inputs[i].fourcc == 'NV12')
+				return 5;
+	}
 	return listed(kFunctionEncode, kEncodeH264) == std::atoi(argv[4]) ? 0 : 1;
 }
 
 // The capability block lists H.264 encode (function 0x20, sub-ID 0x800, NV12 in and a bitstream
 // out) where the host has an H.264 encoder with a rate control, and HEVC encode (sub-ID 0x1000),
 // with the frame statistics the HEVC encoder plug-in looks up beside it (function 2, sub-ID
-// 0x1000), where the host has an HEVC encoder of Main from NV12 and Main 10 from P010 with a
+// 0x1000), where the host has an HEVC encoder of Main from NV12, with Main 10 or without, with a
 // constant QP, at which the driver codes the plug-in's frames, that codes a frame in place of the
 // last; a host with no encoder, or one it lists with no rate control, lists neither, and one with
-// no constant QP, of one of the two profiles alone, or that codes no frame in place, lists no HEVC
-// encode, and H.264 encode as before. The rest of the checks run on a host
+// no constant QP, of Main 10 alone, or that codes no frame in place, lists no HEVC encode, and
+// H.264 encode as before. The rest of the checks run on a host
 // that encodes, so every answer of the block with the encoders listed is one AppleGVA may divide
 // by (checkNoZeroAnswers).
 void checkEncodeListedApart()
@@ -1744,12 +1870,12 @@ void checkEncodeListedApart()
 	              RGFX_VIDEO_HEVC_MAIN, RGFX_VIDEO_ENCODE_CAP_INTERACTIVE);
 	checkListedOn(true, 1u << RGFX_VIDEO_RATE_VBR, 1, 0, "interactive H.264 without CQP",
 	              RGFX_VIDEO_HEVC_MAIN, RGFX_VIDEO_ENCODE_CAP_INTERACTIVE);
-	// The low-latency pair is keyed by the guest's release, Darwin 25 (macOS 26) on, never by a
-	// build: listed on 25 and 26 (x86-64), not on 24.
-	for (int darwin : {24, 25, 26})
+	// The low-latency pair is keyed by the guest's release, Darwin 21 (macOS 12) on, never by a
+	// build: listed on 21 to 25 (x86-64), not on 20.
+	for (int darwin : {20, 21, 22, 23, 24, 25})
 		checkListedOn(true, 1u << RGFX_VIDEO_RATE_CQP, 1, 0, "interactive H.264 by release",
 		              RGFX_VIDEO_HEVC_MAIN, RGFX_VIDEO_ENCODE_CAP_INTERACTIVE, darwin);
-	checkListedOn(true, 1u << RGFX_VIDEO_RATE_CQP, 1, 0, "HEVC encode listed of Main alone",
+	checkListedOn(true, 1u << RGFX_VIDEO_RATE_CQP, 1, 1, "HEVC encode not listed of Main alone",
 	              RGFX_VIDEO_HEVC_MAIN);
 	checkListedOn(true, 1u << RGFX_VIDEO_RATE_CQP, 1, 0, "HEVC encode listed of Main 10 alone",
 	              RGFX_VIDEO_HEVC_MAIN_10);
@@ -1775,6 +1901,41 @@ void checkEncodeListed()
 	}
 }
 
+// A command the driver carries out nowhere (of a function it has no work for, whether it lists it
+// or not, a pipeline that leads to no decode, or none at all) fails its schedule and sends nothing,
+// alone or behind a decode that was sent: answered done, its caller would take a surface nothing
+// was written into for its result, as VideoToolbox's copies from '420v' to '420v' came out empty.
+void checkCommandNotCarriedOut()
+{
+	const struct {
+		uint32_t function;
+		uint64_t sub;
+		const char *what;
+	} kinds[] = {{kFunctionProcess, 0x10, "a frame processing"},
+	             {kFunctionProcess, kProcessFrameStatistics, "frame statistics"},
+	             {0x10, 1, "a frame transfer with no decode"},
+	             {0x80, 1, "a pipeline that leads nowhere"},
+	             {0x77, 0x77, "a function no one has"}};
+	for (const auto &k : kinds) {
+		Command c = {};
+		c.function_id = k.function;
+		c.sub_id = k.sub;
+		const Command *list[1] = {&c};
+		void *tokens[1] = {};
+		CommandList cl = {1, 0, list};
+		TokenList tl = {1, 0, tokens};
+		const size_t sent = g_sent.size();
+		CHECK(call(kSchedule, &cl, &tl) == kNotSent, "%s answered done", k.what);
+		CHECK(tokens[0] != nullptr, "%s: no token for the command", k.what);
+		CHECK(g_sent.size() == sent, "%s sent a decode", k.what);
+	}
+	const Command *none[1] = {};
+	void *tokens[1] = {};
+	CommandList cl = {1, 0, none};
+	TokenList tl = {1, 0, tokens};
+	CHECK(call(kSchedule, &cl, &tl) == kNotSent, "no command answered done");
+}
+
 // The stand-in host's rate controls where a check does not change them.
 constexpr uint32_t kCqpVbr = 1u << RGFX_VIDEO_RATE_CQP | 1u << RGFX_VIDEO_RATE_VBR;
 
@@ -1798,7 +1959,7 @@ uint64_t makeEncode(void **context, uint32_t width, uint32_t height, uint64_t su
 
 // An H.264 or HEVC encode context opens an encode session on the host where the host encodes its
 // size; one of a size past the host's, one on a host with no encoder, and an HEVC encode on a host
-// whose encoder has no constant QP, encodes Main alone, or codes no frame in place, are refused at
+// whose encoder has no constant QP, encodes Main 10 alone, or codes no frame in place, are refused
 // their create, with no session left open, so VideoToolbox takes its software encoder where the
 // app allows it; an H.264 encode on that last host opens as before.
 void checkEncodeCreate()
@@ -1843,9 +2004,16 @@ void checkEncodeCreate()
 	g_hevcEncodeProfiles = RGFX_VIDEO_HEVC_MAIN;
 	g_opened.clear();
 	void *mainOnly = nullptr;
-	CHECK(makeEncode(&mainOnly, 640, 480, kEncodeHevc) == kUnsupported && !mainOnly &&
+	CHECK(makeEncode(&mainOnly, 640, 480, kEncodeHevc) == kOk && mainOnly && g_opened.size() == 1,
+	      "an HEVC encode on a host of Main alone refused");
+	ContextDelete delMain = {1, 0, &mainOnly};
+	CHECK(call(kDeleteContexts, &delMain) == kOk, "DeleteContexts");
+	g_hevcEncodeProfiles = RGFX_VIDEO_HEVC_MAIN_10;
+	g_opened.clear();
+	void *main10Only = nullptr;
+	CHECK(makeEncode(&main10Only, 640, 480, kEncodeHevc) == kUnsupported && !main10Only &&
 	          g_opened.empty(),
-	      "an HEVC encode on a host of Main alone not refused");
+	      "an HEVC encode on a host of Main 10 alone not refused");
 	g_hevcEncodeProfiles = RGFX_VIDEO_HEVC_MAIN | RGFX_VIDEO_HEVC_MAIN_10;
 	g_encodeFlags = 0;
 	void *notInPlace = nullptr;
@@ -2640,6 +2808,13 @@ void checkHevcEncodeFrames()
 	CHECK(scheduleHevcEncode(context, refused, &token) == kNotSent &&
 	          g_encodes.size() == sentBefore,
 	      "a BGRA frame sent");
+	// Nor is a 10-bit one to a host of Main alone, whose plug-in asks for none.
+	g_hevcEncodeProfiles = RGFX_VIDEO_HEVC_MAIN;
+	HevcEncode tooDeep(deep, 1, 31, 9);
+	CHECK(scheduleHevcEncode(context, tooDeep, &token) == kNotSent &&
+	          g_encodes.size() == sentBefore,
+	      "a 10-bit frame sent to a host of Main alone");
+	g_hevcEncodeProfiles = RGFX_VIDEO_HEVC_MAIN | RGFX_VIDEO_HEVC_MAIN_10;
 	ContextDelete del = {1, 0, &context};
 	CHECK(call(kDeleteContexts, &del) == kOk, "DeleteContexts");
 	CHECK(callOn(g_driver, kFreeBitstreamBufferPool, (const void *)0) == kOk,
@@ -2958,11 +3133,14 @@ int main(int argc, char **argv)
 	RUN(checkPoolsPerDriver);
 	RUN(checkFailedCreate);
 	RUN(checkDecodeSizeAtCreate);
+	RUN(checkMain10SizeAtCreate);
 	RUN(checkDelete);
 	RUN(checkUnsentDecode);
+	RUN(checkCommandNotCarriedOut);
 	RUN(checkTileLanding);
 	RUN(checkHostBounds);
 	RUN(checkHostVerdict);
+	RUN(checkSetsOfAFailedWork);
 	RUN(checkContextsScheduleApart);
 	RUN(checkFrameDescriptions);
 	RUN(checkH264SpsLayouts);

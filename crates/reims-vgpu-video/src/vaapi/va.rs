@@ -23,8 +23,9 @@ mod d3d12;
 #[cfg(windows)]
 mod decode_queue;
 mod display;
+#[cfg(unix)]
+mod dma_buf;
 mod encoder;
-mod export;
 #[cfg(unix)]
 mod fence;
 mod ffi;
@@ -39,21 +40,21 @@ mod hevc;
 mod host_memory;
 mod image;
 mod import_check;
+mod learned;
 mod libva;
 #[cfg(any(windows, test))]
 mod lifecycle;
+mod main10_check;
 mod readback;
 #[cfg(windows)]
 mod removed;
+mod session;
 #[cfg(test)]
 #[cfg(unix)]
 mod spin;
 mod surface;
 mod target;
 mod target_check;
-#[cfg(test)]
-#[cfg(unix)]
-pub(crate) mod target_probe;
 #[cfg(test)]
 mod teardown;
 mod vp9;
@@ -71,24 +72,26 @@ pub use caps::{
 #[cfg(windows)]
 pub use d3d11::{DrawError, PlaneDraw, PlaneTargets, Waited, WaitedOn};
 #[cfg(windows)]
-pub use d3d12::SharedTexture;
+pub use d3d12::{SharedTexture, adapter_driver};
 #[cfg(windows)]
 pub use display::DecoderCache;
 pub use display::{Display, Error};
 pub use encoder::{
-    EncoderCapabilities, EncoderSupport, Feature, HevcBlockSizes, HevcFeatures, InputLayout,
-    InputSurface, QualityLevel, UploadMethod, VideoEncoder, encoder_support,
+    EncoderCapabilities, EncoderSupport, Feature, HEVC_TRIAL, HevcBlockSizes, HevcFeatures,
+    InputLayout, QualityLevel, VideoEncoder, encoder_support, hevc_to_try, hevc_trial,
 };
-pub use export::{ExportedPlane, SurfaceExport};
 pub use frame::{Frame, FrameHold, GuestWrites, PlaneRows, ReadBack};
 pub use h264::{H264_MAX_MACROBLOCKS, H264Decoder, decoder_profiles as h264_decoder_profiles};
 pub use hevc::{HevcDecoder, main_decoder as hevc_main_decoder, range_extensions_decoders};
 pub use import_check::{ImportWrite, ImportWrites};
 pub use libva::LoadError;
-pub use readback::{ReadbackTimes, ReadbackWay, read_back_by};
+pub use readback::ReadbackTimes;
 #[cfg(windows)]
 pub use removed::removed_reasons;
+pub use session::SPARE_FRAMES;
 pub use target::{Target, TargetFor, TargetFormat, TargetPlane, TargetShape, TargetTiling};
+#[cfg(all(unix, feature = "testkit"))]
+pub use target_check::Laid as TargetMemory;
 pub use target_check::{ALIGNMENT as TARGET_ALIGNMENT, TargetChecks, TargetCodec};
 pub use vp9::{Vp9Decoder, vp9_decoder};
 pub use zero_copy::PackedTarget;

@@ -6,15 +6,13 @@
 #import "RgfxBuffer.h"
 #import "RgfxCommandObjects.h"
 #import "RgfxIOSurface.h"
+#import "RgfxInterop.h"
 #import "RgfxMetalDevice.h"
 
-#if defined(__x86_64__)
 #include <sys/sysctl.h>
 
-#include <cstdlib>
-#endif
-
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -22,6 +20,7 @@
 
 #include "RgfxSerializer.hpp"
 #include "RgfxVideoChannel.hpp"
+#include "RgfxVideoStatus.hpp"
 
 namespace {
 
@@ -85,10 +84,7 @@ struct EncodeOutputs {
 @end
 
 @implementation RgfxVideoEncodeWork
-- (MTLCommandBufferStatus)status
-{
-	return _commandBuffer.status;
-}
+RGFX_ANSWERS(MTLCommandBufferStatus, status, _commandBuffer.status)
 
 - (void)waitUntilCompleted
 {
@@ -137,11 +133,11 @@ struct rgfx::video::Session {
 	Bitstream bitstreams[kBitstreams];
 	size_t nextBitstream = 0;
 	// An encode session's: the textures over each source surface's two planes, by IOSurfaceID,
-	// the settings it last sent the host (none before its first encode), and its free output
-	// buffers.
+	// the settings it last sent the host, with the command buffer that carried them until it has
+	// completed or its failure has them sent again, and its free output buffers.
 	std::unordered_map<uint64_t, Output> sources;
-	bool settingsSent = false;
-	RgfxVideoEncodeSettings sentSettings = {};
+	SentSettings sentSettings;
+	id<MTLCommandBuffer> settingsWork;
 	std::shared_ptr<EncodeOutputs> encodeOutputs = std::make_shared<EncodeOutputs>();
 };
 
@@ -158,7 +154,6 @@ const RgfxVideoCodecCaps *rgfx::video::hostCodec(uint32_t codec, uint32_t direct
 	return nullptr;
 }
 
-#if defined(__x86_64__)
 int rgfx::video::darwinRelease()
 {
 	static const int release = [] {
@@ -168,7 +163,6 @@ int rgfx::video::darwinRelease()
 	}();
 	return release;
 }
-#endif
 
 RgfxVideoDecodeCaps rgfx::video::decodeCaps(uint32_t codec)
 {
@@ -559,8 +553,12 @@ void *rgfx::video::encode(Session *session, const Encode &encode)
 		std::lock_guard<std::mutex> hold(session->lock);
 		if (!sourceTextures(session, encode.source, encode.settings, &luma, &chroma))
 			return nullptr;
-		send = !session->settingsSent ||
-		       memcmp(&session->sentSettings, &encode.settings, sizeof encode.settings) != 0;
+		const int carrier = session->settingsWork == nil
+		                        ? 1
+		                        : tokenStatus((__bridge void *)session->settingsWork);
+		if (carrier != 0)
+			session->settingsWork = nil;
+		send = session->sentSettings.carries(encode.settings, carrier);
 	}
 	// The access unit from the buffer's first byte, its result after it, at a multiple of 8.
 	const uint64_t resultOffset = (encode.capacity + 7) & ~7ull;
@@ -594,8 +592,10 @@ void *rgfx::video::encode(Session *session, const Encode &encode)
 	{
 		std::lock_guard<std::mutex> hold(session->lock);
 		session->last = cb;
-		session->settingsSent = true;
-		session->sentSettings = encode.settings;
+		if (send) {
+			session->sentSettings.sent(encode.settings);
+			session->settingsWork = cb;
+		}
 	}
 	return (void *)CFBridgingRetain(work);
 }

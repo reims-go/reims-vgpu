@@ -1,7 +1,7 @@
 use super::figures::{self, MS, PREEMPT_NS, Spread, Verdict};
 use super::guest::{self, Heard, Reader};
 use super::monitor::{self, Kind};
-use super::{mgmt, peers, product};
+use super::{mgmt, mouse, peers, product};
 use crate::hci;
 use crate::virt::Virt;
 
@@ -10,7 +10,7 @@ use crate::virt::Virt;
 /// so the arbiter as shipped and the C library are built without it.
 #[test]
 fn testkit_stays_out_of_the_product() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
     let own = read(&dir.join("Cargo.toml"));
     let shipped = read(&dir.join("src/bin/reims-vgpu-bt-arbiter.rs"));
@@ -421,6 +421,34 @@ fn the_radio_answers_the_kernel_and_records_the_rest() {
     }
     assert!(!r.peer_sends(0x0040, &peers::report(0)));
     assert_eq!(r.held_on(0x0040), 0);
+}
+
+/// What a virtual machine's scan finds says what it is: the keyboard's advertisement fits a
+/// legacy PDU's 31 bytes, each structure whole, and ends in its name; the headset answers
+/// inquiries, takes a pairing and gives its name.
+#[test]
+fn the_named_peers_say_their_names() {
+    let (le, classic) = peers::named();
+    let [keyboard, moving] = le.as_slice() else {
+        panic!("two LE peers");
+    };
+    assert!(moving.advertising && moving.connectable && moving.keyed);
+    assert!(moving.data.len() <= 31 && moving.data.ends_with(mouse::NAME));
+    assert!(keyboard.advertising && keyboard.connectable);
+    assert!(keyboard.data.len() <= 31, "{} bytes", keyboard.data.len());
+    let (mut rest, mut kinds) = (keyboard.data.as_slice(), vec![]);
+    while let Some((&len, after)) = rest.split_first() {
+        let (structure, next) = after.split_at(usize::from(len));
+        kinds.push((structure[0], structure[1..].to_vec()));
+        rest = next;
+    }
+    assert_eq!(kinds.len(), 4);
+    assert_eq!(kinds[3], (0x09, peers::KEYBOARD_NAME.to_vec()));
+    let [headset] = classic.as_slice() else {
+        panic!("one classic peer");
+    };
+    assert!(headset.discoverable && headset.pairable && headset.connectable);
+    assert_eq!(headset.eir()[2..18], *peers::HEADSET_NAME);
 }
 
 /// A tier-1 controller keeps its answers: the kernel's commands stay Unknown there, unrecorded.

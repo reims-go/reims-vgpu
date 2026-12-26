@@ -1,12 +1,12 @@
 //! The build's version, which reims-ctl's build script (`build.rs`) gives `reims-ctl --version`
-//! (`REIMS_CTL_VERSION`), before the build stamp (`build_stamp.rs`), and reims-restore's, which
-//! includes this file alone, gives `reims-restore --version` (`REIMS_RESTORE_VERSION`); the crate
-//! compiles this module for its tests alone. A commit's version is its committer date in UTC and
-//! the first 7 characters of its hash, `2026-12-05.c5bc54c`: a property of the commit, so every
-//! build of one commit has the same. The release workflow (`.github/workflows/release.yml`) gives
+//! (`REIMS_CTL_VERSION`), before the build stamp (`build_stamp.rs`); the crate
+//! compiles this module for its tests, and to know a release's version (release.rs). A commit's
+//! version is its committer date in UTC and the first 7 characters of its hash,
+//! `2026-12-05.c5bc54c`: a property of the commit, so every build of one commit has the same. The release workflow (`.github/workflows/release.yml`) gives
 //! it in [`VERSION_VAR`]; a build given none reads it from git, and one outside a checkout is
-//! [`UNVERSIONED`]. Each build script reads it again where the checkout's HEAD moves
-//! ([`git_files`]) or the build is given another. A diagnostic: nothing decides on it.
+//! [`UNVERSIONED`]. The build script reads it again where the checkout's HEAD moves
+//! ([`git_files`]) or the build is given another. An update of
+//! a prebuilt release decides on it (release.rs); nothing else does.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -94,7 +94,7 @@ fn is_hex(c: u8) -> bool {
 
 /// The date, (year, month, day), of the day `days` after 1970-01-01 in the proleptic Gregorian
 /// calendar (Howard Hinnant's `civil_from_days`).
-fn civil_date(days: i64) -> (i64, i64, i64) {
+pub fn civil_date(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

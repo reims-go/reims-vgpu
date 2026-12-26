@@ -36,6 +36,27 @@
 //   r_rog_texture  v_buffers and f_rog_texture, which writes a texture in a raster order group
 //   c_atomic_texture  a texture of 64-bit atomics (its library, LIB, is
 //                tools/oracle/oracle_reflection_31.metal's)
+//   c_void       a kernel's device and constant buffers of no pointee type (void)
+//   c_ab_void    the same, as an argument buffer's members
+//   c_void_array, c_void_system
+//                kernels of the Mac's own Metal Performance Shaders: ndArrayIdentity, whose buffers
+//                are an array of device void * of a function constant's length, which Metal's public
+//                language does not declare, and NDArrayVectorMatrixMultiply_1_4, of void buffers.
+//                LIB is the system's own library, read where it lies and kept nowhere
+//                (MetalPerformanceShaders.framework/Frameworks/MPSNDArray.framework/Resources/
+//                default.metallib); a Mac whose library has no such kernel, or makes no pipeline of
+//                it, says so and skips the case
+//   c_ab_render_commands, c_ab_compute_commands
+//                an argument buffer's command buffer and its render or compute pipeline state
+//   c_width      thread_execution_width and threads_per_simdgroup of a Metal 2.4 kernel (its LIB is
+//                tools/oracle/oracle_reflection_24.metal's)
+//   c_ab_depth   an argument buffer's depth/stencil state (its LIB is
+//                tools/oracle/oracle_bundle_ds.metal's)
+//   s_...        the functions of tests/program_scope.metal (its LIB), which read bindings their
+//                program names at its own scope: each kernel's pipeline, gated ones with the constant
+//                true and false, vertex and fragment functions', and each function's own reflection
+//                (-[_MTLFunction reflectionWithOptions:]); all of them as CASE program_scope
+//   annotations  each function of tests/annotations.metal (its LIB): its own reflection
 //   r_fetch      v_buffers and f_fetch, which reads its colour attachments (framebuffer fetch)
 //   r_fetch_group  v_buffers and f_fetch_group, which reads colour attachment 0 in raster order
 //                group 0
@@ -249,6 +270,47 @@ void computeCase(const char *name, const Fn &kernel, MTLStageInputOutputDescript
 	}
 }
 
+// computeCase of kernel `kernel` of a library of the system's (LIB). What its function constants
+// mean is not ours to know: they all take one value, then, but for the ones that say they are a size,
+// which take 2, a single bit each, and the first values that make a pipeline are the case's.
+void systemCase(const char *name, const char *kernel)
+{
+	id<MTLFunction> f = [L newFunctionWithName:@(kernel)];
+	if (f == nil) {
+		printf("%s: skipped: this library has no kernel %s\n", name, kernel);
+		return;
+	}
+	NSString *refusal = nil;
+	for (int attempt = 0; attempt < 36; attempt++) {
+		const bool sized = attempt >= 4;
+		const uint32_t all = sized ? 1u << (attempt - 4) : (const uint32_t[]){2, 1, 0, 4}[attempt];
+		Fn fn{kernel, {}};
+		std::string said;
+		for (MTLFunctionConstant *c in f.functionConstantsDictionary.allValues) {
+			const uint32_t value = sized && [c.name containsString:@"Size"] ? 2 : all;
+			RgfxFunctionConstant k = constant(static_cast<uint32_t>(c.index), c.type, static_cast<int32_t>(value));
+			if (c.type == MTLDataTypeFloat) {
+				const float number = static_cast<float>(value);
+				memcpy(k.value, &number, sizeof(number));
+			}
+			said += " " + std::string(c.name.UTF8String) + "(" + std::to_string(c.index) + ", type " +
+			        std::to_string(c.type) + ")=" + std::to_string(value);
+			fn.values.push_back(k);
+		}
+		id<MTLFunction> made = metalFunction(fn);
+		NSError *error = nil;
+		if (made == nil || [D newComputePipelineStateWithFunction:made error:&error] == nil) {
+			if (refusal == nil)
+				refusal = error.localizedDescription ?: @"no function of the constants";
+			continue;
+		}
+		printf("%s: %s with%s\n", name, kernel, said.c_str());
+		computeCase(name, fn, nil, false);
+		return;
+	}
+	printf("%s: skipped: no pipeline of %s with the constants tried: %s\n", name, kernel, refusal.UTF8String);
+}
+
 void renderCase(const char *name, const Fn &vertex, const Fn *fragment, MTLVertexDescriptor *vd,
                 MTLPixelFormat format0, MTLPixelFormat format1)
 {
@@ -280,6 +342,49 @@ void renderCase(const char *name, const Fn &vertex, const Fn *fragment, MTLVerte
 			ours = RgfxRenderPipelineReflectionMake(&v, fragment ? &f : nullptr, nullptr, nullptr, &why);
 		compare(name, opts, metal, ours, why);
 	}
+}
+
+// The reflection of a function by itself, by the SPI reflectionWithOptions: of Metal's functions.
+void functionCase(const char *name, const Fn &fn)
+{
+	id<MTLFunction> f = metalFunction(fn);
+	const SEL ask = NSSelectorFromString(@"reflectionWithOptions:");
+	if (f == nil || ![(id)f respondsToSelector:ask]) {
+		printf("%s: skipped: no function, or none that answers its reflection\n", name);
+		return;
+	}
+	id metal = reinterpret_cast<id (*)(id, SEL, NSUInteger)>(objc_msgSend)(f, ask, 3);
+	NSString *why = nil;
+	RgfxStageReflection s;
+	id ours = stageOf(fn, @"stageInBuffer", {}, s, &why) ? RgfxFunctionReflectionMake(s, &why) : nil;
+	compare(name, 3, metal, ours, why);
+}
+
+void meshCase(const char *name, const Fn &object, const Fn &mesh, const Fn &fragment);
+
+void programScopeCases()
+{
+	const std::vector<RgfxFunctionConstant> kOn = {constant(0, MTLDataTypeBool, 1)},
+	                                        kOff = {constant(0, MTLDataTypeBool, 0)};
+	std::vector<std::pair<std::string, Fn>> kernels;
+	for (const char *k : {"writes_texture", "writes_through_a_call", "writes_words", "writes_held", "reads_only",
+	                      "none_of_them", "reads_every_kind", "reads_beside_its_own"})
+		kernels.push_back({k, Fn{k, {}}});
+	for (const char *k : {"writes_behind_a_constant", "calls_behind_a_constant"}) {
+		kernels.push_back({std::string(k) + "-on", Fn{k, kOn}});
+		kernels.push_back({std::string(k) + "-off", Fn{k, kOff}});
+	}
+	for (const auto &[name, fn] : kernels) {
+		computeCase(("s_" + name).c_str(), fn, nil, false);
+		functionCase(("s_function_" + name).c_str(), fn);
+	}
+	for (const char *f : {"writes_in_vertex", "corners", "shown_alone", "shown_beside", "hands_on", "meshes"})
+		functionCase((std::string("s_function_") + f).c_str(), Fn{f, {}});
+	const Fn corners{"corners", {}}, alone{"shown_alone", {}}, beside{"shown_beside", {}};
+	renderCase("s_alone", corners, &alone, nil, MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid);
+	renderCase("s_beside", corners, &beside, nil, MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid);
+	meshCase("s_mesh", Fn{"hands_on", {}}, Fn{"meshes", {}}, alone);
+	renderCase("s_vertex", Fn{"writes_in_vertex", {}}, nullptr, nil, MTLPixelFormatInvalid, MTLPixelFormatInvalid);
 }
 
 void meshCase(const char *name, const Fn &object, const Fn &mesh, const Fn &fragment)
@@ -431,7 +536,10 @@ int main(int argc, char **argv)
 		                {"c_ab_tables", "k_ab_tables"}, {"c_more_textures", "k_more_textures"},
 		                {"c_imageblock", "k_imageblock"}, {"c_deep_ab", "k_deep_ab"},
 		                {"c_imageblock_explicit", "k_imageblock_explicit"}, {"c_imageblock_late", "k_imageblock_late"},
-		                {"c_dispatch_groups", "k_dispatch_groups"}};
+		                {"c_dispatch_groups", "k_dispatch_groups"},
+		                {"c_void", "k_void"}, {"c_ab_void", "k_ab_void"},
+		                {"c_ab_render_commands", "k_ab_render_commands"},
+		                {"c_ab_compute_commands", "k_ab_compute_commands"}};
 		for (const auto &k : kKernels)
 			if (CASE(k.name))
 				computeCase(k.name, Fn{k.kernel, {}}, nil, false);
@@ -446,6 +554,19 @@ int main(int argc, char **argv)
 			computeCase("c_imageblock_off", Fn{"k_imageblock_if", {constant(6, MTLDataTypeBool, 0)}}, nil, false);
 		if (only != nullptr && strcmp(only, "c_atomic_texture") == 0)
 			computeCase("c_atomic_texture", Fn{"k_atomic_texture", {}}, nil, false);
+		if (only != nullptr && strcmp(only, "c_void_array") == 0)
+			systemCase("c_void_array", "ndArrayIdentity");
+		if (only != nullptr && strcmp(only, "c_void_system") == 0)
+			systemCase("c_void_system", "NDArrayVectorMatrixMultiply_1_4");
+		if (only != nullptr && strcmp(only, "program_scope") == 0)
+			programScopeCases();
+		if (only != nullptr && strcmp(only, "annotations") == 0)
+			for (NSString *f in L.functionNames)
+				functionCase(f.UTF8String, Fn{f.UTF8String, {}});
+		if (only != nullptr && strcmp(only, "c_width") == 0)
+			computeCase("c_width", Fn{"k_width", {}}, nil, false);
+		if (only != nullptr && strcmp(only, "c_ab_depth") == 0)
+			computeCase("c_ab_depth", Fn{"div_ds", {}}, nil, false);
 		const std::vector<RgfxFunctionConstant> on = {constant(0, MTLDataTypeBool, 1), constant(1, MTLDataTypeBool, 0),
 		                                              constant(2, MTLDataTypeInt, 5), constant(3, MTLDataTypeInt, 1)};
 		const std::vector<RgfxFunctionConstant> off = {constant(0, MTLDataTypeBool, 0), constant(1, MTLDataTypeBool, 0),

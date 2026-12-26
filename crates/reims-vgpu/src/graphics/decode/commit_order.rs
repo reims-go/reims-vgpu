@@ -40,6 +40,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use reims_vgpu_graphics::open_wait::OpenWait;
 use reims_vgpu_vulkan::core::sync::{Condvar, Mutex, MutexGuard};
 
 use super::surface_order::Marks;
@@ -242,7 +243,8 @@ pub(crate) struct Waited {
 
 /// Waits, with no lock of the decoder's held, until each queue of `after` has got as far as
 /// `until` through its seqno, where the buffer's own queue (`own`, its marks) has not ended and no
-/// reset of `cancel`'s is or was under way since the wait began.
+/// reset of `cancel`'s is or was under way since the wait began. One that stands is said in the
+/// log ([`OpenWait`]).
 pub(crate) fn wait(
     after: &[(Arc<Marks>, u64)],
     own: Option<&Marks>,
@@ -254,12 +256,21 @@ pub(crate) fn wait(
         Until::Committed => "commit-order",
         Until::Prepared => "commit-order-prepared",
     };
-    wait_telling(after, own, cancel, (until, what), &mut |_| {})
+    let mut open = OpenWait::new(what);
+    let mut slept = |at: usize| {
+        if open.due() {
+            let seqno = after.get(at).map_or(0, |&(_, seqno)| seqno);
+            open.say(format!(
+                "a command buffer waits for buffer {seqno} of another queue ({until:?})"
+            ));
+        }
+    };
+    wait_telling(after, own, cancel, (until, what), &mut slept)
 }
 
 /// [`wait`], timed among the long waits as `what`, telling `slept` after each slice it slept,
-/// with no lock held, the index in `after` of the queue it waits for then: so its caller names a
-/// long wait in the log ([`super::surface_order::BEGIN_WAIT_LOGGED`]).
+/// with no lock held, the index in `after` of the queue it waits for then: so its caller names
+/// one that stands in the log ([`OpenWait`]).
 pub(crate) fn wait_telling(
     after: &[(Arc<Marks>, u64)],
     own: Option<&Marks>,
@@ -347,11 +358,7 @@ mod tests {
         dec.set_submitted_sink(Arc::new(move |m| sink.lock().push(m.cb_obj_id)));
         for queue in [A, A2, B] {
             let create = RgfxQueueCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_QUEUE_CREATE,
-                    size: size_of::<RgfxQueueCreate>() as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(RGFX_CMD_QUEUE_CREATE, size_of::<RgfxQueueCreate>(), 0),
                 obj_id: queue,
                 ..RgfxQueueCreate::default()
             };
@@ -402,11 +409,11 @@ mod tests {
     /// The `COMMAND_BUFFER` at `seqno` on `queue`, of `ops`.
     fn message(queue: u64, seqno: u64, ops: &[u8]) -> Vec<u8> {
         let m = RgfxCommandBuffer {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_COMMAND_BUFFER,
-                size: (RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + ops.len()) as u32,
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_COMMAND_BUFFER,
+                RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + ops.len(),
                 seqno,
-            },
+            ),
             queue_obj_id: queue,
             cb_obj_id: cb(queue, seqno),
             op_bytes: ops.len() as u64,
@@ -472,11 +479,11 @@ mod tests {
         /// Destroys queue `queue`, as ring 0 does.
         fn destroy(&mut self, queue: u64) {
             let destroy = RgfxObjectDestroy {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_OBJECT_DESTROY,
-                    size: size_of::<RgfxObjectDestroy>() as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(
+                    RGFX_CMD_OBJECT_DESTROY,
+                    size_of::<RgfxObjectDestroy>(),
+                    0,
+                ),
                 obj_id: queue,
             };
             self.dec.set_context(Some(context(queue)));
@@ -622,11 +629,7 @@ mod tests {
         }
         assert_eq!(r.commits().len(), 3, "another process's buffers held");
         let create = RgfxQueueCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_QUEUE_CREATE,
-                size: size_of::<RgfxQueueCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_QUEUE_CREATE, size_of::<RgfxQueueCreate>(), 0),
             obj_id: B + 1,
             ..RgfxQueueCreate::default()
         };
@@ -830,6 +833,46 @@ mod tests {
         r.dec.shared.surface_order.lock().marks(A).commit.begin(5);
         assert!(answer());
         assert_eq!(r.state(A2), (3, 0));
+    }
+
+    /// Two queues' buffers keep the order of their places, whichever is begun first: one that
+    /// names a buffer of the other queue is answered only once that buffer has its place, given as
+    /// its queue's thread took it, and is committed after it, though the named one's begin and walk
+    /// come later. A buffer given its place that asks for nothing holds up no buffer of another
+    /// queue that does not name it.
+    #[test]
+    fn places_given_at_the_take_keep_two_queues_order() {
+        let r = rig();
+        let place = |queue, seqno| {
+            let message = message(queue, seqno, &ops(&[], false));
+            (r.dec.decoders()).place_at_take(1, &message, |_| panic!("it asks for nothing"), |_| {})
+        };
+        let answer = |seqno, names: &[(u64, u64)]| {
+            let asking = message(A2, seqno, &ops(names, true));
+            (r.dec.decoders()).answer_at_doorbell_unwanted(1, &asking, |_| true)
+        };
+        assert!(!answer(3, &[(A, 5)]), "before the one it names has a place");
+        assert!(place(A, 5));
+        assert_eq!(r.state(A), (5, 0));
+        assert_eq!(r.dec.shared.sequencer.out(), 0, "no ticket for no ask");
+        assert!(answer(3, &[(A, 5)]));
+        let namer = r.carry_out("namer", A2, 3, &ops(&[(A, 5)], true));
+        until("its wait for the commit of the one it names", || {
+            r.waited_on(A)
+        });
+        assert!(r.commits().is_empty(), "committed before it");
+        let named = r.carry_out("named", A, 5, &ops(&[], false));
+        assert_eq!(joined(named, "the buffer named"), Ok(()));
+        assert_eq!(joined(namer, "the buffer that names it"), Ok(()));
+        assert_eq!(r.commits(), ["named", "namer"]);
+
+        assert!(place(A, 6));
+        assert!(answer(4, &[]));
+        let free = r.carry_out("free", A2, 4, &ops(&[], true));
+        assert_eq!(joined(free, "one that names none"), Ok(()));
+        let last = r.carry_out("last", A, 6, &ops(&[], false));
+        assert_eq!(joined(last, "the one placed before it"), Ok(()));
+        assert_eq!(r.commits(), ["named", "namer", "free", "last"]);
     }
 
     /// Two resets under way at once, the control thread's and the host's settle

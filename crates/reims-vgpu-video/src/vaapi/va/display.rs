@@ -10,22 +10,25 @@ use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::path::Path;
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
 use std::sync::{Arc, OnceLock};
 
 use crate::core::runtime::{ExitStep, MonoTime, Runtime, park_for_good};
 use crate::core::sync::Mutex;
+#[cfg(windows)]
+use crate::driver_order::{Owner, PROCESS};
 
 use super::calls::{Calls, Late};
 use super::caps::Answers;
 #[cfg(windows)]
 use super::caps::{ContextShape, KeptContext};
+use super::encoder::PictureQp;
 use super::ffi;
-#[cfg(windows)]
-use super::held::{Asked, Kept};
 use super::import_check::{ImportWrite, ImportWrites};
+use super::learned::Learned;
 #[cfg(windows)]
-use super::lifecycle::Lifetimes;
+use super::lifecycle::{Destroy, Driver, Line};
+use super::main10_check::LearnedMain10;
 use super::surface::SurfaceFormat;
 use super::wait;
 
@@ -137,9 +140,6 @@ impl From<crate::codec::av1::Error> for Error {
 
 /// `Ok` for `VA_STATUS_SUCCESS`, else the error with libva's text.
 pub(crate) fn check(call: &'static str, status: ffi::VAStatus) -> Result<(), Error> {
-    // The session-start probe's timeline of the calls (`crate::probes::timeline`).
-    #[cfg(all(test, target_os = "linux"))]
-    crate::probes::timeline::stamp(call);
     if status == ffi::VA_STATUS_SUCCESS {
         return Ok(());
     }
@@ -177,10 +177,20 @@ mod idle;
 #[cfg(windows)]
 pub use idle::DecoderCache;
 
+/// Where on Windows a display is and whose turns its calls take ([`Display::open_adapter`]).
+#[cfg(windows)]
+type At = (Option<[u8; 8]>, Owner);
+/// As above, elsewhere nothing.
+#[cfg(unix)]
+type At = ();
+
 struct DisplayInner {
     /// Its driver calls, and the thread that makes those that may wait for
     /// the GPU.
-    calls: Calls,
+    calls: Arc<Calls>,
+    /// On Windows, the display among the process's turns at the driver ([`DRIVER`]).
+    #[cfg(windows)]
+    line: Line,
     version: (i32, i32),
     vendor: String,
     path: String,
@@ -190,12 +200,19 @@ struct DisplayInner {
     /// The render node, open for as long as the display lives: until its
     /// `vaTerminate`.
     node: Option<File>,
+    /// [`Display::done_once_read`].
+    done_once_read: bool,
     /// The host's threads and clock, which what is made on the display
     /// starts its threads on and times by.
     runtime: Arc<dyn Runtime>,
     /// What the driver's video processing writes into imported memory, as
     /// the check at the opening found it (`super::import_check`).
     import_writes: OnceLock<ImportWrites>,
+    /// Whose QP the driver codes an HEVC P picture at, once the check of its first HEVC encoder
+    /// found it (`super::encoder`'s `picture_qp`).
+    picture_qp: Learned<PictureQp>,
+    /// What the driver decodes of HEVC Main 10, once asked (`super::main10_check`).
+    main10: LearnedMain10,
     /// On Windows, the LUID of the DXGI adapter the display was opened on
     /// (`None`: the adapter the driver picked), and the Direct3D 12 device
     /// on it that the display's pools make their textures with
@@ -204,16 +221,50 @@ struct DisplayInner {
     adapter: Option<[u8; 8]>,
     #[cfg(windows)]
     d3d12: OnceLock<Result<super::d3d12::Device, String>>,
-    /// On Windows, the display's live contexts, and the teardowns held and the decoders'
-    /// contexts kept while one lives ([`Display::release_teardown`],
-    /// [`Display::context_let_go`]).
-    #[cfg(windows)]
-    teardowns: Lifetimes<HeldRelease, KeptContext>,
 }
 
-/// A teardown held on Windows ([`Display::release_teardown`]).
+/// On Windows, what the process's displays share: the count of their live contexts, the teardowns
+/// held and the decoders' contexts kept while one lives ([`Display::release_teardown`],
+/// [`Display::context_let_go`]), and their turns at the driver.
 #[cfg(windows)]
-type HeldRelease = Box<dyn FnOnce(ffi::VADisplay) + Send>;
+pub(super) static DRIVER: LazyLock<Driver<KeptContext>> =
+    LazyLock::new(|| Driver::new(&crate::driver_order::PROCESS));
+
+#[cfg(windows)]
+impl Destroy for KeptContext {
+    fn destroy(self) {
+        KeptContext::destroy(self);
+    }
+}
+
+/// A turn at the driver ([`Display::turn`]).
+#[cfg(windows)]
+pub(crate) use crate::driver_order::Turn;
+/// As above: elsewhere a driver's own locks order its displays, and a turn is nothing.
+#[cfg(unix)]
+pub(crate) struct Turn;
+
+/// Whether the render node `node` is the kernel driver i915's, as sysfs names it.
+#[cfg(target_os = "linux")]
+fn is_i915(node: &File) -> bool {
+    use std::os::linux::fs::MetadataExt as _;
+
+    let Ok(meta) = node.metadata() else {
+        return false;
+    };
+    let rdev = meta.st_rdev();
+    // glibc's gnu_dev_major and gnu_dev_minor.
+    let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff);
+    let minor = (rdev & 0xff) | ((rdev >> 12) & !0xff);
+    std::fs::read_link(format!("/sys/dev/char/{major}:{minor}/device/driver"))
+        .is_ok_and(|driver| driver.file_name().is_some_and(|name| name == "i915"))
+}
+
+/// As above: no other system has the driver.
+#[cfg(not(target_os = "linux"))]
+fn is_i915(_node: &File) -> bool {
+    false
+}
 
 /// What a teardown ends ([`Display::release_teardown`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,12 +275,10 @@ pub(crate) enum Teardown {
     Config,
     /// A pool's surfaces (`vaDestroySurfaces`), and on Windows the textures they are.
     Surfaces,
+    /// The display (`vaTerminate`).
+    #[cfg(any(windows, test))]
+    Display,
 }
-
-/// Whether a teardown was held, or a decoder's context kept, yet in this process, which the log
-/// says once.
-#[cfg(windows)]
-static HELD_LOGGED: AtomicBool = AtomicBool::new(false);
 
 // SAFETY: "All VAAPI functions implemented in libva are thread-safe" and
 // a backend's must be too (va.h, "Multithreading Guide"). The handle is
@@ -240,15 +289,24 @@ unsafe impl Sync for DisplayInner {}
 
 impl Drop for DisplayInner {
     fn drop(&mut self) {
-        let node = self.node.take();
-        // Behind every call the call thread has, the last of them.
-        self.calls.release(move |raw| {
+        #[cfg(unix)]
+        let held = self.node.take();
+        // The pools' device goes after the display.
+        #[cfg(windows)]
+        let held = self.d3d12.take();
+        let terminate = move |raw| {
             // SAFETY: the display was initialised, and every object made on
             // it holds a handle, so none is left to use it but the releases
             // made before this.
             unsafe { ffi::vaTerminate(raw) };
-            drop(node);
-        });
+            drop(held);
+        };
+        // Behind every call the call thread has, the last of them; on Windows once no context
+        // lives in the process, as any teardown there.
+        #[cfg(unix)]
+        self.calls.release(terminate);
+        #[cfg(windows)]
+        DRIVER.ask(&self.line, Teardown::Display, Box::new(terminate));
     }
 }
 
@@ -289,7 +347,7 @@ impl Display {
             raw,
             path.display().to_string(),
             Some(node),
-            None,
+            (),
             runtime,
             step,
         )
@@ -311,6 +369,10 @@ impl Display {
             park_for_good()
         };
         super::libva::load().map_err(Error::Load)?;
+        // The whole open, past which the display's own calls take their turns; not had, the open
+        // goes on beside what holds it.
+        let owner = Owner::display();
+        let _turn = PROCESS.turn(&*runtime, owner, "a VA-API display's open");
         let adapter = luid
             .as_ref()
             .map_or(core::ptr::null(), |luid| luid.as_ptr().cast());
@@ -325,7 +387,7 @@ impl Display {
             Some(luid) => format!("the DXGI adapter of LUID {:#x}", u64::from_le_bytes(luid)),
             None => "the DXGI adapter the driver picks".to_owned(),
         };
-        let display = Self::initialise(raw, name, None, luid, runtime, step)?;
+        let display = Self::initialise(raw, name, None, (luid, owner), runtime, step)?;
         super::surface::takes_resources(&display)?;
         Ok(display)
     }
@@ -346,18 +408,22 @@ impl Display {
         raw: ffi::VADisplay,
         path: String,
         node: Option<File>,
-        adapter: Option<[u8; 8]>,
+        at: At,
         runtime: Arc<dyn Runtime>,
         step: ExitStep,
     ) -> Result<Self, Error> {
         #[cfg(unix)]
-        let _ = adapter;
+        let () = at;
+        #[cfg(windows)]
+        let (adapter, owner) = at;
         // SAFETY: `raw` is a display; a null callback disables the
         // messages (va.h, vaSetInfoCallback).
         unsafe { ffi::vaSetInfoCallback(raw, None, core::ptr::null_mut()) };
         let (mut major, mut minor) = (0, 0);
         // SAFETY: `raw` is a display, and the out-pointers are valid.
-        let status = unsafe { ffi::vaInitialize(raw, &mut major, &mut minor) };
+        let load = || unsafe { ffi::vaInitialize(raw, &mut major, &mut minor) };
+        // It loads the driver, whose code is read ahead of a later decode.
+        let status = crate::library_pages::loading(load);
         // vaInitialize loaded the driver, which may have registered exit-time destructors: the
         // host's exit gate runs its handler before them (`Runtime::arm_exit`), and so after
         // every call of the display's still in progress (`super::calls`).
@@ -379,22 +445,26 @@ impl Display {
                 .into_owned()
         };
         drop(step);
+        let calls = Arc::new(Calls::new(raw, Arc::clone(&runtime)));
         let display = Self {
             inner: Arc::new(DisplayInner {
-                calls: Calls::new(raw, Arc::clone(&runtime)),
+                #[cfg(windows)]
+                line: Line::new(owner, Arc::clone(&calls)),
+                calls,
                 version: (major, minor),
                 vendor,
                 path,
                 answers: Mutex::new(Answers::default()),
+                done_once_read: node.as_ref().is_some_and(is_i915),
                 node,
                 runtime,
                 import_writes: OnceLock::new(),
+                picture_qp: Learned::new(),
+                main10: Learned::new(),
                 #[cfg(windows)]
                 adapter,
                 #[cfg(windows)]
                 d3d12: OnceLock::new(),
-                #[cfg(windows)]
-                teardowns: Lifetimes::new(),
             }),
         };
         display.prime();
@@ -449,9 +519,27 @@ impl Display {
         }
     }
 
+    /// Whose QP the driver codes an HEVC P picture at, once known.
+    pub(crate) fn picture_qp(&self) -> &Learned<PictureQp> {
+        &self.inner.picture_qp
+    }
+
+    /// What the driver decodes of HEVC Main 10, once known.
+    pub(crate) fn main10(&self) -> &LearnedMain10 {
+        &self.inner.main10
+    }
+
     /// The VA-API version libva reports, major and minor.
     pub fn api_version(&self) -> (i32, i32) {
         self.inner.version
+    }
+
+    /// Whether a surface's sync ends only once the runs that read the surface ended too, as on
+    /// i915, whose drivers ask the kernel whether the surface's memory is idle (**read** in
+    /// intel-media-driver 26.3.5, `DdiMedia_SyncSurface2`, and in Linux 7.2's
+    /// `i915_gem_wait_ioctl`, which waits for the readers too, `I915_WAIT_ALL`).
+    pub(crate) fn done_once_read(&self) -> bool {
+        self.inner.done_once_read
     }
 
     /// The render node the display is on.
@@ -531,16 +619,33 @@ impl Display {
         self.inner.calls.release(release);
     }
 
+    /// The process's turn at the driver for `what` (`crate::driver_order`): on Windows waited for
+    /// while a trial, another display or an encoder's making or ending has it, up to that module's
+    /// bound, past which `Err` says what holds it; elsewhere at once.
+    #[cfg_attr(unix, allow(clippy::unused_self, clippy::unnecessary_wraps))]
+    pub(crate) fn turn(&self, what: &'static str) -> Result<Turn, &'static str> {
+        #[cfg(windows)]
+        {
+            DRIVER.turn(&self.inner.line, what)
+        }
+        #[cfg(unix)]
+        {
+            let _ = what;
+            Ok(Turn)
+        }
+    }
+
     /// A context made by `make`. On Windows it is counted live before `make` asks the driver,
     /// behind any teardowns being made, and the count is taken back where `make` fails
-    /// (`super::lifecycle`), so that no teardown is made while a context is being made.
+    /// (`super::lifecycle`), so that no teardown of the process's displays is made while a context
+    /// is being made, and it is made in the display's turn.
     pub(crate) fn create_context<T>(
         &self,
         make: impl FnOnce() -> Result<T, Error>,
     ) -> Result<T, Error> {
         #[cfg(windows)]
         {
-            self.inner.teardowns.create(make, |asked| self.made(asked))
+            DRIVER.create(&self.inner.line, make)
         }
         #[cfg(unix)]
         {
@@ -550,8 +655,8 @@ impl Display {
 
     /// `release`, the teardown `kind`, made as [`Display::release`] makes a release.
     ///
-    /// On Windows it is held while a context lives on the display (a context's, while another
-    /// does), and made, behind the teardowns held and the contexts kept before it
+    /// On Windows it is held while a context lives in the process, on any display (a context's,
+    /// while another does), and made, behind the teardowns held and the contexts kept before it
     /// (`Display::context_let_go`), once the last live context's end is asked for. **Measured**
     /// on the UHD Graphics 630 (vaon12 of Mesa 26.2.7 over Intel's Direct3D 12 video driver,
     /// 2026-11-17), two threads each decoding a 4K H.264 stream on one display, their decoders
@@ -568,10 +673,10 @@ impl Display {
     /// its surfaces and the config, but rounds of 1, 2 and 4 decoders on one display, each
     /// decoding the whole stream at once with each picture waited for and not read back, so that
     /// a decoder of a round is let go while the others decode, failed in every run of 6
-    /// (potluck jobs m3-max-61922, 61930 and 61939): in the round of 2 or of 4, a decoder's
+    /// (potluck jobs 61922, 61930 and 61939): in the round of 2 or of 4, a decoder's
     /// `vaEndPicture` failed ("operation failed"). With the pool's surfaces' teardown held as
-    /// well, 2 runs of 2 passed (m3-max-61948), as 4 of 4 did with every teardown held
-    /// (m3-max-61878 and 61926). So every teardown is held, and a decoder's context is kept
+    /// well, 2 runs of 2 passed (job 61948), as 4 of 4 did with every teardown held
+    /// (jobs 61878 and 61926). So every teardown is held, and a decoder's context is kept
     /// with its pool and its config (`super::caps::Context::new_decoder`), so that a decoder of
     /// its shape takes them back rather than holding more. `super::held` counts the live
     /// contexts and keeps what is held. While a decoder cache is held (`Display::cache_decoders`),
@@ -585,9 +690,7 @@ impl Display {
     ) {
         #[cfg(windows)]
         {
-            self.inner
-                .teardowns
-                .ask(kind, Box::new(release), |asked| self.made(asked));
+            DRIVER.ask(&self.inner.line, kind, Box::new(release));
         }
         #[cfg(unix)]
         {
@@ -597,7 +700,7 @@ impl Display {
     }
 
     /// A decoder's context let go (`Context::new_decoder`), with its config and its pool: kept
-    /// while another context lives on the display, or while a decoder cache's idle epoch holds
+    /// while another context lives, or while a decoder cache's idle epoch holds
     /// it, for a decoder of its shape to take back
     /// ([`Display::take_context`]), else destroyed, behind what was held and kept before it, as
     /// a context's teardown is made ([`Display::release_teardown`]). A context kept holds what
@@ -606,44 +709,33 @@ impl Display {
     /// at once; an idle epoch is bounded by its entries and their charge (`super::held`).
     #[cfg(windows)]
     pub(crate) fn context_let_go(&self, context: KeptContext) {
-        self.inner
-            .teardowns
-            .let_go(context, |asked| self.made(asked));
+        debug_assert!(
+            self.is_same(context.display()),
+            "a context of the display's"
+        );
+        DRIVER.let_go(context);
+    }
+
+    /// `release`, a teardown nothing holds any longer, made in the display's turn
+    /// ([`Driver::end`]).
+    #[cfg(windows)]
+    pub(super) fn end(&self, release: impl FnOnce(ffi::VADisplay) + Send + 'static) {
+        DRIVER.end(&self.inner.line, release);
+    }
+
+    /// Whose turns the display's calls take.
+    #[cfg(windows)]
+    fn owner(&self) -> Owner {
+        self.inner.line.owner()
     }
 
     /// A decoder's context of `shape` kept on the display ([`Display::context_let_go`]), whose
     /// pool has not stalled since, taken back and counted live.
     #[cfg(windows)]
     pub(crate) fn take_context(&self, shape: &ContextShape) -> Option<KeptContext> {
-        self.inner
-            .teardowns
-            .take(|kept| kept.shape == *shape && !kept.pool.is_stalled())
-    }
-
-    /// What [`super::held::Held`] made of what was let go: nothing yet where it was kept, else
-    /// each release made and each context kept destroyed, in order.
-    #[cfg(windows)]
-    fn made(&self, asked: Asked<HeldRelease, KeptContext>) {
-        match asked {
-            Asked::Kept => {
-                if !HELD_LOGGED.swap(true, Ordering::Relaxed) {
-                    log::info!(
-                        "hardware video: VA-API: a session's context, its config and its \
-                         surfaces are kept while another session lives, or while the device's \
-                         decoder cache keeps them for a session of their shape, and destroyed \
-                         once neither does"
-                    );
-                }
-            }
-            Asked::Now(now) => {
-                for kept in now {
-                    match kept {
-                        Kept::Release(release) => self.release(release),
-                        Kept::Context(context) => context.destroy(self),
-                    }
-                }
-            }
-        }
+        DRIVER.take(|kept| {
+            self.is_same(kept.display()) && kept.shape == *shape && !kept.pool.is_stalled()
+        })
     }
 }
 
@@ -756,7 +848,7 @@ mod tests {
     #[test]
     #[ignore = "needs a VA-API GPU: run on the VA-API host"]
     fn a_display_let_go_once_its_drivers_exit_time_destructors_ran_calls_nothing() {
-        let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let node = crate::vaapi::tested_node::render_node();
         if std::env::var_os(LATE_CHILD).is_some() {
             // SAFETY: a plain function that never unwinds.
             assert_eq!(unsafe { libc::atexit(let_go_late) }, 0);

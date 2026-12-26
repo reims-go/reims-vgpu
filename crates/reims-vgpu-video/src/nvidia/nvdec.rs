@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use crate::core::sync::Mutex;
 use crate::nvidia::cuda::Gpu;
-use crate::nvidia::dl::Library;
+use crate::nvidia::dl::{self, Library};
 use crate::nvidia::error::Error;
 use ffi::{NvdecFunctions, Zeroed};
 
@@ -33,9 +33,9 @@ impl Nvdec {
         NVDEC
             .get_or_init(|| {
                 #[cfg(target_os = "linux")]
-                let library = Library::open(c"libnvcuvid.so.1")?;
+                let library = dl::open(c"libnvcuvid.so.1")?;
                 #[cfg(windows)]
-                let library = Library::open(c"nvcuvid.dll")?;
+                let library = dl::open(c"nvcuvid.dll")?;
                 Ok(Self {
                     f: NvdecFunctions::load(&library)?,
                     _library: library,
@@ -176,8 +176,7 @@ static CAPABILITIES: Mutex<Vec<(String, DecodeCapabilities)>> = Mutex::new(Vec::
 /// (`decoder::Decoder::new`), so the kept answer spares that session the
 /// query: `cuvidGetDecoderCaps` took 6-9 ms on an RTX 3090 (driver
 /// 620.70.06, CachyOS), and 15-19 ms beside two running decoders or a busy
-/// loop on each of 16 CPUs (**measured**, 2026-11-14, the session-start
-/// probe, `crate::probes`).
+/// loop on each of 16 CPUs (**measured**, 2026-11-14).
 pub fn decode_capabilities(
     gpu: &Gpu,
     codec: NvdecCodec,
@@ -185,15 +184,40 @@ pub fn decode_capabilities(
     bit_depth: u32,
 ) -> Result<DecodeCapabilities, Error> {
     let on = &gpu.info().pci_bus_id;
-    let same = |(at, caps): &&(String, DecodeCapabilities)| {
-        at == on && (caps.codec, caps.chroma, caps.bit_depth) == (codec, chroma, bit_depth)
-    };
-    if let Some((_, caps)) = CAPABILITIES.lock().iter().find(same) {
-        return Ok(caps.clone());
+    if let Some(caps) = kept_capabilities(on, codec, chroma, bit_depth) {
+        return Ok(caps);
     }
     let caps = ask_capabilities(gpu, codec, chroma, bit_depth)?;
     CAPABILITIES.lock().push((on.clone(), caps.clone()));
     Ok(caps)
+}
+
+/// NVDEC's answer on `gpu`, asked now whatever is kept: what a test holds the kept answers to.
+#[cfg(any(test, feature = "testkit"))]
+pub fn decode_capabilities_now(
+    gpu: &Gpu,
+    codec: NvdecCodec,
+    chroma: ChromaFormat,
+    bit_depth: u32,
+) -> Result<DecodeCapabilities, Error> {
+    ask_capabilities(gpu, codec, chroma, bit_depth)
+}
+
+/// [`decode_capabilities`]' answer kept for the GPU at `address`, its
+/// [`crate::nvidia::DeviceInfo`]'s PCI bus ID, which needs no open GPU; `None`
+/// where NVDEC was not asked yet, or did not answer.
+pub fn kept_capabilities(
+    address: &str,
+    codec: NvdecCodec,
+    chroma: ChromaFormat,
+    bit_depth: u32,
+) -> Option<DecodeCapabilities> {
+    let kept = CAPABILITIES.lock();
+    (kept.iter())
+        .find(|(at, caps)| {
+            at == address && (caps.codec, caps.chroma, caps.bit_depth) == (codec, chroma, bit_depth)
+        })
+        .map(|(_, caps)| caps.clone())
 }
 
 /// NVDEC's answer on `gpu` for `codec` at `chroma` and `bit_depth`, asked
@@ -238,8 +262,7 @@ fn ask_capabilities(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{ChromaFormat, NvdecCodec, decode_capabilities};
-    use crate::nvidia::cuda::{Gpu, GpuSelector};
-    use crate::probes::timeline;
+    use crate::nvidia::cuda::{CALLS, Gpu, GpuSelector};
 
     /// A GPU's capabilities are asked of NVDEC once a codec, chroma format and bit depth: the
     /// second ask answers as the first did, and makes no `cuvidGetDecoderCaps`.
@@ -249,9 +272,10 @@ mod tests {
         let gpu = Gpu::open(&GpuSelector::First).expect("an NVIDIA GPU");
         let ask = || decode_capabilities(&gpu, NvdecCodec::Hevc, ChromaFormat::Yuv420, 10);
         let first = ask().expect("NVDEC's answer");
-        let (second, span) = timeline::record(ask);
+        CALLS.set(Some(Vec::new()));
+        let second = ask();
+        let calls = CALLS.take().expect("the list set above");
         assert_eq!(second.expect("the kept answer"), first);
-        let calls: Vec<&str> = span.steps.iter().map(|(call, _)| *call).collect();
         assert!(
             !calls.contains(&"cuvidGetDecoderCaps"),
             "asked again: {calls:?}"

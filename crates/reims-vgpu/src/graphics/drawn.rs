@@ -47,8 +47,9 @@
 //! is refused, it is flushed and waits on an event query instead, counted too
 //! ([`QUERIED_CODE`]). Each is a degradation, the first failure of each call logged there. A
 //! picture's draw, and a clear after a draw that failed, wait by the deadline of the picture's
-//! frame, [`DEVICE_WAIT`] from its first wait, which its decode's sync waited by too
-//! (`Frame::deadline`), so that the landing's work has one deadline; a clear at a commit, which
+//! frame, [`DEVICE_WAIT`] from its landing's first wait, which its decode's sync waited by too
+//! (`Frame::deadline`), so that the landing's work has one deadline, the time it waited for the
+//! pictures before it to land left out (`Frame::leave_out`); a clear at a commit, which
 //! lands no frame, by `DEVICE_WAIT` from its start. The draws are made with [`DRAW_HOLD`] as
 //! their hold: where the GPU has not finished one by its deadline, its fence or event query still
 //! answering, its wait holds up to that long more, as a landing whose hardware work stalled does
@@ -157,14 +158,12 @@ impl DrawnPlanes {
         memory: &dyn ImportedSurfaceMemory,
         decoded: &mut dyn FnMut(),
     ) -> Result<(), String> {
-        // The frame's one deadline, which its decode's sync waits by (the module doc, "A wait
-        // that fails").
-        let due = frame.deadline();
         let drawn = frame
             .sync()
             .map_err(|error| DrawError::Failed(error.to_string()))
             .and_then(|()| {
-                decoded();
+                // The pictures before this one, which it may wait for, are none of its time.
+                frame.leave_out(decoded);
                 let texture = (frame.texture()).ok_or_else(|| {
                     DrawError::Failed("the picture lies in no shared texture".to_owned())
                 })?;
@@ -173,15 +172,20 @@ impl DrawnPlanes {
                 if extent.0 < size.0 || extent.1 < size.1 {
                     self.targets.owe_zeros();
                 }
+                // The frame's one deadline, which its decode's sync waited by (the module doc, "A
+                // wait that fails").
+                let due = frame.deadline();
                 (self.draw).draw(&texture, frame.crop_origin(), &self.targets, extent, due)
             });
         match drawn {
             Ok(how) => waited(how),
-            Err(DrawError::Failed(why)) => return Err(self.not_drawn(memory, why, due)),
+            Err(DrawError::Failed(why)) => {
+                return Err(self.not_drawn(memory, why, frame.deadline()));
+            }
             Err(DrawError::Unwaited(why)) => unwaited(&why),
         }
         reims_vgpu_vulkan::answer::count_kind(DRAWN_CODE);
-        reims_vgpu_vulkan::answer::count_kind_by(DRAWN_KIB_CODE, crop_bytes(frame) >> 10);
+        reims_vgpu_vulkan::answer::count_measure_by(DRAWN_KIB_CODE, crop_bytes(frame) >> 10);
         Ok(())
     }
 
@@ -229,7 +233,7 @@ impl DrawnPlanes {
             Ok(how) => waited(how),
             Err(DrawError::Failed(why)) => {
                 log::warn!(
-                    target: "reims_vgpu::graphics", kind:% = why;
+                    kind:% = why;
                     "a video cache's Direct3D 11 textures were not cleared to the zeros they \
                      owe: {why}"
                 );
@@ -239,7 +243,7 @@ impl DrawnPlanes {
         }
         if let Err(why) = memory.external_writes_done() {
             log::warn!(
-                target: "reims_vgpu::graphics", kind:% = why;
+                kind:% = why;
                 "a video cache's Direct3D 11 textures, cleared to the zeros they owe, were not \
                  said written to the platform: {why}"
             );
@@ -322,6 +326,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::platform::counted;
 
     /// A surface's memory: how many times its planes were said written.
     #[derive(Default)]
@@ -357,11 +362,7 @@ mod tests {
     /// and its draw's why is what the landing logs (the module doc).
     #[test]
     fn a_picture_not_drawn_is_counted_by_its_code() {
-        let counted = || {
-            (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-                .find(|&(code, _)| code == UNDRAWN_CODE)
-                .map_or(0, |(_, n)| n)
-        };
+        let counted = || crate::platform::counted(UNDRAWN_CODE);
         let before = counted();
         for n in 1..=2 {
             assert_eq!(
@@ -370,7 +371,7 @@ mod tests {
             );
             assert_eq!(counted(), before + n);
         }
-        let in_counts = reims_vgpu_vulkan::answer::degradation_counts();
+        let in_counts = reims_vgpu_vulkan::answer::counts();
         assert!(
             (in_counts.iter()).any(|(code, n)| code == UNDRAWN_CODE && *n >= 2),
             "{in_counts:?}"
@@ -382,11 +383,6 @@ mod tests {
     /// one that waited on the fence's event in time is not (the module doc, "A wait that fails").
     #[test]
     fn a_wait_that_polled_is_counted_by_its_code() {
-        let counted = |of: &str| {
-            (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-                .find(|&(code, _)| code == of)
-                .map_or(0, |(_, n)| n)
-        };
         let waited_on = |on: WaitedOn, held: bool| Waited { on, held };
         for (how, code) in [
             (waited_on(WaitedOn::Polled, false), POLLED_CODE),
@@ -400,7 +396,7 @@ mod tests {
                 waited(how);
                 assert_eq!(counted(code), before + n);
             }
-            let in_counts = reims_vgpu_vulkan::answer::degradation_counts();
+            let in_counts = reims_vgpu_vulkan::answer::counts();
             assert!(
                 (in_counts.iter()).any(|(c, n)| c == code && *n >= 2),
                 "{in_counts:?}"

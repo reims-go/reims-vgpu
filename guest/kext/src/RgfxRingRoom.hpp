@@ -3,9 +3,9 @@
 // its native test (tests/ring_room_test.cpp) builds it as the kext does.
 //
 // The host takes ring 0 on a thread of its own, so a post that found no room looks again after the
-// next device interrupt (an answer, a queue's completion, a refresh, and, where the host took
-// SUBMIT_ROOM, the record it posts once it has taken from a ring whose producer_waiting the post
-// set), by which the host has moved on. Each interrupt counts in `passes`: the vector's filter
+// next device interrupt (an answer, a queue's completion, a refresh, and the SUBMIT_ROOM record
+// the host posts once it has taken from a ring whose producer_waiting the post set), by which the
+// host has moved on. Each interrupt counts in `passes`: the vector's filter
 // counts it (rgfxPassInterrupt, RgfxPassWanted.hpp), and the work loop's pass, which the filter
 // runs while a post is counted waiting, counts itself too. A post reads the passes so far (its
 // mark) before it looks at the ring; finding no room, it counts itself waiting, then, under the
@@ -29,16 +29,9 @@ struct RgfxRingRoom {
 };
 
 // How long a post that found no room sleeps at most before it looks again where no pass wakes
-// it sooner, in microseconds: where the host took SUBMIT_ROOM, its record makes a pass once the
-// host has taken from the ring, and the sleep's end is only a backstop; else the poll a post made
-// before the passes woke it.
-constexpr uint32_t kRgfxRingRoomBackstopUs = 1000;
-constexpr uint32_t kRgfxRingRoomEventBackstopUs = 20000;
-
-inline uint32_t rgfxRingRoomBackstopUs(bool submitRoom)
-{
-	return submitRoom ? kRgfxRingRoomEventBackstopUs : kRgfxRingRoomBackstopUs;
-}
+// it sooner, in microseconds: the host's SUBMIT_ROOM record makes a pass once the host has taken
+// from the ring, and the sleep's end is only a backstop.
+constexpr uint32_t kRgfxRingRoomBackstopUs = 20000;
 
 // A post's mark: the passes so far, read before it looks at the ring.
 inline uint64_t rgfxRingRoomMark(const RgfxRingRoom &r)
@@ -78,6 +71,28 @@ inline uint64_t rgfxRingRoomSleepUntil(uint64_t now, uint64_t backstop, uint64_t
 {
 	const uint64_t at = now + backstop;
 	return at < now || at > deadline ? deadline : at;
+}
+
+// A post that waits for room: whether it was put on the ring. `look` posts where the ring has room
+// and says whether it did. `mark` answers rgfxRingRoomMark. `ask` has the host tell when it takes
+// from the ring, and answers false where no post can wait any more, the device not being ready.
+// `sleep` takes the mark, sleeps, and answers false once the post's deadline has passed. Room may
+// have come by then all the same, as where the guest's clock jumped while the VM was paused: the
+// post looks a last time.
+template <class Mark, class Look, class Ask, class Sleep>
+inline bool rgfxRingRoomPost(Mark mark, Look look, Ask ask, Sleep sleep)
+{
+	for (;;) {
+		const uint64_t m = mark();
+		if (look())
+			return true;
+		if (!ask())
+			return false;
+		if (look())
+			return true;
+		if (!sleep(m))
+			return look();
+	}
 }
 
 // What the posts' sleeps for room came to, for a log line (rgfxRingRoomNote): the sleeps, those

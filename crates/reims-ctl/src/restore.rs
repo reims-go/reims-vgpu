@@ -17,10 +17,12 @@
 //! ([`cancel`]): the create removes the VM's directory, so nothing of the VM is left.
 
 use crate::paths;
+use crate::reims_util::size;
+use crate::work::Count;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 /// What a restore is given.
 pub struct Request<'a> {
@@ -93,7 +95,7 @@ impl Restorer for Pipeline {
 }
 
 /// Shows a step, and a progress line a whole percent on, and logs them; a note is only logged.
-fn on_event(
+pub fn on_event(
     e: reims_restore::pipeline::Event,
     shown: &mut Shown,
     log: &mut Log,
@@ -116,13 +118,13 @@ fn on_event(
 }
 
 /// The restore's log ([`LOG`]): a write that fails is left out, as the restore goes on.
-struct Log {
+pub struct Log {
     file: std::io::BufWriter<std::fs::File>,
     start: Instant,
 }
 
 impl Log {
-    fn create(path: &Path) -> Result<Log> {
+    pub fn create(path: &Path) -> Result<Log> {
         let file = std::fs::File::create(path).with_context(|| format!("{}", path.display()))?;
         Ok(Log {
             file: std::io::BufWriter::new(file),
@@ -175,14 +177,19 @@ pub fn space_needed(ipsw_len: u64) -> u64 {
     ipsw_len + ipsw_len / 4 + (64 << 20)
 }
 
+/// What a create can do for space beside freeing some ([`check_download_space`]).
+pub const ON_ANOTHER_DISK: &str = ", or put the VM on another disk (--dir)";
+
 /// Refuses to download an IPSW of `total` bytes, `have` of which a stopped download left in
-/// `downloads`, and restore it into `dir`, where the space free is short of what both write.
+/// `downloads`, and restore it into `dir`, where the space free is short of what both write. `or`
+/// is what else than freeing space would do, such as [`ON_ANOTHER_DISK`], or nothing.
 pub fn check_download_space(
     what: &str,
     total: u64,
     have: u64,
     downloads: &Path,
     dir: &Path,
+    or: &str,
 ) -> Result<()> {
     let rest = total.saturating_sub(have) + (64 << 20);
     let restore = space_needed(total);
@@ -192,13 +199,13 @@ pub fn check_download_space(
         if free_vm < rest + restore {
             bail!(
                 "downloading {what} and restoring it needs about {} free where the VM goes ({}): \
-                 {} for the rest of its IPSW and {} for the VM, and there are {}: free some space, \
-                 or put the VM on another disk (--dir)",
-                gib(rest + restore),
+                 {} for the rest of its IPSW and {} for the VM, and there are {}: free some \
+                 space{or}",
+                size(rest + restore),
                 paths::tilde(dir),
-                gib(rest),
-                gib(restore),
-                gib(free_vm)
+                size(rest),
+                size(restore),
+                size(free_vm)
             );
         }
         return Ok(());
@@ -206,18 +213,18 @@ pub fn check_download_space(
     if free_dl < rest {
         bail!(
             "downloading {what} needs about {} free in {}, and there are {}: free some space",
-            gib(rest),
+            size(rest),
             paths::tilde(downloads),
-            gib(free_dl)
+            size(free_dl)
         );
     }
     if free_vm < restore {
         bail!(
             "restoring {what} needs about {} free where the VM goes ({}) for the VM, and there \
-             are {}: free some space, or put the VM on another disk (--dir)",
-            gib(restore),
+             are {}: free some space{or}",
+            size(restore),
             paths::tilde(dir),
-            gib(free_vm)
+            size(free_vm)
         );
     }
     Ok(())
@@ -225,7 +232,7 @@ pub fn check_download_space(
 
 /// Whether `a` and `b`, or the nearest directories above them that exist, are on one file
 /// system.
-fn same_file_system(a: &Path, b: &Path) -> bool {
+pub fn same_file_system(a: &Path, b: &Path) -> bool {
     let existing = |p: &Path| p.ancestors().find(|q| q.exists()).map(Path::to_path_buf);
     match (existing(a), existing(b)) {
         (Some(a), Some(b)) => crate::os::same_file_system(&a, &b),
@@ -233,20 +240,17 @@ fn same_file_system(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn gib(bytes: u64) -> String {
-    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
-}
-
 // ------------------------------------------------------------------ stopping
 
-/// Set to stop every restore of this process, and every conversion of an x86-64 VM's disk: at
-/// Ctrl-C ([`stop_at_interrupt`]), or as the interface quits.
+/// Set to stop every restore of this process, and every conversion of an x86-64 VM's disk or DMG
+/// installer: at Ctrl-C ([`stop_at_interrupt`]), or as the interface quits.
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
-/// The creates of arm64 VMs running in this process, each from its restore's start to its
-/// directory's removal where it fails, and of x86-64 VMs whose disk is converted, each from
-/// taking its directory to that ([`Busy`]).
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// The creates running in this process that stop at [`cancel`]: arm64 VMs', each from its restore's
+/// start to its directory's removal where it fails; x86-64 VMs' whose disk is copied or converted,
+/// or whose installer is a DMG, which is converted, each from taking its directory to that; and
+/// the conversion of a DMG installer given to a VM that is there.
+pub static RUNNING: Count = Count::new();
 
 /// The flag a restore watches.
 pub fn cancel_flag() -> &'static AtomicBool {
@@ -258,47 +262,15 @@ pub fn cancel() {
     CANCEL.store(true, Ordering::SeqCst);
 }
 
-/// The creates running in this process that stop at [`cancel`]: arm64 VMs', and x86-64 VMs'
-/// whose disk is converted.
-pub fn running() -> usize {
-    RUNNING.load(Ordering::SeqCst)
-}
-
-/// Waits up to `timeout` for every create [`running`] counts to end; whether they did.
-pub fn wait_stopped(timeout: Duration) -> bool {
-    let end = Instant::now() + timeout;
-    while running() > 0 {
-        if Instant::now() >= end {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    true
-}
-
-/// Held by an arm64 create while it runs, its restore and its cleanup, and by an x86-64 create
-/// whose disk is converted, from taking its directory to its cleanup.
-pub struct Busy(());
-
-impl Busy {
-    pub fn new() -> Busy {
-        RUNNING.fetch_add(1, Ordering::SeqCst);
-        Busy(())
-    }
-}
-
-impl Drop for Busy {
-    fn drop(&mut self) {
-        RUNNING.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// Ctrl-C (SIGINT) and SIGTERM, and Ctrl+Break on Windows, stop the restores of this process,
-/// the downloads of their IPSWs and the conversions of x86-64 VMs' disks: a restore's or a
-/// conversion's VM directory is removed, a download keeps its part, and the create says the VM
-/// was not made.
-pub fn stop_at_interrupt() {
-    crate::os::set_at_interrupt(&CANCEL);
+/// Ctrl-C (SIGINT), SIGTERM and the terminal's close, and Ctrl+Break on Windows, stop the restores
+/// of this process, the downloads of their IPSWs, the copies and conversions of x86-64 VMs' disks
+/// and the conversion of a DMG installer: a create's VM directory is removed, a download keeps its
+/// part, a DMG's raw copy is removed, and the command says it was stopped. Until what it returns
+/// drops: then Ctrl-C ends the process again, as it ends the start that can follow a create and wait
+/// long for the VM's first boot.
+#[must_use]
+pub fn stop_at_interrupt() -> crate::os::AtInterrupt {
+    crate::os::at_interrupt_while(&CANCEL)
 }
 
 #[cfg(test)]
@@ -386,6 +358,7 @@ mod tests {
             big,
             &dir.join("dl"),
             &dir.join("vm"),
+            ON_ANOTHER_DISK,
         )
         .unwrap_err()
         .to_string();
@@ -393,7 +366,15 @@ mod tests {
             e.starts_with("downloading macOS 31.0 (30A100) and restoring it needs about"),
             "{e}"
         );
-        assert!(check_download_space("m", 1 << 20, 0, &dir.join("dl"), &dir.join("vm")).is_ok());
+        // In GB, as the list of downloads and the computer's file manager say it.
+        assert!(e.contains(&size(space_needed(big))), "{e}");
+        assert!(!e.contains("GiB"), "{e}");
+        assert!(
+            e.ends_with("free some space, or put the VM on another disk (--dir)"),
+            "{e}"
+        );
+        let small = check_download_space("m", 1 << 20, 0, &dir.join("dl"), &dir.join("vm"), "");
+        assert!(small.is_ok());
         assert!(same_file_system(&dir.join("a/b"), &dir));
         let _ = std::fs::remove_dir_all(&dir);
     }

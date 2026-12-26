@@ -108,7 +108,7 @@ use super::DisplayHold;
 /// the replacing commit, on KWin 6.8.3 composited on an RTX 5080 Laptop GPU under a sweep of the
 /// commit's phase in its frame (0.096 at the 99th percentile); 0.032 on sway 1.12 headless on a
 /// Radeon 780M, and 0.054 on mutter 51.1 headless on the RTX 5080 Laptop GPU (**measured**
-/// 2026-12-14, potluck m3-max-99877, m3-max-99976 and m3-max-99980). Half a refresh leaves the
+/// 2026-12-14, potluck jobs 99877, 99976 and 99980). Half a refresh leaves the
 /// compositor more than twice the longest, and the guest writes a replaced surface again no
 /// sooner than a refresh after its replacement's show, at the answer of the present that
 /// replaced it.
@@ -365,7 +365,7 @@ impl DirectRoute {
                     window_times::direct_late();
                     if self.first(LATE_CODE) {
                         log::warn!(
-                            target: "reims_vgpu::graphics", kind:% = LATE_CODE;
+                            kind:% = LATE_CODE;
                             "the compositor has not released a surface the window's plane showed \
                              {:.1} ms after a later one replaced it, past half a refresh: the \
                              plane is detached, and the window draws its own frames until the \
@@ -480,7 +480,7 @@ impl DirectRoute {
         reims_vgpu_vulkan::answer::count_kind(UNMAPPED_CODE);
         if self.first(UNMAPPED_CODE) {
             log::warn!(
-                target: "reims_vgpu::graphics", kind:% = UNMAPPED_CODE;
+                kind:% = UNMAPPED_CODE;
                 "no frame of the window's own applied the detach of the window's plane two \
                  refreshes after it: the plane is unmapped, and made again at a later frame \
                  ({UNMAPPED_CODE})"
@@ -505,7 +505,7 @@ impl DirectRoute {
             reims_vgpu_vulkan::answer::count_kind(FORCED_CODE);
             if self.first(FORCED_CODE) {
                 log::warn!(
-                    target: "reims_vgpu::graphics", kind:% = FORCED_CODE;
+                    kind:% = FORCED_CODE;
                     "the compositor never released a surface the window's plane showed, two \
                      refreshes after the plane's detach took effect: the host signalled its \
                      release point itself, and the window draws its own frames for the rest of \
@@ -568,7 +568,7 @@ impl DirectRoute {
                 window_times::direct_today();
                 if self.first(reason.code()) {
                     log::info!(
-                        target: "reims_vgpu::graphics", kind:% = reason.code();
+                        kind:% = reason.code();
                         "a frame the window's plane could show is drawn by the window itself ({})",
                         reason.code()
                     );
@@ -610,7 +610,7 @@ impl DirectRoute {
             };
             if let Err(why) = &ready {
                 log::info!(
-                    target: "reims_vgpu::graphics", kind:% = "window-direct-unready";
+                    kind:% = "window-direct-unready";
                     "the window's plane is not made: {why}"
                 );
             }
@@ -686,7 +686,7 @@ impl DirectRoute {
     fn import_refused(&mut self, why: &str) {
         if self.first("window-direct-import") {
             log::info!(
-                target: "reims_vgpu::graphics", kind:% = "window-direct-import";
+                kind:% = "window-direct-import";
                 "the compositor did not import a surface for the window's plane: {why}"
             );
         }
@@ -805,7 +805,6 @@ mod tests {
     enum Releases {
         /// After this long.
         After(u64),
-        /// Never.
         Never,
     }
 
@@ -821,13 +820,6 @@ mod tests {
         counted: Vec<(String, u64)>,
         /// When the window presented a frame of its own: each frame that took today's path.
         own: Vec<u64>,
-    }
-
-    /// The degradation count of `code`.
-    fn count_of(code: &str) -> u64 {
-        (reims_vgpu_vulkan::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
     }
 
     /// Every code the route counts.
@@ -866,7 +858,7 @@ mod tests {
     ) -> Run {
         let before: Vec<(String, u64)> = codes()
             .iter()
-            .map(|c| (c.to_string(), count_of(c)))
+            .map(|c| (c.to_string(), crate::platform::counted(c)))
             .collect();
         let mut route = DirectRoute::new(stand_in.plane());
         let answers = PresentAnswers::<Recorded>::default();
@@ -972,7 +964,7 @@ mod tests {
         let counted = before
             .into_iter()
             .map(|(code, n)| {
-                let now = count_of(&code);
+                let now = crate::platform::counted(&code);
                 (code, now - n)
             })
             .filter(|(_, n)| *n > 0)

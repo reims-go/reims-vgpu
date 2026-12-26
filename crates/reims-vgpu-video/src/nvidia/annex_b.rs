@@ -58,7 +58,6 @@ use crate::core::device_memory::DeviceMemory;
 use crate::core::runtime::Runtime;
 use crate::core::surfaces::crop_within;
 
-use crate::nvidia::cuda::Gpu;
 use crate::nvidia::decode::Failures;
 use crate::nvidia::error::Error;
 use crate::nvidia::external::ImportedBuffer;
@@ -70,6 +69,7 @@ use crate::nvidia::nvdec::decoder::{
 use crate::nvidia::nvdec::h264::NvdecH264;
 use crate::nvidia::nvdec::hevc::NvdecHevc;
 use crate::nvidia::nvdec::vp9::NvdecVp9;
+use crate::nvidia::on_demand::GpuSource;
 use crate::nvidia::wait::Deadline;
 
 /// A codec an [`AnnexBDecoder`] decodes.
@@ -127,29 +127,28 @@ impl AnnexBDecoder {
     /// the one being decoded before a decode finds no free surface.
     pub const SPARE_PICTURES: usize = SPARE_SURFACES;
 
-    /// A decoder of `codec` on `gpu`, with no parameter sets yet. The
+    /// A decoder of `codec` on `gpu`, with no parameter sets yet: a leased one
+    /// ([`crate::nvidia::Lease`]) is waited for at the first picture. The
     /// process's registrations of memory pictures are written into drop on
     /// a thread of `runtime`'s, and the crate's waits on the GPU run on its
     /// clock, unless the crate was handed a runtime before ([`crate::nvidia::use_runtime`],
     /// which the backend's opening calls, or a decoder made before).
-    pub fn new(gpu: &Arc<Gpu>, codec: AnnexBCodec, runtime: &Arc<dyn Runtime>) -> Self {
+    pub fn new(gpu: impl Into<GpuSource>, codec: AnnexBCodec, runtime: &Arc<dyn Runtime>) -> Self {
+        let gpu = gpu.into();
         crate::nvidia::wait::use_runtime(runtime);
         crate::nvidia::zero_copy::make_registrations(runtime);
         let codec = match codec {
-            AnnexBCodec::H264 => Codec::H264(H264Decoder::new(
-                NvdecH264::new(Arc::clone(gpu)),
-                NalFormat::AnnexB,
-            )),
-            AnnexBCodec::Hevc => Codec::Hevc(HevcDecoder::new(
-                NvdecHevc::new(Arc::clone(gpu)),
-                NalFormat::AnnexB,
-            )),
-            AnnexBCodec::Av1(limits) => Codec::Av1(Box::new(Av1Decoder::new(
-                NvdecAv1::new(Arc::clone(gpu)),
-                limits,
-            ))),
+            AnnexBCodec::H264 => {
+                Codec::H264(H264Decoder::new(NvdecH264::new(gpu), NalFormat::AnnexB))
+            }
+            AnnexBCodec::Hevc => {
+                Codec::Hevc(HevcDecoder::new(NvdecHevc::new(gpu), NalFormat::AnnexB))
+            }
+            AnnexBCodec::Av1(limits) => {
+                Codec::Av1(Box::new(Av1Decoder::new(NvdecAv1::new(gpu), limits)))
+            }
             AnnexBCodec::Vp9 => {
-                let decoder = Vp9Decoder::new(NvdecVp9::new(Arc::clone(gpu)));
+                let decoder = Vp9Decoder::new(NvdecVp9::new(gpu));
                 Codec::Vp9(Box::new(decoder))
             }
         };
@@ -193,6 +192,16 @@ impl AnnexBDecoder {
     pub fn lands_range_extensions(&mut self) {
         if let Codec::Hevc(decoder) = &mut self.codec {
             decoder.accelerator_mut().range_extensions = true;
+        }
+    }
+
+    /// Has a VP9 stream's decoder made for frames of `size`, the size its
+    /// session gives it, where a first frame is smaller
+    /// ([`Vp9Decoder::make_room_for`]). Another codec's decoder, whose
+    /// parameter sets say its size, is left as it is.
+    pub fn make_room_for(&mut self, size: (u32, u32)) {
+        if let Codec::Vp9(decoder) = &mut self.codec {
+            decoder.make_room_for(size);
         }
     }
 
@@ -306,8 +315,8 @@ impl AnnexBDecoder {
                     .collect::<Vec<_>>()
             }
             // A VP9 decoder decodes on after a frame NVDEC failed, from what
-            // NVDEC left, as an H.264 one does; a sample shows one frame at
-            // most, the whole of it.
+            // NVDEC left, as an H.264 one does; a sample answers one frame at
+            // most, the last it shows, the whole of it.
             Codec::Vp9(decoder) => (decoder.decode(sample, id)?.into_iter())
                 .map(|out| {
                     let (width, height) = out.size;
@@ -590,6 +599,14 @@ impl AnnexBPicture {
         }
     }
 
+    /// The luma rows a write or a read back of `size` takes of the picture,
+    /// from its crop's first ([`Self::crop_at`]): as many as the picture has.
+    pub fn rows_at(&self, size: (u32, u32)) -> u32 {
+        let crop = self.crop_at(size);
+        let (_, height) = self.picture.size();
+        crop.height.min(height.saturating_sub(crop.y))
+    }
+
     /// Waits for the picture's decode and writes `size` of its crop (and of
     /// the coded rows below it, [`Self::take_rows`]) into `luma` and
     /// `chroma` by the GPU's copies, each plane's rows alone, as much as
@@ -661,25 +678,12 @@ impl AnnexBPicture {
             });
             written.push(Box::new(registration));
         }
-        let deadline = Deadline::default();
         // SAFETY: each destination is a plane's rows alone, in a view its
         // registration keeps mapped and pinned, which the caller lets the
         // GPU write and nothing else, for as long as `written` (its hold and
         // the registrations) lives.
-        let copied = unsafe {
-            (self.picture).write_into(
-                self.crop_at(size),
-                destinations,
-                written,
-                &deadline,
-                self.on_failed,
-            )
-        };
-        match copied {
-            Ok(Ok(())) => Ok(Ok(())),
-            Ok(Err(error)) => Ok(Err(format!("the GPU's copy failed: {error}").into())),
-            Err(error) => Err(self.failures.noted(error)),
-        }
+        let copied = unsafe { self.copy(size, destinations, written) }?;
+        Ok(copied.map_err(Unwritten::from))
     }
 
     /// [`Self::write_into`] into the GPU's own memory: `size` of the crop into `luma` and
@@ -769,22 +773,32 @@ impl AnnexBPicture {
             });
             written.push(Box::new(Arc::clone(plane.buffer)));
         }
-        let deadline = Deadline::default();
         // SAFETY: each destination is a plane's rows alone, in a buffer imported on the
         // picture's GPU and mapped in its context, which the caller lets the GPU write and
         // nothing else, for as long as `written` (its hold and the imports) lives.
+        unsafe { self.copy(size, destinations, written) }
+    }
+
+    /// The copy of [`Self::write_into`] and [`Self::write_planes_into_device`]: `size` of the crop
+    /// into `destinations`, keeping `written` until the GPU is done.
+    ///
+    /// # Safety
+    ///
+    /// As `Picture::write_into`'s: each destination is a plane's rows alone, which the GPU may
+    /// write and nothing else does, for as long as `written` lives.
+    unsafe fn copy(
+        &self,
+        size: (u32, u32),
+        destinations: Vec<Destination>,
+        written: Vec<Box<dyn Any + Send>>,
+    ) -> Result<Result<(), String>, Error> {
+        let (crop, deadline) = (self.crop_at(size), Deadline::default());
+        // SAFETY: the caller's destinations and hold, as this function's contract says.
         let copied = unsafe {
-            (self.picture).write_into(
-                self.crop_at(size),
-                destinations,
-                written,
-                &deadline,
-                self.on_failed,
-            )
+            (self.picture).write_into(crop, destinations, written, &deadline, self.on_failed)
         };
         match copied {
-            Ok(Ok(())) => Ok(Ok(())),
-            Ok(Err(error)) => Ok(Err(format!("the GPU's copy failed: {error}"))),
+            Ok(copied) => Ok(copied.map_err(|error| format!("the GPU's copy failed: {error}"))),
             Err(error) => Err(self.failures.noted(error)),
         }
     }

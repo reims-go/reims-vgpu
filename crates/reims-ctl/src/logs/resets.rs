@@ -1,13 +1,22 @@
 //! A Windows host's own record of display driver resets around a VM's last run, for a report's
 //! `display-resets.txt`: the System log's events of the provider `Display` with id 4101, which
 //! Windows writes when it reset a display driver that stopped responding (its timeout detection
-//! and recovery), and the files of `LiveKernelReports\WATCHDOG` in its folder, where it writes a
-//! live kernel dump of such a reset. A Vulkan device lost while Windows reset the driver is not
-//! the same fault as one lost while Windows reset nothing, and the library's lines cannot say
-//! which it was.
+//! and recovery); the Application log's reports of a live kernel dump; and the files of
+//! `LiveKernelReports\WATCHDOG` in its folder, where it writes such a dump. A Vulkan device lost
+//! while Windows reset the driver is not the same fault as one lost while Windows reset nothing,
+//! and the library's lines cannot say which it was.
 //!
-//! Both are read over a window around the VM's last run ([`window`]), from what the report holds
-//! already: the start the head of its QEMU log names, the last time on a line of the run (QEMU's
+//! A hang of one engine of the GPU ends the program's device with no event 4101: Windows resets
+//! that engine alone and writes a dump, which the folder shows to an administrator only. Its
+//! report in the Application log, `LiveKernelEvent` 141, is there for every user (**measured** on
+//! Windows 11 with a UHD Graphics 630: ten dumps in a day, no event 4101).
+//!
+//! A lost device can also be followed by a stop of Windows itself, its blue screen, which ends the
+//! VM and leaves nothing in the log. Windows records it at its next start, in the System log: the
+//! file has the first ones recorded since the run's start, however late the computer came back.
+//!
+//! The others are read over a window around the VM's last run ([`window`]), from what the report
+//! holds already: the start the head of its QEMU log names, the last time on a line of the run (QEMU's
 //! own lines, which `-msg timestamp=on` stamps, and the library's, which it stamps itself) and
 //! the log's last write.
 //!
@@ -17,6 +26,7 @@
 //! the folder's listing, it says so.
 
 use super::{first_lines, run_limited};
+use crate::build_version::civil_date;
 use crate::vm::Vm;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,7 +59,7 @@ const EVENTS_LIMIT: Duration = Duration::from_secs(30);
 const EVENTS_KEPT: usize = 100;
 
 /// What Windows PowerShell runs for the System log's display driver resets in a window
-/// ([`events_query`] puts the window's bounds in `@FROM@` and `@TO@`): each event on a line, its
+/// ([`bounded`] puts the window's bounds in `@FROM@` and `@TO@`): each event on a line, its
 /// time in UTC as [`utc`] writes it, its id, its provider and its message on one line, oldest
 /// first, never its computer or user; `none` where none is in the window, and `not read: <why>`
 /// where the log could not be read. It holds no double quote, which the quoting of a Windows
@@ -67,20 +77,81 @@ const EVENTS_QUERY: &str = "$ProgressPreference = 'SilentlyContinue'; \
     '{0} {1} {2}: {3}' -f $_.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ', \
     $c), $_.Id, $_.ProviderName, ($m -replace '\\s+', ' ').Trim() }";
 
+/// What it runs for the Application log's reports of live kernel dumps in a window, with the same
+/// bounds and the same words where there is none or no answer: each dump once, on a line, the time
+/// of its report in UTC, its kind, a code in hexadecimal, and its file's name. Windows reports a
+/// dump again and again while it is not sent, so one whose name gives a time (local, to the
+/// minute) before the window is left out.
+const DUMPS_QUERY: &str = "$ProgressPreference = 'SilentlyContinue'; \
+    $q = '*[System[Provider[@Name=''Windows Error Reporting''] and (EventID=1001) and \
+    TimeCreated[@SystemTime>=''@FROM@'' and @SystemTime<=''@TO@'']] and \
+    EventData[Data=''LiveKernelEvent'']]'; \
+    try { $e = @(Get-WinEvent -LogName Application -FilterXPath $q -MaxEvents @KEPT@ \
+    -ErrorAction Stop) } catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') \
+    { 'none' } else { 'not read: ' + $_.Exception.Message }; exit 0 }; \
+    if ($e.Count -ge @KEPT@) { 'the newest @KEPT@ reports only' }; \
+    $c = [Globalization.CultureInfo]::InvariantCulture; $seen = @{}; \
+    $from = [DateTimeOffset]::Parse('@FROM@', $c).UtcDateTime.AddMinutes(-1); \
+    $e | Sort-Object TimeCreated | ForEach-Object { \
+    $all = ($_.Properties | ForEach-Object { $_.Value }) -join ' '; \
+    $d = [regex]::Match($all, '[^\\\\\\s]+\\.dmp').Value; \
+    if (-not $d) { $d = 'no dump named' } elseif ($seen[$d]) { return }; $seen[$d] = 1; \
+    $m = [regex]::Match($d, '\\d{8}-\\d{4}').Value; \
+    if ($m -and [DateTime]::ParseExact($m, 'yyyyMMdd-HHmm', $c).ToUniversalTime() -lt $from) \
+    { return }; \
+    '{0} LiveKernelEvent {1}: {2}' -f \
+    $_.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ', $c), \
+    $_.Properties[5].Value, $d }";
+
+/// How many records of Windows' stops the file holds at most: the first ones since the run's start.
+const STOPS_KEPT: usize = 6;
+
+/// What it runs for the System log's records of Windows' own stops since the window opened, with
+/// the same words where there is none or no answer: each on a line, the time of its record, which
+/// is Windows' next start, in UTC, its id and what it names: the stop's code with its parameters
+/// (1001, or 1000 where Windows saved no dump), or a driver that may have caused it (1019).
+const STOPS_QUERY: &str = "$ProgressPreference = 'SilentlyContinue'; \
+    $q = '*[System[Provider[@Name=''Microsoft-Windows-WER-SystemErrorReporting''] and \
+    (EventID=1000 or EventID=1001 or EventID=1019) and \
+    TimeCreated[@SystemTime>=''@FROM@'']]]'; \
+    try { $e = @(Get-WinEvent -LogName System -FilterXPath $q -Oldest -MaxEvents @STOPS@ \
+    -ErrorAction Stop) } catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') \
+    { 'none' } else { 'not read: ' + $_.Exception.Message }; exit 0 }; \
+    $c = [Globalization.CultureInfo]::InvariantCulture; \
+    $e | ForEach-Object { '{0} event {1}: {2}' -f \
+    $_.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ', $c), \
+    $_.Id, $_.Properties[0].Value }";
+
 /// The span a report reads Windows' record over ([`window`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Window {
+pub(super) struct Window {
     /// Its first microsecond since 1970, UTC.
-    from: i64,
+    pub from: i64,
     /// Its last.
-    to: i64,
+    pub to: i64,
     /// How it was chosen, for the file's head.
-    rule: String,
+    pub rule: String,
 }
 
 /// `display-resets.txt` for `vm`, running where `running`: Windows' record of display driver
 /// resets over the window around its last run ([`window`]).
 pub fn report(vm: &Vm, running: bool) -> String {
+    let w = around(vm, running);
+    let root =
+        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let dumps = root.join(r"LiveKernelReports\WATCHDOG");
+    text(
+        &w,
+        &answer(&root, &bounded(EVENTS_QUERY, &w)),
+        &answer(&root, &bounded(DUMPS_QUERY, &w)),
+        (&dumps, &watchdog(&dumps, &w)),
+        &answer(&root, &bounded(STOPS_QUERY, &w)),
+    )
+}
+
+/// The window around the last run of `vm`, running where `running` ([`window`]), from an earlier
+/// run on where its GPU was lost ([`from_a_loss`]).
+pub(super) fn around(vm: &Vm, running: bool) -> Window {
     let log = vm.qemu_log();
     let (head, tail) = ends(&log);
     let written = std::fs::metadata(&log)
@@ -89,15 +160,40 @@ pub fn report(vm: &Vm, running: bool) -> String {
         .and_then(micros);
     let now = micros(SystemTime::now()).unwrap_or(0);
     let w = window(&head, &tail, running, written, now);
-    let root =
-        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-    let dumps = root.join(r"LiveKernelReports\WATCHDOG");
-    text(&w, &events(&root, &w), &dumps, &watchdog(&dumps, &w))
+    from_a_loss(w, &vm.logs_dir())
+}
+
+/// How a line goes that counts or tells a lost device: the library's degradation code.
+const LOST: &str = "rt-device-lost";
+
+/// `w`, open since the start of the oldest run in `logs`, the VM's kept logs, whose log's end tells
+/// of a lost GPU: someone who starts the VM again after a loss and then makes the report has the
+/// loss in an earlier log. The very first start's log, which is kept longest, is left out: what
+/// the system wrote then is past looking through.
+fn from_a_loss(w: Window, logs: &Path) -> Window {
+    let lost = (1..=4).rev().find_map(|n| {
+        let name = format!("qemu.{n}.log");
+        let (head, tail) = ends(&logs.join(&name));
+        let at = head_time(head.lines().next()?).or_else(|| head.lines().find_map(line_time))?;
+        (tail.contains(LOST) && at - BEFORE < w.from).then_some((name, at))
+    });
+    match lost {
+        Some((name, at)) => Window {
+            from: at - BEFORE,
+            rule: format!(
+                "from a minute before the start of logs/{name}, whose run lost its GPU; the last \
+                 run's own is {}",
+                w.rule
+            ),
+            ..w
+        },
+        None => w,
+    }
 }
 
 /// The first and the last [`END_BYTES`] of the file at `path` (all of it twice where it is no
 /// longer), each as text; empty where it cannot be read.
-fn ends(path: &Path) -> (String, String) {
+pub(super) fn ends(path: &Path) -> (String, String) {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(path) else {
         return (String::new(), String::new());
@@ -186,7 +282,7 @@ pub(super) fn head_time(line: &str) -> Option<i64> {
 /// The time a log line starts with, as QEMU's `-msg timestamp=on` and the library write it
 /// before the line's text and a space: UTC, `2026-12-12T07:31:34.026882Z`, the fraction left
 /// out where GLib, which writes QEMU's, has none. In microseconds since 1970.
-fn line_time(line: &str) -> Option<i64> {
+pub(super) fn line_time(line: &str) -> Option<i64> {
     let (stamp, _) = line.split_once(' ')?;
     let (date, time) = stamp.strip_suffix('Z')?.split_once('T')?;
     let (time, fraction) = time.split_once('.').unwrap_or((time, ""));
@@ -220,7 +316,7 @@ fn civil_secs(date: &str, time: &str) -> Option<i64> {
 
 /// Days since 1970-01-01 of the date `y`-`m`-`d` in the proleptic Gregorian calendar (Howard
 /// Hinnant's `days_from_civil`).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = y - i64::from(m <= 2);
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -229,26 +325,12 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// The date, (year, month, day), of the day `days` after 1970-01-01 in the proleptic Gregorian
-/// calendar (Howard Hinnant's `civil_from_days`).
-pub(super) fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(month <= 2), month, day)
-}
-
 /// `t`, microseconds since 1970, in UTC as the lines' times are written:
 /// `2026-12-12T07:31:34.026882Z`.
-fn utc(t: i64) -> String {
+pub(super) fn utc(t: i64) -> String {
     let (secs, us) = (t.div_euclid(MICROS), t.rem_euclid(MICROS));
     let (days, s) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    let (y, m, d) = civil_from_days(days);
+    let (y, m, d) = civil_date(days);
     let (h, min, s) = (s / 3_600, s / 60 % 60, s % 60);
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}.{us:06}Z")
 }
@@ -266,21 +348,21 @@ fn query_time(t: i64, up: bool) -> String {
     format!("{}Z", &whole[..whole.len() - 4])
 }
 
-/// [`EVENTS_QUERY`] over `w`.
-fn events_query(w: &Window) -> String {
-    EVENTS_QUERY
+/// `query`, [`EVENTS_QUERY`], [`DUMPS_QUERY`] or [`STOPS_QUERY`], over `w`.
+fn bounded(query: &str, w: &Window) -> String {
+    query
         .replace("@FROM@", &query_time(w.from, false))
         .replace("@TO@", &query_time(w.to, true))
         .replace("@KEPT@", &EVENTS_KEPT.to_string())
+        .replace("@STOPS@", &STOPS_KEPT.to_string())
 }
 
-/// The System log's display driver resets in `w` ([`EVENTS_QUERY`]), from Windows PowerShell
-/// under `root`, the Windows folder, which every Windows has, under [`EVENTS_LIMIT`].
-fn events(root: &Path, w: &Window) -> String {
+/// What Windows PowerShell under `root`, the Windows folder, which every Windows has, answers to
+/// `query`, under [`EVENTS_LIMIT`]; `none` where it writes nothing.
+fn answer(root: &Path, query: &str) -> String {
     let mut cmd = Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
-    let query = events_query(w);
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &query]);
-    let said = first_lines(run_limited(cmd, EVENTS_LIMIT), "powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", query]);
+    let said = first_lines(run_limited(&mut cmd, EVENTS_LIMIT), "powershell");
     if said.is_empty() { "none".into() } else { said }
 }
 
@@ -336,15 +418,27 @@ fn unlisted(e: &std::io::Error) -> String {
     }
 }
 
-/// `display-resets.txt`: its head, the window `w`, then `events`, the System log's resets, and
-/// `dumps`, the listing of the folder `dir`.
-fn text(w: &Window, events: &str, dir: &Path, dumps: &str) -> String {
+/// `display-resets.txt`: its head, the window `w`, then `events`, the System log's resets,
+/// `reports`, the Application log's of live kernel dumps, `dumps`, the listing of the folder
+/// `dir`, and `stops`, the System log's stops of Windows.
+fn text(
+    w: &Window,
+    events: &str,
+    reports: &str,
+    (dir, dumps): (&Path, &str),
+    stops: &str,
+) -> String {
     format!(
         "Windows' record of display driver resets around the VM's last run, to compare with the \
          times of logs/qemu.log's lines (UTC).\n\
          window: {} to {}, {}\n\n\
          == the System log's display driver resets (Display, event 4101)\n{events}\n\n\
-         == live kernel dumps in {}, written in the window\n{dumps}\n",
+         == the Application log's live kernel dumps (LiveKernelEvent; 141: an engine of the GPU \
+         stopped responding and was reset, 117: the display driver was)\n{reports}\n\n\
+         == live kernel dumps in {}, written in the window\n{dumps}\n\n\
+         == the System log's first {STOPS_KEPT} records of a stop of Windows itself (a blue \
+         screen) since the window opened, written at its next start (1000 and 1001: the stop code, 1019: a \
+         driver that may have caused it)\n{stops}\n",
         utc(w.from),
         utc(w.to),
         w.rule,
@@ -458,6 +552,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_window_reaches_back_to_an_earlier_run_that_lost_its_gpu() {
+        let env = crate::testenv::Env::new("resets-back");
+        let write = |name: &str, day: u32, end: &str| {
+            let text = format!("reims-ctl 1 started mac at 2026-12-{day} 15:31:33 +0800\n{end}\n");
+            std::fs::write(env.root.join(name), text).unwrap();
+        };
+        let last = Window {
+            from: AT,
+            to: AT + 600 * MICROS,
+            rule: "from a, to b".into(),
+        };
+        write(
+            "qemu.1.log",
+            11,
+            "reims-vgpu: degradation counts: rt-device-lost 3",
+        );
+        write("qemu.2.log", 10, "it ended well");
+        assert_eq!(from_a_loss(last.clone(), &env.root.join("none")), last);
+        let w = from_a_loss(last.clone(), &env.root);
+        assert_eq!(utc(w.from), "2026-12-11T07:30:33.000000Z");
+        assert_eq!(w.to, last.to);
+        assert_eq!(
+            w.rule,
+            "from a minute before the start of logs/qemu.1.log, whose run lost its GPU; the last \
+             run's own is from a, to b"
+        );
+    }
+
     /// The query reads the System log's events of Display with id 4101 between the window's
     /// bounds, to the millisecond outward, and prints no event's computer or user; it holds no
     /// double quote, which Windows' quoting of a process's arguments would escape
@@ -468,7 +591,7 @@ mod tests {
             to: AT + 1,
             rule: String::new(),
         };
-        let q = events_query(&w);
+        let q = bounded(EVENTS_QUERY, &w);
         assert!(
             q.contains(
                 "$q = '*[System[Provider[@Name=''Display''] and (EventID=4101) and \
@@ -483,6 +606,60 @@ mod tests {
         );
         assert!(
             !q.contains('"') && !q.contains("@FROM@") && !q.contains("@KEPT@"),
+            "{q}"
+        );
+        assert!(!q.contains("MachineName") && !q.contains("UserId"), "{q}");
+    }
+
+    /// The query for a hang of one GPU engine, which no event 4101 tells, reads the Application
+    /// log's reports of live kernel dumps in the window, each dump once and none from before it,
+    /// and prints a report's time, kind and file name alone; it holds no double quote either
+    #[test]
+    fn the_dumps_query_reads_engine_hangs_in_the_window() {
+        let w = Window {
+            from: AT,
+            to: AT + 1,
+            rule: String::new(),
+        };
+        let q = bounded(DUMPS_QUERY, &w);
+        assert!(
+            q.contains(
+                "$q = '*[System[Provider[@Name=''Windows Error Reporting''] and (EventID=1001) \
+                 and TimeCreated[@SystemTime>=''2026-12-12T07:31:34.026Z'' and \
+                 @SystemTime<=''2026-12-12T07:31:34.027Z'']] and \
+                 EventData[Data=''LiveKernelEvent'']]';"
+            ) && q.contains("Parse('2026-12-12T07:31:34.026Z', $c)"),
+            "{q}"
+        );
+        assert!(
+            !q.contains('"') && !q.contains("@FROM@") && !q.contains("@TO@"),
+            "{q}"
+        );
+        assert!(!q.contains("MachineName") && !q.contains("UserId"), "{q}");
+    }
+
+    /// The query for a stop of Windows reads the first records of one since the window opened, with
+    /// no end, as Windows writes them at its next start, and prints a record's time,
+    /// id and first value alone;
+    /// it holds no double quote either
+    #[test]
+    fn the_stops_query_reads_blue_screens_since_the_run() {
+        let w = Window {
+            from: AT,
+            to: AT + 1,
+            rule: String::new(),
+        };
+        let q = bounded(STOPS_QUERY, &w);
+        assert!(
+            q.contains(
+                "$q = '*[System[Provider[@Name=''Microsoft-Windows-WER-SystemErrorReporting''] \
+                 and (EventID=1000 or EventID=1001 or EventID=1019) and \
+                 TimeCreated[@SystemTime>=''2026-12-12T07:31:34.026Z'']]]';"
+            ) && q.contains("-Oldest -MaxEvents 6 "),
+            "{q}"
+        );
+        assert!(
+            !q.contains('"') && !q.contains("@FROM@") && !q.contains("@STOPS@"),
             "{q}"
         );
         assert!(!q.contains("MachineName") && !q.contains("UserId"), "{q}");
@@ -531,7 +708,7 @@ mod tests {
 
     /// The file says what it is, the window and its rule, then each part under its title
     #[test]
-    fn the_file_holds_the_window_and_both_parts() {
+    fn the_file_holds_the_window_and_its_parts() {
         let w = Window {
             from: AT,
             to: AT + 600 * MICROS,
@@ -539,7 +716,13 @@ mod tests {
         };
         let dir = Path::new(r"C:\Windows\LiveKernelReports\WATCHDOG");
         assert_eq!(
-            text(&w, "none", dir, "not listed: why"),
+            text(
+                &w,
+                "none",
+                "2026-12-12T07:33:00.000000Z LiveKernelEvent 141: WATCHDOG-20261212-1533.dmp",
+                (dir, "not listed: why"),
+                "2026-12-12T07:40:12.000000Z event 1001: 0x0000007e (0x0, 0x0, 0x0, 0x0)"
+            ),
             "Windows' record of display driver resets around the VM's last run, to compare with \
              the times of logs/qemu.log's lines (UTC).\n\
              window: 2026-12-12T07:31:34.026882Z to 2026-12-12T07:41:34.026882Z, from a, to b\n\
@@ -547,9 +730,18 @@ mod tests {
              == the System log's display driver resets (Display, event 4101)\n\
              none\n\
              \n\
+             == the Application log's live kernel dumps (LiveKernelEvent; 141: an engine of the \
+             GPU stopped responding and was reset, 117: the display driver was)\n\
+             2026-12-12T07:33:00.000000Z LiveKernelEvent 141: WATCHDOG-20261212-1533.dmp\n\
+             \n\
              == live kernel dumps in C:\\Windows\\LiveKernelReports\\WATCHDOG, written in the \
              window\n\
-             not listed: why\n"
+             not listed: why\n\
+             \n\
+             == the System log's first 6 records of a stop of Windows itself (a blue screen) \
+             since the window opened, written at its next start (1000 and 1001: the stop code, \
+             1019: a driver that may have caused it)\n\
+             2026-12-12T07:40:12.000000Z event 1001: 0x0000007e (0x0, 0x0, 0x0, 0x0)\n"
         );
     }
 }

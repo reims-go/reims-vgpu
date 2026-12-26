@@ -31,21 +31,23 @@
 //! part way is continued by the next, and an installer already there is checked against Apple's
 //! chunklists and kept. One reims-util at a time writes there ([`lock`]).
 
+use crate::ask::ask;
 use crate::opencore::Identity;
 use crate::paths;
-use crate::prebuilt::{self, Kext};
+use crate::prebuilt::{self, Kext, WifiDrivers};
 use crate::vm::Graphics;
+use crate::work::DownloadLine;
 use anyhow::{Context, Result, bail};
+pub(crate) use reims_restore::pipeline::size;
 use serde::Deserialize;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 pub const REPO: &str = "https://github.com/reims-go/reims-util";
 /// The commit [`install`] installs.
-pub const REV: &str = "208148610e28b64bbe2f39135cfb438cfc32994c";
+pub const REV: &str = "3431141ca2cbdee2572f80e8418a3a4181419ac5";
 
 /// The reims-util binary: `REIMS_CTL_UTIL`, else the one beside reims-ctl, where both are
 /// installed, else the first on PATH.
@@ -53,19 +55,12 @@ pub fn binary() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("REIMS_CTL_UTIL") {
         return Ok(paths::native(PathBuf::from(p)));
     }
-    let beside = beside();
-    let on_path: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| {
-            std::env::split_paths(&p)
-                .map(|d| d.join(UTIL_FILE))
-                .collect()
-        })
-        .unwrap_or_default();
-    beside
-        .into_iter()
-        .chain(on_path)
-        .find(|p| p.is_file())
-        .context("reims-util is not installed: run reims-ctl update, which installs it")
+    beside().or_else(|| which(UTIL_FILE)).with_context(|| {
+        format!(
+            "reims-util is not installed: {}, which installs it",
+            crate::install::run_install_again()
+        )
+    })
 }
 
 /// cargo's file name: `cargo`, and `cargo.exe` on Windows.
@@ -119,12 +114,12 @@ pub fn stale(bin: &Path) -> Option<String> {
     let commit = installed_commit(bin)?;
     (commit != REV).then(|| {
         format!(
-            "{} is reims-util's commit {}, not {}, the one this reims-ctl runs: reims-ctl update \
-             installs it (or {}, where reims-ctl was installed without it)",
+            "{} is reims-util's commit {}, not {}, the one this reims-ctl runs: {}, which \
+             installs it",
             bin.display(),
             &commit[..commit.len().min(7)],
             &REV[..7],
-            crate::install::INSTALL_SCRIPT
+            crate::install::run_install_again()
         )
     })
 }
@@ -142,9 +137,10 @@ pub fn before_update_opencore(stale: Option<&str>) -> String {
     stale.map(|n| format!("{n}; then ")).unwrap_or_default()
 }
 
-/// `reims-util --version`: "reims-util 0.1.0".
+/// `reims-util --version`: "reims-util 2026-12-25.03cc8f5", the version of the commit it was built
+/// from.
 pub fn version(bin: &Path) -> Option<String> {
-    let o = Command::new(bin).arg("--version").output().ok()?;
+    let o = ask(Command::new(bin).arg("--version")).ok()?;
     let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
     (o.status.success() && !v.is_empty()).then_some(v)
 }
@@ -163,7 +159,11 @@ pub fn install(repo: &Path) -> Result<()> {
         })
         .context("cargo is not installed")?;
     // An earlier commit's build there would be installed as this one's (the module's doc).
-    let target = paths::cache_dir().join("util-target");
+    // The installer names a directory where the cache's path is one the build cannot read
+    // (scripts/install-ctl.sh, BUILDS).
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(paths::cache_dir, |d| repo.join(d))
+        .join("util-target");
     let _ = std::fs::remove_dir_all(&target);
     let status = Command::new(&cargo)
         .args([
@@ -328,20 +328,24 @@ struct Smbios {
     serial: String,
 }
 
-/// The arguments that add kexts to the OpenCore image of a VM on `graphics`: on reims-vgpu's own
-/// device, each of the guest's kexts ([`prebuilt::guest_kexts`], written to the data directory
-/// first), in the set's order, which is the order OpenCore loads them in; none on another.
-pub fn kext_args(graphics: Graphics) -> Result<Vec<String>> {
+/// The arguments that add kexts to the OpenCore image of a VM on `graphics`, with `drivers` for its
+/// Wi-Fi card: on reims-vgpu's own device, each of the guest's kexts the VM is to have
+/// ([`Kext::is_for`]; [`prebuilt::guest_kexts`], written to the data directory first), in the set's
+/// order, which is the order OpenCore loads them in; none on another.
+pub fn kext_args(graphics: Graphics, drivers: WifiDrivers) -> Result<Vec<String>> {
     if graphics != Graphics::ReimsVgpu {
         return Ok(Vec::new());
     }
-    add_kexts(prebuilt::set()?, &prebuilt::guest_kexts()?)
+    let bundles = prebuilt::guest_kexts()?;
+    let all = prebuilt::set()?.iter().zip(bundles);
+    let (set, bundles): (Vec<_>, Vec<_>) = all.filter(|(k, _)| k.is_for(drivers)).unzip();
+    add_kexts(&set, &bundles)
 }
 
 /// `--add-kext PATH[,MIN[,MAX]]` for each of `set`, at `bundles`: its bundle's path, then the
 /// Darwin versions it loads on, as reims-util takes them. A bound only of the newest is given
 /// with the oldest, 0.0.0, before it.
-fn add_kexts(set: &[Kext], bundles: &[PathBuf]) -> Result<Vec<String>> {
+fn add_kexts(set: &[&Kext], bundles: &[PathBuf]) -> Result<Vec<String>> {
     let mut args = Vec::new();
     for (k, b) in set.iter().zip(bundles) {
         let mut v = b
@@ -379,7 +383,7 @@ pub fn opencore(
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
     let args = opencore_args(mac, version, kexts, prev_lang);
-    make_opencore(image, &args, None, progress)
+    make_opencore(image, &args, progress)
 }
 
 /// The arguments that make a new Mac's image: [`opencore`]'s.
@@ -408,7 +412,6 @@ pub fn opencore_as(
     show_picker: bool,
     kexts: &[String],
     prev_lang: &str,
-    preboot_input: Option<&Path>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
     let mut args = identity_args(id, prev_lang);
@@ -417,7 +420,7 @@ pub fn opencore_as(
         args.push("--show-picker".to_string());
     }
     args.extend(kexts.iter().cloned());
-    make_opencore(image, &args, preboot_input, progress)
+    make_opencore(image, &args, progress)
 }
 
 /// Makes an OpenCore image at `image` presenting the Mac `id`, with `OVMF_CODE.fd` and
@@ -433,7 +436,7 @@ pub fn opencore_presenting(
 ) -> Result<()> {
     let mut args = identity_args(id, prev_lang);
     args.extend(kexts.iter().cloned());
-    make_opencore(image, &args, None, progress)
+    make_opencore(image, &args, progress)
 }
 
 /// The arguments that make reims-util's image present the Mac `id`, in the installer's language
@@ -460,17 +463,9 @@ fn lang_args(args: &mut Vec<String>, prev_lang: &str) {
     }
 }
 
-fn make_opencore(
-    image: &Path,
-    args: &[String],
-    preboot_input: Option<&Path>,
-    progress: &mut dyn FnMut(&str),
-) -> Result<()> {
+fn make_opencore(image: &Path, args: &[String], progress: &mut dyn FnMut(&str)) -> Result<()> {
     let mut all: Vec<&OsStr> = vec!["opencore".as_ref(), "-o".as_ref(), image.as_os_str()];
     all.extend(args.iter().map(OsStr::new));
-    if let Some(dir) = preboot_input {
-        all.extend([OsStr::new("--preboot-input"), dir.as_os_str()]);
-    }
     let r = run(&all, progress)?;
     if let Ok(o) = serde_json::from_value::<OpencoreResult>(r) {
         progress(&format!(
@@ -518,23 +513,13 @@ pub fn model_memory_error_correction(model: &str) -> Option<u8> {
 }
 
 /// The memory slots of the Mac `model`, of those an OpenCore image reims-util makes presents
-/// ([`model_for`]), which System Information lists: the iMac20,1's four SO-DIMM slots (SMBIOS's
-/// Form Factor 13). None for another model, whose slots reims-ctl does not know.
-pub fn model_memory_slots(model: &str) -> Option<MemorySlots> {
+/// ([`model_for`]), which System Information lists: the iMac20,1's four, for SO-DIMMs. None for
+/// another model, whose slots reims-ctl does not know.
+pub fn model_memory_slots(model: &str) -> Option<u16> {
     match model {
-        "iMac20,1" => Some(MemorySlots {
-            count: 4,
-            form_factor: 0x0D,
-        }),
+        "iMac20,1" => Some(4),
         _ => None,
     }
-}
-
-/// A Mac's memory slots ([`model_memory_slots`]): how many there are, and their SMBIOS Form Factor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MemorySlots {
-    pub count: u16,
-    pub form_factor: u8,
 }
 
 /// The Mac `model` as reims-ctl names it, where it says which Mac a VM's image presents: with the
@@ -572,9 +557,19 @@ enum Event {
 }
 
 /// Runs reims-util with `--json` and `args`, passing its steps and notes to `progress`, and its
-/// progress as a whole percent of its step, at most once a second but for the first and the
-/// last; returns its result.
+/// progress as [`DownloadLine`] tells it, at most once a second but for the first and the last;
+/// returns its result. Where the computer has no network at all ([`crate::os::no_network`]), its
+/// second try is its last ([`Offline`]).
 fn run(args: &[&OsStr], progress: &mut dyn FnMut(&str)) -> Result<serde_json::Value> {
+    run_on(args, progress, &crate::os::no_network)
+}
+
+/// [`run`], with `no_network` telling whether the computer has none.
+fn run_on(
+    args: &[&OsStr],
+    progress: &mut dyn FnMut(&str),
+    no_network: &dyn Fn() -> bool,
+) -> Result<serde_json::Value> {
     let bin = binary()?;
     // A stale reims-util is said once a process, at the first run.
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -603,7 +598,8 @@ fn run(args: &[&OsStr], progress: &mut dyn FnMut(&str)) -> Result<serde_json::Va
         s
     });
     let mut step = String::new();
-    let mut shown: Option<(u64, Instant)> = None;
+    let mut shown = DownloadLine::default();
+    let mut offline = Offline::default();
     let mut result = None;
     let stdout = child.stdout.take().context("reims-util's output")?;
     for line in BufReader::new(stdout).lines() {
@@ -613,27 +609,24 @@ fn run(args: &[&OsStr], progress: &mut dyn FnMut(&str)) -> Result<serde_json::Va
         match event {
             Event::Step { message } => {
                 step = lower_first(&message);
-                shown = None;
+                shown = DownloadLine::default();
+                offline.step();
                 progress(&step);
             }
-            Event::Note { message } => progress(&message),
+            Event::Note { message } => {
+                if offline.gives_up(&message, no_network) {
+                    // What it has of the file stays, and the next run goes on from there.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let what = if step.is_empty() { "reims-util" } else { &step };
+                    bail!("{what}: this computer has no network connection");
+                }
+                progress(&message)
+            }
             Event::Progress { done, total } => {
-                let (at, last, text) = match total {
-                    Some(t) if t > 0 => {
-                        let pct = done.min(t) * 100 / t;
-                        (pct, pct == 100, format!("{step}: {pct}% of {}", size(t)))
-                    }
-                    // Nothing yet of a size not known yet says nothing.
-                    _ if done == 0 => continue,
-                    _ => (done / 100_000_000, false, format!("{step}: {}", size(done))),
-                };
-                let due = match shown {
-                    None => true,
-                    Some((a, t)) => a != at && (last || t.elapsed() >= Duration::from_secs(1)),
-                };
-                if due {
-                    shown = Some((at, Instant::now()));
-                    progress(&text);
+                offline.progress(done);
+                if let Some(line) = shown.line(&step, done, total) {
+                    progress(&line);
                 }
             }
             Event::Done { result: r } => result = Some(Ok(r)),
@@ -649,6 +642,36 @@ fn run(args: &[&OsStr], progress: &mut dyn FnMut(&str)) -> Result<serde_json::Va
     }
 }
 
+/// Whether a run of reims-util goes on trying with no network. It tries a failed request ten times
+/// more, for three and a half minutes where each fails at once, which suits a server that is down
+/// or a connection that comes back; a start that only wanted a new OpenCore image would stand as
+/// long on a computer that is offline. So with no network at all, the second failure is the last,
+/// unless bytes have arrived in this run: a long download then waits for its network as before.
+#[derive(Default)]
+struct Offline {
+    failures: u32,
+    /// Where this step's download began, which is not 0 for one that goes on from an earlier run.
+    began: Option<u64>,
+    arrived: bool,
+}
+
+impl Offline {
+    fn step(&mut self) {
+        self.began = None;
+    }
+
+    fn progress(&mut self, done: u64) {
+        self.arrived |= done > *self.began.get_or_insert(done);
+    }
+
+    /// Whether `note` is the failure to stop at. reims-util notes each one it tries again after
+    /// as `<why>: trying again in 2 s`.
+    fn gives_up(&mut self, note: &str, no_network: &dyn Fn() -> bool) -> bool {
+        self.failures += u32::from(note.contains(": trying again in "));
+        self.failures >= 2 && !self.arrived && no_network()
+    }
+}
+
 /// "Downloading OpenCore 1.0.8" as reims-ctl's steps read: "downloading OpenCore 1.0.8". A step
 /// that starts with a name, "OVMF …", stays as it is.
 fn lower_first(s: &str) -> String {
@@ -658,15 +681,6 @@ fn lower_first(s: &str) -> String {
             a.to_lowercase().chain(s[a.len_utf8()..].chars()).collect()
         }
         _ => s.to_string(),
-    }
-}
-
-/// "6 MB", "1.1 GB".
-pub(crate) fn size(bytes: u64) -> String {
-    if bytes < 1_000_000_000 {
-        format!("{} MB", bytes.div_ceil(1_000_000))
-    } else {
-        format!("{:.1} GB", bytes as f64 / 1e9)
     }
 }
 
@@ -713,8 +727,9 @@ fn cache_where_reims_ctl_does(cmd: &mut Command) {
 }
 
 /// The installers directory's lock, held while it lives: two VMs made from the same macOS at
-/// once share one download, rather than both writing its file. The lock goes with reims-ctl,
-/// and reims-util, which does not inherit it, ends with reims-ctl ([`end_with_parent`]).
+/// once share one download, rather than both writing its file. The lock goes with reims-ctl, and
+/// reims-util does not inherit it; on Linux reims-util ends with reims-ctl ([`end_with_parent`]),
+/// and elsewhere one may still write the file after a reims-ctl that was killed.
 struct Lock {
     _file: std::fs::File,
 }
@@ -747,6 +762,7 @@ mod tests {
     #[test]
     fn a_child_ends_with_the_thread_that_started_it() {
         use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
         let mut child = std::thread::spawn(|| {
             let mut cmd = Command::new("sleep");
             cmd.arg("60");
@@ -833,7 +849,8 @@ mod tests {
     fn a_failed_renewal_names_a_stale_reims_util_s_fix_first() {
         assert_eq!(before_update_opencore(None), "");
         let note = "/u/bin/reims-util is reims-util's commit 7867384, not 0c13352, the one this \
-                    reims-ctl runs: reims-ctl update installs it";
+                    reims-ctl runs: run scripts/install-ctl.sh in your reims-vgpu checkout, which \
+                    installs it";
         let first = before_update_opencore(Some(note));
         assert!(first.starts_with(note), "{first}");
         assert!(first.ends_with("; then "), "{first}");
@@ -860,11 +877,7 @@ mod tests {
     /// The iMac20,1 has four SO-DIMM slots; another model's slots are unknown.
     #[test]
     fn a_macs_memory_has_the_slots_the_mac_has() {
-        let imac = MemorySlots {
-            count: 4,
-            form_factor: 13,
-        };
-        assert_eq!(model_memory_slots("iMac20,1"), Some(imac));
+        assert_eq!(model_memory_slots("iMac20,1"), Some(4));
         assert_eq!(model_memory_slots("iMacPro1,1"), None);
         assert_eq!(model_memory_slots("MacPro7,1"), None);
     }
@@ -973,7 +986,7 @@ mod tests {
             .map(|n| PathBuf::from(format!("/d/kexts-1/{n}.kext")))
             .collect();
         assert_eq!(
-            add_kexts(SET, &at).unwrap(),
+            add_kexts(&SET.iter().collect::<Vec<_>>(), &at).unwrap(),
             [
                 "--add-kext",
                 "/d/kexts-1/A.kext,25.4.0,25.99.99",
@@ -986,8 +999,12 @@ mod tests {
             ]
         );
         let comma = vec![PathBuf::from("/d,e/A.kext")];
-        assert!(add_kexts(&SET[..1], &comma).is_err());
-        assert!(kext_args(Graphics::VmwareSvga).unwrap().is_empty());
+        assert!(add_kexts(&[&SET[0]], &comma).is_err());
+        assert!(
+            [WifiDrivers::None, WifiDrivers::WithAwdl]
+                .into_iter()
+                .all(|d| kext_args(Graphics::VmwareSvga, d).unwrap().is_empty())
+        );
     }
 
     #[test]
@@ -1139,5 +1156,47 @@ not json
         assert!(e.ends_with(": oops"), "{e}");
         drop(env);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// With no network, a run of reims-util ends at its second failure and says why, and
+    /// reims-util with it. With a network, or once bytes have arrived, it tries on.
+    #[test]
+    fn a_download_with_no_network_gives_up_at_its_second_failure() {
+        let env = crate::testenv::Env::new("util-offline");
+        let failed = "io: Network is unreachable (os error 101): trying again in";
+        let script = |events: &str, then: &str| {
+            crate::testenv::program(
+                &env.root.join("reims-util"),
+                &format!("#!/bin/sh\ncat <<'EOF'\n{events}\nEOF\n{then}\n"),
+            )
+        };
+        let step = r#"{"event":"step","message":"Downloading OpenCore 1.0.8"}"#;
+        let note = |s: u32| format!(r#"{{"event":"note","message":"{failed} {s} s"}}"#);
+        let at = |done: u64| format!(r#"{{"event":"progress","done":{done},"total":100}}"#);
+        let done = r#"{"event":"done","result":{}}"#;
+        let ran = |offline: bool| {
+            let mut seen = Vec::new();
+            let r = run_on(&[], &mut |s| seen.push(s.to_string()), &|| offline);
+            let r = r.map(|_| ()).map_err(|e| format!("{e:#}"));
+            (r, seen.iter().filter(|s| s.contains(failed)).count())
+        };
+
+        // One that goes on from an earlier run's 40 bytes: none arrived in this one.
+        let began = [step.to_string(), at(40), note(2), note(4)].join("\n");
+        let bin = script(&began, "exec sleep 120");
+        env.set("REIMS_CTL_UTIL", &bin);
+        let started = std::time::Instant::now();
+        let why = "downloading OpenCore 1.0.8: this computer has no network connection";
+        assert_eq!(ran(true), (Err(why.to_string()), 1));
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+
+        script(&format!("{began}\n{done}"), "");
+        assert_eq!(ran(false), (Ok(()), 2));
+        let arrived = [step, &at(40), &at(60), &note(2), &note(4), done].join("\n");
+        script(&arrived, "");
+        assert_eq!(ran(true), (Ok(()), 2));
+        // One failure alone is tried again.
+        script(&[step, &note(2), done].join("\n"), "");
+        assert_eq!(ran(true), (Ok(()), 1));
     }
 }

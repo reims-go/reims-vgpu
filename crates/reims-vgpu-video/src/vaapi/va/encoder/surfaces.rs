@@ -4,6 +4,9 @@
 //! the last column and row. A 4:2:2 frame is not uploaded: its Y210 input
 //! is one plane, and its samples reach it repacked by another device
 //! alone (`VideoEncoder::encode_target`), never by the CPU.
+//!
+//! A change of how an NV12 frame is uploaded raises
+//! [`super::trial::HEVC_TRIAL`], as a trial's verdict is on its uploads too.
 
 use std::sync::Arc;
 
@@ -21,15 +24,6 @@ pub(crate) fn va_format(format: InputFormat) -> (u32, u32) {
         InputFormat::Nv12 => (ffi::VA_RT_FORMAT_YUV420, ffi::VA_FOURCC_NV12),
         InputFormat::P010 => (enc::VA_RT_FORMAT_YUV420_10, enc::VA_FOURCC_P010),
         InputFormat::P210 => (ffi::VA_RT_FORMAT_YUV422_10, ffi::VA_FOURCC_Y210),
-    }
-}
-
-/// The planes of an input surface of `format`: a luma plane and an interleaved chroma plane, or
-/// Y210's one.
-pub(crate) fn surface_planes(format: InputFormat) -> usize {
-    match format {
-        InputFormat::Nv12 | InputFormat::P010 => 2,
-        InputFormat::P210 => 1,
     }
 }
 
@@ -129,8 +123,8 @@ impl Drop for Lent {
 }
 
 /// How frames reach their surfaces.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UploadMethod {
+#[derive(Clone, Copy)]
+enum UploadMethod {
     /// Mapping the surface itself (`vaDeriveImage`).
     Derive,
     /// Writing an image and copying it in (`vaPutImage`).
@@ -169,15 +163,6 @@ impl Uploader {
         }
     }
 
-    pub(crate) fn method(&self) -> Option<UploadMethod> {
-        self.method
-    }
-
-    /// Uses `method` from now on.
-    pub(crate) fn force(&mut self, method: UploadMethod) {
-        self.method = Some(method);
-    }
-
     /// Checks that the frame's planes hold the picture.
     fn check_planes(&self, frame: &InputFrame<'_>) -> Result<(), Error> {
         let row = usize::try_from(self.width)
@@ -202,8 +187,9 @@ impl Uploader {
     }
 
     /// Copies `frame` into `surface`. The first upload finds the method:
-    /// `vaDeriveImage` where the driver maps the surface, else
-    /// `vaPutImage`.
+    /// `vaDeriveImage` where the driver maps the surface, else `vaPutImage`; on Windows the first
+    /// alone, as `vaon12`'s `vaPutImage` writes the luma wrong (docs/video/devices.md, "HEVC on
+    /// Windows").
     pub(crate) fn upload(&mut self, frame: &InputFrame<'_>, surface: &Lent) -> Result<(), Error> {
         if self.format == InputFormat::P210 {
             return Err(Error::Unsupported(
@@ -224,6 +210,7 @@ impl Uploader {
                 // The GPU did not finish what the map waited for: no
                 // method is found by it.
                 Err(error @ Error::Stalled(_)) => Err(error),
+                Err(error) if cfg!(windows) => Err(error),
                 Err(_) => {
                     self.upload_put(frame, surface)?;
                     self.method = Some(UploadMethod::PutImage);

@@ -29,24 +29,33 @@
 //! A disk QEMU reads as neither qcow2 nor raw, a VDI, VMDK or VHD among them, is converted to
 //! qcow2 in the VM's directory at a create, copied or given to use in place alike, the original
 //! only read ([`foreign_disk`], [`convert_disk`]); one whose conversion would not keep the same
-//! disk (encrypted, over a backing file, or holding snapshots) is refused. A start refuses such a
-//! disk, with how to convert it ([`check_disk_format`]).
+//! disk (encrypted, or holding snapshots) is refused. A start refuses such a disk, with how to
+//! convert it ([`check_disk_format`]).
+//!
+//! A disk to copy that lies over a backing file, which holds what the disk itself doesn't, is
+//! copied with all the images under it into one qcow2 disk, so the new VM needs none of them. It
+//! is refused where one of them can't be opened. An encrypted qcow2 disk, which no VM can open, is
+//! refused.
 
+use crate::ask::{LIMIT, LONG, ask, ask_within};
 use crate::copy;
+use crate::gpu;
 use crate::host::{Host, Profile};
 use crate::install;
 use crate::ipsw;
 use crate::opencore::{self, Identity};
-use crate::paths;
+use crate::paths::{self, file_name};
+use crate::prebuilt::WifiDrivers;
 use crate::reims_util::{self, Download};
 use crate::restore::{self, Restorer};
 use crate::vm::*;
 use anyhow::{Context, Result, bail};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportMode {
@@ -80,6 +89,8 @@ pub struct Spec {
     pub dir: Option<PathBuf>,
     pub profile: Option<Profile>,
     pub cpus: Option<u32>,
+    /// The threads of each core, of an x86-64 VM's ([`cpu_layout`]).
+    pub threads_per_core: Option<u32>,
     pub memory_mib: Option<u64>,
     pub disk: Option<DiskSource>,
     /// The graphics device; none for the default, reims-vgpu's own.
@@ -91,12 +102,13 @@ pub struct Spec {
     /// Its network card: on unless said off (an offline installer installs best without one). Off,
     /// an arm64 VM keeps its card, on no backend (`qemu::nic`).
     pub network: bool,
+    /// The host's Wi-Fi and Bluetooth ([`crate::wireless`]): off unless said on.
+    pub wireless: bool,
     pub ssh_port: Option<u16>,
     /// The host ports forwarded into the guest over user networking ([`Forward`]).
     pub forwards: Vec<Forward>,
     pub mac: Option<String>,
     // q35
-    pub disk_cache: Option<DiskCache>,
     /// macOS to download from Apple, for the installer.
     pub macos: Option<Download>,
     pub opencore: Option<PathBuf>,
@@ -105,8 +117,8 @@ pub struct Spec {
     /// leaves it unset, so the installer asks.
     pub prev_lang: String,
     // vmapple
-    /// The IPSW an arm64 VM's macOS is restored from: its path, or `latest`, the current macOS,
-    /// downloaded from Apple (ipsw.rs).
+    /// The IPSW an arm64 VM's macOS is restored from: its path, or a release downloaded from
+    /// Apple, `latest` (the newest supported macOS), a version or a build (ipsw.rs).
     pub ipsw: Option<String>,
 }
 
@@ -117,6 +129,7 @@ impl Spec {
             dir: None,
             profile: None,
             cpus: None,
+            threads_per_core: None,
             memory_mib: None,
             disk: None,
             graphics: None,
@@ -125,10 +138,10 @@ impl Spec {
             logs: false,
             audio: true,
             network: true,
+            wireless: false,
             ssh_port: None,
             forwards: Vec::new(),
             mac: None,
-            disk_cache: None,
             macos: None,
             opencore: None,
             installer: None,
@@ -138,11 +151,46 @@ impl Spec {
     }
 }
 
+/// A host that a test or a picture has in the place of its own: its cores, the logical CPUs a
+/// process may run on, and its RAM in MiB.
+type Another = (HostCores, u32, u64);
+
+#[cfg(any(test, feature = "samples"))]
+thread_local! {
+    static ANOTHER: std::cell::Cell<Option<Another>> = const { std::cell::Cell::new(None) };
+}
+
+/// Has this thread take its host for one of `cores`, which run `logical` threads together, and
+/// `memory_mib` of RAM: what a test or a picture shows is then the same on every host.
+#[cfg(any(test, feature = "samples"))]
+pub fn on_a_host_of(cores: HostCores, logical: u32, memory_mib: u64) {
+    ANOTHER.set(Some((cores, logical, memory_mib)));
+}
+
+/// `on_a_host_of`'s host, where one is given.
+fn another_host() -> Option<Another> {
+    #[cfg(any(test, feature = "samples"))]
+    return ANOTHER.get();
+    #[cfg(not(any(test, feature = "samples")))]
+    None
+}
+
+/// The host's cores by their kinds, where they are known.
+pub fn host_cores() -> Option<HostCores> {
+    match another_host() {
+        Some((cores, ..)) => Some(cores),
+        None => crate::os::host_cores(),
+    }
+}
+
 /// The logical CPUs this process may run on: on Linux those of its affinity mask, fewer where its
 /// cgroup's CPU quota allows fewer, and on a Mac the online CPUs (std's `available_parallelism`);
 /// on Windows the CPUs of the process's affinity mask ([`crate::os::affinity_cpus`]), which std
 /// does not read there.
 pub fn host_cpus() -> u32 {
+    if let Some((_, logical, _)) = another_host() {
+        return logical;
+    }
     crate::os::affinity_cpus()
         .or_else(|| {
             std::thread::available_parallelism()
@@ -159,15 +207,102 @@ pub fn vm_cpus(asked: u32, present: u32) -> u32 {
     asked.min(present.max(1))
 }
 
-/// What a start says, after "the VM", where a VM asks for more vCPUs than the host has
-/// ([`vm_cpus`]); None where it gets what it asks for.
+/// An x86-64 VM's vCPUs as its guest sees them: `cores` of one socket, each of `threads`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuLayout {
+    pub cores: u32,
+    pub threads: u32,
+}
+
+impl CpuLayout {
+    pub fn cpus(self) -> u32 {
+        self.cores * self.threads
+    }
+}
+
+/// The layout of the `cpus` vCPUs a VM gets ([`vm_cpus`]) whose settings give each core `asked`
+/// threads, or nothing, on a host whose process may run on `logical` CPUs and whose `cores` are
+/// known, or not. Where they give nothing, an even count above the cores of a host that runs two
+/// threads on each is half as many cores of two threads, as the host's own are, and any other is a
+/// core for each vCPU. So is an odd count of a VM that asks for two, which only a host with fewer
+/// CPUs than it asks for gives it.
+pub fn cpu_layout(
+    cpus: u32,
+    asked: Option<u32>,
+    logical: u32,
+    cores: Option<HostCores>,
+) -> CpuLayout {
+    let two = match asked {
+        Some(n) => n == 2,
+        None => (cores.and_then(|c| c.with_two_threads(logical)))
+            .is_some_and(|n| cpus > n && cpus <= 2 * n),
+    };
+    match two && cpus.is_multiple_of(2) {
+        true => CpuLayout {
+            cores: cpus / 2,
+            threads: 2,
+        },
+        false => CpuLayout {
+            cores: cpus,
+            threads: 1,
+        },
+    }
+}
+
+/// The layout this host gives a VM of `cpus` whose settings give each core `asked` threads.
+fn layout_here(cpus: u32, asked: Option<u32>) -> CpuLayout {
+    cpu_layout(cpus, asked, host_cpus(), host_cores())
+}
+
+/// The layout a form shows of the VM of `c`, and its changes start from: what its next start gives
+/// it on a host with as many CPUs as it asks for. An arm64 VM's cores have a thread each.
+pub fn layout_of(c: &VmConfig) -> CpuLayout {
+    match c.profile {
+        Profile::Q35X86_64 => layout_here(c.cpus, c.threads_per_core),
+        Profile::VmappleArm64 => CpuLayout {
+            cores: c.cpus,
+            threads: 1,
+        },
+    }
+}
+
+/// Gives `c` the layout `new`, which a form was filled in with: nothing changes where it is the
+/// one it has. The threads are saved where they are changed, or where the count alone would be laid
+/// out in another way.
+pub fn lay_out(c: &mut VmConfig, new: CpuLayout) -> Result<()> {
+    let was = layout_of(c);
+    if new == was {
+        return Ok(());
+    }
+    c.cpus = new
+        .cores
+        .checked_mul(new.threads)
+        .context("too many CPUs")?;
+    if new.threads != was.threads || layout_of(c) != new {
+        c.threads_per_core = Some(new.threads);
+    }
+    Ok(())
+}
+
+/// `n` of what `one` names one of.
+fn count_of(n: u32, one: &str) -> String {
+    match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {one}s"),
+    }
+}
+
+/// What a start says, after "the VM", where a VM asks for more vCPUs than the threads, by the name
+/// people know logical CPUs by, that the host gives this process ([`vm_cpus`]); None where it gets
+/// what it asks for.
 pub fn cpus_note(asked: u32, present: u32) -> Option<String> {
     let gets = vm_cpus(asked, present);
     if gets == asked {
         return None;
     }
     Some(format!(
-        "asks for {asked} vCPUs; this host has {present}, so it gets {gets}"
+        "asks for {asked} vCPUs; this host gives reims-ctl {}, so it gets {gets}",
+        count_of(present, "thread")
     ))
 }
 
@@ -179,76 +314,304 @@ pub fn cpus_comment(asked: u32, present: u32) -> String {
         .unwrap_or_default()
 }
 
-/// The vCPUs `show` and the interface's details give a VM asking for `asked` on a host of
-/// `present` CPUs: the count it asks for, and what it gets where that is fewer.
-pub fn cpus_line(asked: u32, present: u32) -> String {
-    let gets = vm_cpus(asked, present);
-    if gets == asked {
-        return asked.to_string();
+/// The vCPUs `show` and the interface's details give the VM of `c` on a host of `present` CPUs:
+/// the count it asks for, how they are laid out where its cores have two threads, and what it gets
+/// where that is fewer.
+pub fn cpus_line(c: &VmConfig, present: u32) -> String {
+    let (asked, gets) = (c.cpus, vm_cpus(c.cpus, present));
+    if gets != asked {
+        return format!(
+            "{asked} (this host gives reims-ctl {}: the VM gets {gets})",
+            count_of(present, "thread")
+        );
     }
-    format!("{asked} (this host has {present}: the VM gets {gets})")
+    match layout_of(c) {
+        CpuLayout { cores, threads: 2 } => {
+            format!("{asked} ({}, 2 threads each)", count_of(cores, "core"))
+        }
+        _ => asked.to_string(),
+    }
 }
 
 /// The host's RAM in MiB.
 pub fn host_memory_mib() -> u64 {
-    crate::os::memory_mib().unwrap_or(16 * 1024)
+    (another_host().map(|(.., memory)| memory))
+        .or_else(crate::os::memory_mib)
+        .unwrap_or(16 * 1024)
 }
 
-/// A new VM's vCPUs, where its create names none: on a Linux host whose kernel lists efficiency
-/// cores (a hybrid Intel CPU, [`crate::os::hybrid_cores`]), its performance cores and half its
-/// efficiency cores, each core counted once whatever its threads, at least 2 and at most 16;
-/// on any other host, and on one whose topology cannot be read, half its logical CPUs, at least 2
-/// and at most 8 ([`cpus_for`]). Windows and Mac hosts take the second.
+/// The vCPUs of a new VM of `profile`, where its create names none ([`cpus_for`], of
+/// [`crate::os::host_cores`]):
+/// - on a CPU whose cores are of one kind, one for each core, of at most 8, and where each core
+///   runs two threads and this process may run on them all, one for each thread, so 16 of 8 cores;
+///   at least 2; an arm64 VM, which TCG emulates there, and any VM on a Windows host get one for
+///   each core;
+/// - on an x86-64 host that lists efficiency cores beside others (a hybrid Intel CPU), its
+///   performance cores and half its efficiency cores, at least 2 and at most 16;
+/// - on any other host, half its logical CPUs, at least 2 and at most 8: a Mac, an arm64 Linux
+///   host, and one whose cores cannot be read.
 ///
-/// Measured on a Core Ultra 9 275HX (8 performance and 16 efficiency cores, no SMT) under an RTX
-/// 5080 Laptop GPU, macOS 26.7.2, two cold boots at each count (docs/qemu.md, "x86-64 macOS
-/// guests: the default vCPU count"): Geekbench 7.1.0's multi-core workloads ran 1.14 times as
-/// fast in wall time at 16 vCPUs as at 8, and 1.10 times at 12, the single-core ones the same,
-/// and Unigine Heaven's present intervals no worse at 16. Text Processing (0.985) and Photo
+/// One for each core was measured with 4 and with 6 cores, one thread of each, of a Ryzen 9 7940HS
+/// under its Radeon 780M, macOS 26.7.2, three boots at each count, the host's compositor on the
+/// same cores: the guest did 1.96 and 1.90 times the work on all its CPUs that it did at half the
+/// count, the same on one, and a page scrolled at 60 a second as before, alone or beside that
+/// work. A CPU of 8 cores without SMT is extrapolated.
+///
+/// One for each thread was measured on the 8 cores of a Ryzen 7 7840HS under its Radeon 780M, macOS
+/// 26.7.2, two boots at each count (docs/qemu.md, "x86-64 macOS guests: the default vCPU count"):
+/// at 16 the guest did 1.16 to 1.37 times the work on all its CPUs that it did at 8, 0.99 on one,
+/// and a scroll, a movie and a WebGL scene beside that work showed no later. Every other count of
+/// cores with two threads is extrapolated. A hybrid Intel CPU's second threads are unmeasured and
+/// not counted, and no vCPU was tied to a thread of the host.
+///
+/// On Windows the same was measured on the 6 cores of a Core i7-8700B under its UHD Graphics 630,
+/// two boots at each count (docs/qemu.md): at 12 the guest did 1.25 to 1.33 times the work of 6 on
+/// all its CPUs, but a scroll beside that work showed 46 and 52 frames a second, where 6 showed 55
+/// and 58, with 126 and 93 of them late, where 6 had 42 and 14. So a VM gets one for each core there.
+///
+/// The hybrid count was measured on a Core Ultra 9 275HX (8 performance and 16 efficiency cores,
+/// no SMT) under an RTX 5080 Laptop GPU, macOS 26.7.2, two cold boots at each count (docs/qemu.md,
+/// "x86-64 macOS guests: the default vCPU count"): Geekbench 7.1.0's multi-core workloads ran 1.14
+/// times as fast in wall time at 16 vCPUs as at 8, and 1.10 times at 12, the single-core ones the
+/// same, and Unigine Heaven's present intervals no worse at 16. Text Processing (0.985) and Photo
 /// Editor (0.963 to 0.980) ran slower at 16, where a third of the vCPUs' time fell on efficiency
 /// cores; 12 missed only by 1 ms of Heaven's p99 interval, the log's resolution. The half weight
 /// comes from that one host's shape: another hybrid shape's count is extrapolated (6 performance
-/// and 8 efficiency cores give 10, 2 and 8 give 6), and a non-hybrid host above 8 cores keeps 8,
-/// unmeasured.
-pub fn default_cpus() -> u32 {
-    cpus_for(host_cpus(), crate::os::hybrid_cores())
+/// and 8 efficiency cores give 10, 2 and 8 give 6), and so is Windows, as that host ran Linux; a
+/// host of one kind above 8 cores counts 8 of them, unmeasured.
+pub fn default_layout(profile: Profile) -> CpuLayout {
+    let (logical, cores) = (host_cpus(), host_cores());
+    match profile {
+        Profile::Q35X86_64 => cpus_for(logical, cores, on_windows()),
+        Profile::VmappleArm64 => CpuLayout {
+            cores: cores_for(logical, cores),
+            threads: 1,
+        },
+    }
 }
 
-/// [`default_cpus`]'s count for a host of `logical` CPUs, whose kernel lists `hybrid` cores where
-/// it is a hybrid one.
-pub fn cpus_for(logical: u32, hybrid: Option<HybridCores>) -> u32 {
-    match hybrid {
-        Some(h) => (h.performance + h.efficiency / 2).clamp(2, 16),
+/// Whether the host is a Windows one; what [`another_host`] stands for is not.
+fn on_windows() -> bool {
+    cfg!(windows) && another_host().is_none()
+}
+
+/// [`default_layout`] of an x86-64 VM for a host, a Windows one or not, whose process may run on
+/// `logical` CPUs and whose `cores` are known, or not.
+fn cpus_for(logical: u32, cores: Option<HostCores>, windows: bool) -> CpuLayout {
+    let two = cores.and_then(|c| c.with_two_threads(logical));
+    match two.filter(|_| !windows) {
+        Some(n) => CpuLayout {
+            cores: n.min(8),
+            threads: 2,
+        },
+        None => CpuLayout {
+            cores: cores_for(logical, cores),
+            threads: 1,
+        },
+    }
+}
+
+/// The cores of a new VM whose cores have a thread each. The host's count for no more than
+/// `logical`.
+fn cores_for(logical: u32, cores: Option<HostCores>) -> u32 {
+    match cores {
+        Some(HostCores {
+            performance: n,
+            efficiency: 0,
+        })
+        | Some(HostCores {
+            performance: 0,
+            efficiency: n,
+        }) => n.min(logical).clamp(2, 8),
+        Some(c) => {
+            let n = c.performance + c.efficiency / 2;
+            n.min(logical).clamp(2, 16)
+        }
         None => (logical / 2).clamp(2, 8),
     }
 }
 
-/// A hybrid CPU's physical cores by kind, each core once however many threads it runs.
+/// The vCPUs of a new VM of `profile` that asks for `cpus` of them and for `threads` a core, or for
+/// neither, and the threads its settings then name: those it asks for, and its default's where the
+/// count alone would be laid out in another way, as 16 on a host of 16 cores.
+fn cpus_of(profile: Profile, cpus: Option<u32>, threads: Option<u32>) -> (u32, Option<u32>) {
+    let default = default_layout(profile);
+    match (cpus, threads) {
+        (Some(cpus), threads) => (cpus, threads),
+        (None, Some(threads)) => (default.cores * threads, Some(threads)),
+        (None, None) => {
+            let same =
+                profile == Profile::VmappleArm64 || layout_here(default.cpus(), None) == default;
+            (default.cpus(), (!same).then_some(default.threads))
+        }
+    }
+}
+
+/// What a create of an x86-64 VM whose form was filled in with `new` names: its vCPUs, and the
+/// threads of each core where they are not the default's or the count alone would be laid out in
+/// another way.
+pub fn asked_of(profile: Profile, new: CpuLayout) -> Result<(u32, Option<u32>)> {
+    let cpus = new
+        .cores
+        .checked_mul(new.threads)
+        .context("too many CPUs")?;
+    let named = profile == Profile::Q35X86_64
+        && (new.threads != default_layout(profile).threads || layout_here(cpus, None) != new);
+    Ok((cpus, named.then_some(new.threads)))
+}
+
+/// What a form says of the cores of a VM of `profile`: the host's, and its threads named as such,
+/// and the count to give a VM ([`default_layout`]).
+pub fn cores_help(profile: Profile) -> String {
+    cores_help_for(default_layout(profile).cores, host_cpus(), shown_cores())
+}
+
+/// What a VM's cores are of, beside their number in a form: the host's, or its threads where its
+/// cores aren't known.
+pub fn cores_unit() -> String {
+    match shown_cores() {
+        Some(c) => format!("up to {}", c.performance + c.efficiency),
+        None => format!("up to {}", count_of(host_cpus(), "thread")),
+    }
+}
+
+/// The count past which a form's cores are more than the host has, and what it says then; None
+/// where the cores aren't known, or run one thread each, as a VM gets no more than those anyway
+/// ([`vm_cpus`]).
+pub fn cores_over() -> Option<(u32, String)> {
+    cores_over_for(host_cpus(), shown_cores()?)
+}
+
+/// What a form says of the threads of an x86-64 VM's cores: what two are, and which to pick.
+pub fn threads_help() -> String {
+    threads_help_for(host_cpus(), host_cores(), on_windows())
+}
+
+/// [`threads_help`] of a host, a Windows one or not, of `logical` CPUs and `cores`.
+fn threads_help_for(logical: u32, cores: Option<HostCores>, windows: bool) -> String {
+    let n = cpus_for(logical, cores, windows).threads;
+    let why = match cores {
+        _ if n == 2 => format!("This host's cores run two threads each: we recommend {n}."),
+        Some(c) if c.with_two_threads(logical).is_some() => format!(
+            "On Windows, macOS then does more work at once, but its display shows more late frames \
+             while it is that busy: we recommend {n}."
+        ),
+        Some(c) if c.performance > 0 && c.efficiency > 0 => {
+            format!("This host has two kinds of cores, on which 2 is untested: we recommend {n}.")
+        }
+        Some(c) if logical <= c.performance + c.efficiency => {
+            format!("This host's cores have one thread each to give: we recommend {n}.")
+        }
+        _ => format!("We recommend {n} on this host."),
+    };
+    format!("With 2, macOS gets two CPUs on each core, as on a Mac with Hyper-Threading. {why}")
+}
+
+/// What a form says beside the threads of a VM of `layout`: the CPUs macOS then has.
+pub fn cpus_said(layout: CpuLayout) -> String {
+    format!("{} in macOS", count_of(layout.cpus(), "CPU"))
+}
+
+/// What a form notes of `layout` where it has more CPUs than this host has for a VM.
+pub fn cpus_short(layout: CpuLayout) -> Option<String> {
+    let present = host_cpus();
+    let gets = vm_cpus(layout.cpus(), present);
+    (gets < layout.cpus()).then(|| {
+        format!(
+            "This host has {}: macOS gets {}.",
+            count_of(present, "thread"),
+            count_of(gets, "CPU")
+        )
+    })
+}
+
+/// The host's cores as a form names them.
+#[cfg(not(target_os = "macos"))]
+fn shown_cores() -> Option<HostCores> {
+    host_cores()
+}
+
+/// The Mac's cores as a form names them: together, as its chips' kinds have names of their own.
+#[cfg(target_os = "macos")]
+fn shown_cores() -> Option<HostCores> {
+    if another_host().is_some() {
+        return host_cores();
+    }
+    crate::os::physical_cores().map(|performance| HostCores {
+        performance,
+        efficiency: 0,
+    })
+}
+
+/// [`cores_help`] of a host of `logical` CPUs and `cores`, where those are known, for which `count`
+/// is recommended.
+fn cores_help_for(count: u32, logical: u32, cores: Option<HostCores>) -> String {
+    let has = match cores {
+        None => format!("runs {}", count_of(logical, "thread")),
+        Some(c) => {
+            let n = c.performance + c.efficiency;
+            let kinds = match c {
+                HostCores { efficiency: 0, .. } | HostCores { performance: 0, .. } => String::new(),
+                c => format!(
+                    ", {} performance and {} efficiency",
+                    c.performance, c.efficiency
+                ),
+            };
+            let threads = match logical.cmp(&n) {
+                Ordering::Greater => format!(" ({logical} threads)"),
+                Ordering::Equal => String::new(),
+                // By this process's affinity mask, or its cgroup.
+                Ordering::Less => format!(", and reims-ctl may use {logical} of its threads"),
+            };
+            format!("has {}{kinds}{threads}", count_of(n, "core"))
+        }
+    };
+    format!("This host {has}: we recommend {count}.")
+}
+
+/// [`cores_over`] of a host of `logical` CPUs and `cores`.
+fn cores_over_for(logical: u32, cores: HostCores) -> Option<(u32, String)> {
+    let n = cores.performance + cores.efficiency;
+    let said = format!("That is more than this host's {n} cores, which the VM's CPUs then share.");
+    (logical > n).then_some((n, said))
+}
+
+/// The host's physical cores by kind, each core once however many threads it runs. A CPU of one
+/// kind has performance cores alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HybridCores {
+pub struct HostCores {
     pub performance: u32,
     pub efficiency: u32,
 }
 
-impl HybridCores {
-    /// The hybrid cores Linux's sysfs states, from its text: `online`, the online CPUs'
+impl HostCores {
+    /// How many cores there are where they are of one kind and each runs two threads, all of them
+    /// among the `logical` CPUs this process may run on; None on any other host, a hybrid CPU's
+    /// among them, whose performance cores alone may run two.
+    fn with_two_threads(self, logical: u32) -> Option<u32> {
+        let one_kind = self.performance == 0 || self.efficiency == 0;
+        let n = self.performance + self.efficiency;
+        (one_kind && n > 0 && logical >= 2 * n).then_some(n)
+    }
+
+    /// The cores Linux's sysfs states, from its text: `online`, the online CPUs'
     /// list (`/sys/devices/system/cpu/online`); `atom`, the efficiency cores' CPUs
     /// (`/sys/devices/cpu_atom/cpus`, the hybrid PMU's list, which only a hybrid Intel CPU has);
     /// and `topology`, each online CPU's `physical_package_id` and `core_id` (its
     /// `/sys/devices/system/cpu/cpuN/topology/` files). A core is one (package, core) pair, so
     /// a performance core's two threads count once; a core is an efficiency one where its CPUs
-    /// are in `atom`. None where `atom` is absent or empty (not a hybrid CPU), where any text does
-    /// not parse or a CPU's topology is missing, where `atom` names a CPU that is not online, or
-    /// where one core is listed as both kinds. Linux's alone, and the tests'.
+    /// are in `atom`, and none is where `atom` is absent or empty (not a hybrid CPU). None where
+    /// any text does not parse or a CPU's topology is missing, where `atom` names a CPU that is not
+    /// online, or where one core is listed as both kinds. Linux's alone, and the tests'.
     #[cfg(any(target_os = "linux", test))]
     pub fn of_sysfs(
         online: &str,
         atom: Option<&str>,
         topology: impl Fn(u32) -> Option<(String, String)>,
-    ) -> Option<HybridCores> {
+    ) -> Option<HostCores> {
         let online = cpu_list(online)?;
-        let atom = cpu_list(atom?)?;
-        if atom.is_empty() || atom.iter().any(|c| !online.contains(c)) {
+        let atom = cpu_list(atom.unwrap_or_default())?;
+        if atom.iter().any(|c| !online.contains(c)) {
             return None;
         }
         let mut performance = std::collections::BTreeSet::new();
@@ -268,9 +631,31 @@ impl HybridCores {
         if performance.intersection(&efficiency).next().is_some() {
             return None;
         }
-        Some(HybridCores {
+        Some(HostCores {
             performance: performance.len() as u32,
             efficiency: efficiency.len() as u32,
+        })
+    }
+
+    /// The cores in the records Windows' `GetLogicalProcessorInformationEx` writes of them: each a
+    /// 32-bit relationship, its own size in 32 bits, a byte of flags and the core's efficiency
+    /// class, which is higher for a faster core. The highest class's are the performance cores, and
+    /// the others' the efficiency ones, as a hybrid Intel CPU's low-power ones are on Linux. None
+    /// where the bytes hold no whole record. Windows' alone, and the tests'.
+    #[cfg(any(windows, test))]
+    pub fn of_records(mut records: &[u8]) -> Option<HostCores> {
+        let mut classes = Vec::new();
+        while !records.is_empty() {
+            let size = u32::from_ne_bytes(records.get(4..8)?.try_into().ok()?);
+            let record = records.get(..size as usize)?;
+            classes.push(*record.get(9)?);
+            records = &records[record.len()..];
+        }
+        let fastest = *classes.iter().max()?;
+        let performance = classes.iter().filter(|c| **c == fastest).count() as u32;
+        Some(HostCores {
+            performance,
+            efficiency: classes.len() as u32 - performance,
         })
     }
 }
@@ -302,8 +687,24 @@ pub fn default_dir(name: &str) -> PathBuf {
     paths::default_vms_dir().join(name)
 }
 
+/// The names whose [`default_dir`] a create refuses, as it holds something: a VM's files that a
+/// delete kept, or the person's own. Not one that an interrupted create left, which the next
+/// removes.
+pub fn held_names() -> Vec<String> {
+    let Ok(dirs) = std::fs::read_dir(paths::default_vms_dir()) else {
+        return Vec::new();
+    };
+    dirs.flatten()
+        .filter(|d| {
+            std::fs::read_dir(d.path()).is_ok_and(|mut held| held.next().is_some())
+                && !d.path().join(CREATING).exists()
+        })
+        .filter_map(|d| d.file_name().into_string().ok())
+        .collect()
+}
+
 /// What the create form's empty storage directory shows in place of the VM's name: its
-/// placeholder is the default, `default: <default vms dir>/<name>` (tui.rs, `place_fields`).
+/// placeholder is the default, `<default vms dir>/<name>` (tui.rs, `place_fields`).
 pub const NAME_PLACEHOLDER: &str = "<name>";
 
 /// Refuses a storage directory that still says [`NAME_PLACEHOLDER`]: the placeholder typed in as
@@ -329,6 +730,14 @@ pub fn create(spec: Spec, host: Host, progress: &mut dyn FnMut(&str)) -> Result<
     )
 }
 
+/// [`create`] for a command: Ctrl-C and SIGTERM stop an x86-64 VM's create while it copies or
+/// converts its disk or its installer, which removes what it made ([`restore::stop_at_interrupt`]).
+/// Before that, as during a download, which the next one continues, they end the command.
+pub fn create_at_terminal(spec: Spec, host: Host, progress: &mut dyn FnMut(&str)) -> Result<Vm> {
+    let cancel = restore::cancel_flag();
+    create_until(spec, host, progress, &restore::Pipeline, cancel, true)
+}
+
 /// [`create`], restoring an arm64 VM's macOS with `restorer`, which stops when `cancel` is set.
 pub fn create_with(
     spec: Spec,
@@ -337,6 +746,18 @@ pub fn create_with(
     restorer: &dyn Restorer,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Vm> {
+    create_until(spec, host, progress, restorer, cancel, false)
+}
+
+/// [`create_with`], or, `at_terminal`, [`create_at_terminal`].
+fn create_until(
+    spec: Spec,
+    host: Host,
+    progress: &mut dyn FnMut(&str),
+    restorer: &dyn Restorer,
+    cancel: &std::sync::atomic::AtomicBool,
+    at_terminal: bool,
+) -> Result<Vm> {
     // A reims-ctl updated since it started would make the VM with its own build's kexts, after
     // a download that can take long: refused before it.
     crate::update::refuse_replaced()?;
@@ -344,14 +765,10 @@ pub fn create_with(
     if let Some(dir) = &spec.dir {
         check_dir(dir)?;
     }
-    if let Some(m) = &spec.mac {
-        check_mac(m)?;
-    }
     let graphics = spec.graphics.unwrap_or_default();
     spec.display.check_on(graphics)?;
-    if Registry::load()?.find(&spec.name).is_some() {
-        bail!("a VM named {} already exists", spec.name);
-    }
+    Registry::load()?.check_free(&spec.name)?;
+    Registry::changeable()?;
     let profile = match spec.profile {
         Some(p) => p,
         None if spec.ipsw.is_some() => Profile::VmappleArm64,
@@ -360,7 +777,42 @@ pub fn create_with(
     if !Profile::supported_on(host).contains(&profile) {
         bail!("{}", crate::host::UNSUPPORTED);
     }
+    // Before the download, the restore and the disk's copy: the VM's save, which refuses them too,
+    // is after all three.
+    let config = base_config(&spec, profile, PathBuf::new(), ImageFormat::Raw);
+    config.check_settings()?;
+    if spec.macos.is_some() || spec.installer.is_some() {
+        crate::vm::check_installer_memory(config.memory_mib)?;
+    }
+    if spec.wireless {
+        crate::wireless::check(profile, graphics, spec.network, host)?;
+    }
+    if let Some(n) = old_kernel_note(&spec.name, host, graphics, crate::runtime::host_kernel()) {
+        progress(&n);
+    }
+    // So is a QEMU that can't start, as a release archive's on a system that lacks a library of its.
+    if let Ok(qemu) = install::qemu_binary(profile)
+        && let Err(why) = install::qemu_version(&qemu)
+    {
+        progress(&format!("{} won't start here yet: {why:#}", spec.name));
+    }
+    // And a host with no GPU a VM can run on.
+    if graphics == Graphics::ReimsVgpu
+        && let Some(devices) = gpu::checked(&install::qemu_binary_or_default(profile))
+        && let Some(n) = gpu::no_gpu_note(&spec.name, &devices, gpu::why_none)
+    {
+        progress(&n);
+    }
+    // Before the download too; the VM is made all the same.
+    let whpx = || profile.whpx_problem(host, crate::os::whpx_present);
+    if let Some(why) = (profile.kvm_problem(host)).or_else(|| whpx().map(str::to_owned)) {
+        progress(&format!("{} won't start here yet: {why}", spec.name));
+    }
     if profile == Profile::VmappleArm64 {
+        // Before the IPSW's download and its restore, as no update of the host mends its CPU.
+        if let Some(why) = crate::host::arm64_cpu_problem(host) {
+            bail!("{why}");
+        }
         return create_vmapple(spec, progress, restorer, cancel);
     }
     if spec.ipsw.is_some() {
@@ -375,31 +827,16 @@ pub fn create_with(
     check_free(&dir)?;
     // What was given is checked before the slow steps: a download, a disk's copy.
     let mut foreign = None;
-    let is_raw_dev = matches!(
-        &spec.disk,
-        Some(DiskSource::Existing { path, .. }) if crate::vm::is_windows_raw_device(path)
-    );
     if let Some(DiskSource::Existing { path, mode }) = &spec.disk {
-        if crate::vm::is_windows_raw_device(path) {
-            if *mode != ImportMode::InPlace {
-                bail!(
-                    "raw Windows disk/partition {} can only be used in-place (--disk-mode in-place)",
-                    path.display()
-                );
-            }
-        } else {
-            if !path.is_file() {
-                bail!("the disk {} does not exist", path.display());
-            }
-            foreign = foreign_disk(path, profile)?;
-        }
+        check_disk_file(path)?;
+        foreign = foreign_disk(path, *mode, profile)?;
     }
-    if !is_raw_dev {
-        check_disk_fits(&spec, &dir, foreign.as_ref())?;
-    }
+    check_disk_fits(&spec, &dir, foreign.as_ref())?;
     if let (Some(f), Some(DiskSource::Existing { path, .. })) = (&foreign, &spec.disk) {
         check_room(f, path, &dir)?;
     }
+    // Asked before a download, and again as the disk is copied, after it.
+    drop(hold_source(&spec, &mut |_| {})?);
     // Asked before the copy: where the list of VMs can't tell, the create stops here.
     let copy_of = copy_of_a_vm(&spec)?;
     let mut spec = spec;
@@ -408,10 +845,8 @@ pub fn create_with(
     if spec.macos.is_some() && spec.installer.is_some() {
         bail!("give macOS to download or an installer, not both");
     }
-    if let Some(i) = &spec.installer
-        && !i.exists()
-    {
-        bail!("the installer {} does not exist", i.display());
+    if let Some(i) = &spec.installer {
+        check_installer(i)?;
     }
     match &spec.opencore {
         Some(oc) => {
@@ -431,6 +866,20 @@ pub fn create_with(
              (--macos tahoe), or an installer"
         );
     }
+    if matches!(spec.disk, Some(DiskSource::New { .. })) {
+        let offline = spec.macos.as_ref().is_some_and(|d| d.offline);
+        let downloads = offline.then(paths::installers_dir);
+        if let Some(n) = room_note(
+            &dir,
+            downloads.as_deref(),
+            &room,
+            &restore::same_file_system,
+        ) {
+            progress(&n);
+        }
+    }
+    // The download, the disk's copy and the making of the image run by themselves.
+    let _awake = crate::awake::hold();
     if let Some(d) = spec.macos.take() {
         if d.offline {
             check_fits(
@@ -444,38 +893,52 @@ pub fn create_with(
         // host's CPU cannot run, are refused before the download where the asked version names
         // it, by reims-util's whole list, and after it where only the download does (a build).
         if let Some(v) = asked_version(&d.version, &reims_util::listed) {
-            if !reims_util::downloads(&v) {
-                bail!("{}", reims_util::not_downloaded(&v));
-            }
-            if let Some(why) = crate::host::without_avx2(reims_util::major(&v)) {
-                bail!("{why}");
-            }
+            refuse_unrunnable(&v)?;
         }
         let i = reims_util::installer(&d, progress)?;
-        if !reims_util::downloads(&i.version) {
-            bail!("{}", reims_util::not_downloaded(&i.version));
-        }
-        if let Some(why) = crate::host::without_avx2(reims_util::major(&i.version)) {
-            bail!("{why}");
-        }
+        refuse_unrunnable(&i.version)?;
         spec.installer = Some(i.image);
         macos = Some(i.version);
     }
+    // Until the VM is on the list, where its installer is seen to be its own
+    // ([`crate::downloads::delete`]).
+    let _in_use = (spec.installer.as_deref()).and_then(crate::os::mark_in_use);
+    // A disk's conversion or copy, and a DMG installer's conversion, stop at Ctrl-C and as the
+    // interface quits, which waits while what the create made is removed.
+    let copies = matches!(
+        spec.disk,
+        Some(DiskSource::Existing {
+            mode: ImportMode::Copy,
+            ..
+        })
+    );
+    let disk = match &foreign {
+        Some(f) if !f.over => Some("disk's conversion"),
+        Some(_) => Some("disk's copy"),
+        None => copies.then_some("disk's copy"),
+    };
+    // One that can't be read is refused as it is converted, after the directory is found free.
+    let dmg = (spec.installer.as_ref()).is_some_and(|i| is_dmg(i).unwrap_or(false));
+    let stops = disk.is_some() || dmg;
+    let _until_made = (at_terminal && stops).then(restore::stop_at_interrupt);
+    let _busy = stops.then(|| restore::RUNNING.one());
     let taken = claim(&dir, progress)?;
-    // A conversion stops at Ctrl-C (cli.rs) and as the interface quits, which waits while what
-    // the create made is removed.
-    let _busy = foreign.is_some().then(restore::Busy::new);
     let made = Made {
         macos: macos.as_deref(),
         copy_of: copy_of.as_deref(),
         foreign: foreign.as_ref(),
+        drivers: crate::wireless::drivers_of(profile, graphics, spec.network, spec.wireless, host),
         cancel,
+        doing: std::cell::Cell::new(disk.unwrap_or(INSTALLER_CONVERSION)),
     };
-    let result = make_q35(&spec, graphics, &dir, &made, progress).map_err(|e| {
+    let result = hold_source(&spec, progress)
+        .and_then(|_held| make_q35(&spec, graphics, &dir, &made, progress));
+    let result = result.map_err(|e| {
         // Stopped, it is no failure to report.
-        if foreign.is_some() && cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        if stops && cancel.load(std::sync::atomic::Ordering::SeqCst) {
             anyhow::anyhow!(
-                "the disk's conversion was stopped, and {} was not made",
+                "the {} was stopped, and {} was not made",
+                made.doing.get(),
                 spec.name
             )
         } else {
@@ -483,6 +946,99 @@ pub fn create_with(
         }
     });
     finish(&spec.name, &dir, taken, result, progress)
+}
+
+/// Refuses macOS `version` where reims-ctl doesn't download it, or where the host's CPU can't run
+/// its x86-64 guests.
+fn refuse_unrunnable(version: &str) -> Result<()> {
+    if !reims_util::downloads(version) {
+        bail!("{}", reims_util::not_downloaded(version));
+    }
+    if let Some(why) = crate::host::without_avx2(reims_util::major(version)) {
+        bail!("{why}");
+    }
+    Ok(())
+}
+
+/// What a create says first, before a download that can be 25 GB, where the host's `kernel` runs
+/// no VM on reims-vgpu's GPU, which `name`'s start then refuses ([`crate::runtime::MIN_LINUX`]).
+/// The VM is made all the same: it starts once the kernel is newer.
+pub fn old_kernel_note(
+    name: &str,
+    host: Host,
+    graphics: Graphics,
+    kernel: Option<(u32, u32)>,
+) -> Option<String> {
+    let v = kernel.filter(|&v| v < crate::runtime::MIN_LINUX)?;
+    if host.os != crate::host::Os::Linux || graphics != Graphics::ReimsVgpu {
+        return None;
+    }
+    let min = crate::runtime::MIN_LINUX;
+    Some(format!(
+        "this host runs Linux {}.{}, and VMs on reims-vgpu's GPU need Linux {}.{} or later: {name} \
+         won't start here until you install a newer kernel{}",
+        v.0,
+        v.1,
+        min.0,
+        min.1,
+        crate::runtime::newer_kernel_here()
+    ))
+}
+
+/// About what a new VM's disk takes once macOS is installed and set up, in bytes: ones measured hold 42
+/// GB (macOS 11.7.11), 50 GB (15.8.2) and 57 GB (26.7.2).
+const INSTALLED: u64 = 55_000_000_000;
+
+/// The most an offline installer's download takes ([`OFFLINE_INSTALLER`]).
+const OFFLINE_INSTALLER_MOST: u64 = 20_000_000_000;
+
+/// What a create of a new disk says before its download where there is little room for macOS, by
+/// `free`, a directory's free space: in `dir`, the VM's, and in `downloads`, where an offline
+/// installer goes, on one file system or two, as `same` tells. The VM is made all the same: a VM
+/// whose disk finds no room pauses, and goes on once there is some.
+fn room_note(
+    dir: &Path,
+    downloads: Option<&Path>,
+    free: &dyn Fn(&Path) -> Option<u64>,
+    same: &dyn Fn(&Path, &Path) -> bool,
+) -> Option<String> {
+    let size = reims_util::size;
+    let short = |at: &Path, need: u64| free(at).filter(|&f| f < need);
+    let beside = downloads.filter(|d| same(d, dir));
+    let (what, need) = match beside {
+        Some(_) => (
+            "macOS and its offline installer take",
+            INSTALLED + OFFLINE_INSTALLER_MOST,
+        ),
+        None => ("an installed macOS takes", INSTALLED),
+    };
+    if let Some(f) = short(dir, need) {
+        return Some(format!(
+            "{what} about {}, and {} has {} free: the VM pauses when that is full. Free some \
+             space, or put the VM on another disk (--dir)",
+            size(need),
+            paths::tilde(dir),
+            size(f)
+        ));
+    }
+    let at = downloads.filter(|_| beside.is_none())?;
+    short(at, OFFLINE_INSTALLER_MOST).map(|f| {
+        format!(
+            "an offline installer takes up to {}, and {} has {} free: free some space",
+            size(OFFLINE_INSTALLER_MOST),
+            paths::tilde(at),
+            size(f)
+        )
+    })
+}
+
+/// The free space where `dir` is or will be, None where the host does not tell; in a test, none
+/// told, so what it reads does not hang on the machine's.
+fn room(dir: &Path) -> Option<u64> {
+    if cfg!(test) {
+        return None;
+    }
+    reims_restore::pipeline::free_space(dir).ok()
 }
 
 /// Saves and registers the VM made in `dir`, or, where making it failed, removes what was made:
@@ -525,9 +1081,12 @@ fn finish(
     }
     drop(taken);
     // Read again: VMs may have come and gone while this one was made, over a download.
-    let mut reg = Registry::load()?;
-    reg.add(name, dir)?;
-    reg.save()?;
+    Registry::change_once_free(progress, |reg| reg.add(name, dir)).with_context(|| {
+        format!(
+            "{name} is made, in {}, but is not on the list of VMs",
+            paths::tilde(dir)
+        )
+    })?;
     progress("done");
     Ok(vm)
 }
@@ -541,9 +1100,12 @@ fn create_vmapple(
 ) -> Result<Vm> {
     // Held until the directory of a failed restore is gone, which the interface waits for as it
     // quits.
-    let _busy = restore::Busy::new();
+    let _busy = restore::RUNNING.one();
     let Some(want) = spec.ipsw.clone() else {
-        bail!("an arm64 VM is made from an IPSW: give one with --ipsw, or --ipsw latest");
+        bail!(
+            "an arm64 VM is made from an IPSW: give one with --ipsw, or a macOS to download, such \
+             as --ipsw latest or --ipsw 15.6.1"
+        );
     };
     let size_mib = match &spec.disk {
         None => DEFAULT_DISK_MIB,
@@ -564,6 +1126,8 @@ fn create_vmapple(
     let dir = spec.dir.clone().unwrap_or_else(|| default_dir(&spec.name));
     check_free(&dir)?;
     let disk = size_mib << 20;
+    // Before the IPSW's download, which would be for nothing.
+    reims_restore::pipeline::check_disk(disk)?;
     check_fits(
         &dir,
         disk,
@@ -573,7 +1137,10 @@ fn create_vmapple(
     // The IPSW, downloaded first where it isn't here: a download that stops leaves its part
     // for the next, and no VM.
     // The space a restore writes is checked by the restore, before it writes anything.
-    let ipsw = match restorer.ipsws().find(&want)? {
+    // The download and the restore run by themselves.
+    let _awake = crate::awake::hold();
+    let found = restorer.ipsws().find(&want, progress);
+    let ipsw = match found.map_err(crate::downloads::with_clock)? {
         ipsw::Found::Here(p) => p,
         ipsw::Found::Download { entry, total, have } => {
             let what = format!("macOS {} ({})", entry.version, entry.build);
@@ -583,7 +1150,8 @@ fn create_vmapple(
                 &format!("the IPSW of {what} is {}", gib(total)),
                 DOWNLOAD_ELSEWHERE,
             )?;
-            restore::check_download_space(&what, total, have, &ipsw::dir(), &dir)?;
+            let or = restore::ON_ANOTHER_DISK;
+            restore::check_download_space(&what, total, have, &ipsw::dir(), &dir, or)?;
             restorer
                 .ipsws()
                 .download(&entry, progress, cancel)
@@ -595,7 +1163,7 @@ fn create_vmapple(
                             spec.name
                         )
                     } else {
-                        e
+                        crate::downloads::with_clock(e)
                     }
                 })?
         }
@@ -608,15 +1176,29 @@ fn create_vmapple(
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return anyhow::anyhow!("the restore was stopped, and {} was not made", spec.name);
             }
+            let said = format!("{e:#}");
+            let ours =
+                (crate::downloads::dirs().iter()).any(|d| ipsw.parent() == Some(d.as_path()));
+            // The next create would take the same file.
+            let again = if ours && said.contains("damaged") {
+                format!(
+                    "\nDelete the damaged download with reims-ctl downloads delete {}, and create \
+                     the VM again: that downloads it anew",
+                    ipsw.file_name().unwrap_or_default().to_string_lossy()
+                )
+            } else {
+                String::new()
+            };
             match kept {
                 // The error names the log where the restore wrote it, in the directory that
                 // goes: it names it where it is kept.
                 Some(kept) => anyhow::anyhow!(
-                    "{}\nThe restore's log is kept in {}",
-                    format!("{e:#}").replace(&dir.display().to_string(), &paths::tilde(&kept)),
+                    "{}\nThe restore's log is kept in {}{again}",
+                    said.replace(&dir.display().to_string(), &paths::tilde(&kept)),
                     paths::tilde(&kept.join(restore::LOG))
                 ),
-                None => e,
+                None if again.is_empty() => e,
+                None => anyhow::anyhow!("{said}{again}"),
             }
         });
     finish(&spec.name, &dir, taken, result, progress)
@@ -676,6 +1258,7 @@ fn make_vmapple(
     c.vmapple = Some(Vmapple {
         aux: VMAPPLE_AUX.into(),
         ecid: restored.ecid,
+        serial: Some(crate::vm::random_serial()),
     });
     progress(&format!(
         "restored macOS {} ({})",
@@ -711,12 +1294,21 @@ struct Claim {
 /// much later), or the marker cannot be opened (on Windows, one that a finished create removed
 /// while its handle stays open), or the filesystem takes no lock.
 fn left_by_interrupted(dir: &Path) -> Option<std::fs::File> {
+    left_and_locked(dir, reims_restore::download::try_lock_let_go)
+}
+
+/// [`left_by_interrupted`], whose marker `lock` locks, as
+/// [`reims_restore::download::try_lock_let_go`] does.
+fn left_and_locked(
+    dir: &Path,
+    mut lock: impl FnMut(&std::fs::File) -> std::io::Result<bool>,
+) -> Option<std::fs::File> {
     let marker = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(dir.join(CREATING))
         .ok()?;
-    let taken = reims_restore::download::try_lock_let_go(&marker);
+    let taken = lock(&marker);
     matches!(taken, Ok(true)).then_some(marker)
 }
 
@@ -786,7 +1378,7 @@ const PUT_ELSEWHERE: &str = "put the VM on another file system (--dir)";
 
 /// What a refusal of a download into the installers directory, on a file system that can't hold
 /// it, says to do.
-const DOWNLOAD_ELSEWHERE: &str = "move it to another file system for the download";
+pub const DOWNLOAD_ELSEWHERE: &str = "move it to another file system for the download";
 
 /// The largest file the file system the host names `fs` holds, where that is FAT's
 /// ([`FAT_LARGEST`]): Linux's vfat, msdos and fat, macOS's msdos, Windows' FAT and FAT32. None for
@@ -804,7 +1396,7 @@ fn too_large(fs: &str, dir: &Path, size: u64, what: &str, then: &str) -> Option<
     let largest = largest_file(fs)?;
     (size > largest).then(|| {
         format!(
-            "{} is on a FAT file system ({fs}), which holds no file of 4 GiB or more, and {what}: \
+            "{} is on a FAT file system ({fs}), which holds no file of 4 GB or more, and {what}: \
              {then}",
             paths::tilde(dir)
         )
@@ -817,7 +1409,7 @@ fn too_large(fs: &str, dir: &Path, size: u64, what: &str, then: &str) -> Option<
 /// failure ([`crate::runtime::DiskFull`]), so a VM whose disk grew past it would see its writes
 /// fail, and macOS's installer fail part way. Where the host names no file system for `dir` or
 /// the nearest directory above it that exists, `dir` is taken to hold it.
-fn check_fits(dir: &Path, size: u64, what: &str, then: &str) -> Result<()> {
+pub fn check_fits(dir: &Path, size: u64, what: &str, then: &str) -> Result<()> {
     match file_system(dir).and_then(|fs| too_large(&fs, dir, size, what, then)) {
         Some(why) => bail!("{why}"),
         None => Ok(()),
@@ -939,7 +1531,7 @@ pub fn check_disk_format(path: &Path, profile: Profile, then: &str) -> Result<()
     let Ok(img) = install::qemu_img(profile) else {
         return Ok(());
     };
-    let Some(Probe { format, .. }) = probe(&img, path) else {
+    let Some(Probe { format, .. }) = probe(&img, path)? else {
         return Ok(());
     };
     if format == "qcow2" || format == "raw" {
@@ -947,9 +1539,18 @@ pub fn check_disk_format(path: &Path, profile: Profile, then: &str) -> Result<()
     }
     bail!(
         "{} is a {format} image: a VM's disk is qcow2 or raw, and the guest would see this \
-         file's bytes as its disk, not the disk in it, and could overwrite it. Convert it, `{} \
-         convert -O qcow2 {} <new>.qcow2`, and {then}",
+         file's bytes as its disk, not the disk in it, and could overwrite it. Convert it, {}, \
+         and {then}",
         paths::tilde(path),
+        convert_by_hand(&img, path)
+    )
+}
+
+/// The command that converts the image at `path` to qcow2 with the qemu-img at `img`, as a person
+/// types it.
+fn convert_by_hand(img: &Path, path: &Path) -> String {
+    format!(
+        "`{} convert -O qcow2 {} <new>.qcow2`",
         crate::qemu::quote(&img.to_string_lossy()),
         crate::qemu::quote(&path.to_string_lossy())
     )
@@ -971,51 +1572,52 @@ struct Probe {
 }
 
 /// What QEMU's probe reads of the image at `path` ([`Probe`]): none where qemu-img doesn't open
-/// it. qemu-img opens no backing file of it (BDRV_O_NO_BACKING).
-fn probe(img: &Path, path: &Path) -> Option<Probe> {
+/// it, and an error where it doesn't answer. qemu-img opens no backing file of it
+/// (BDRV_O_NO_BACKING).
+fn probe(img: &Path, path: &Path) -> Result<Option<Probe>> {
     let info = qemu_img_json(img, &["info", "--output=json", "-U"], path)?;
-    Some(Probe {
-        format: info.get("format")?.as_str()?.to_owned(),
-        virtual_size: info.get("virtual-size").and_then(|v| v.as_u64()),
-        encrypted: info.get("encrypted").and_then(|v| v.as_bool()) == Some(true),
-        backing: info
-            .get("backing-filename")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned),
-        snapshots: info
-            .get("snapshots")
-            .and_then(|v| v.as_array())
-            .map_or(0, Vec::len),
-    })
+    Ok(info.and_then(|info| Probe::of(&info)))
 }
 
-/// What qemu-img at `img` answers in JSON to `args` then `path`, made absolute so that a name
-/// starting with `-` is no option: none where it fails.
-fn qemu_img_json(img: &Path, args: &[&str], path: &Path) -> Option<serde_json::Value> {
-    let path = std::path::absolute(path).ok()?;
-    let out = Command::new(img)
-        .args(args)
-        .arg(&path)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+impl Probe {
+    /// What `info`, `qemu-img info`'s JSON, says of the image.
+    fn of(info: &serde_json::Value) -> Option<Probe> {
+        let text = |k: &str| info.get(k).and_then(|v| v.as_str());
+        Some(Probe {
+            format: text("format")?.to_owned(),
+            virtual_size: info.get("virtual-size").and_then(|v| v.as_u64()),
+            encrypted: info.get("encrypted").and_then(|v| v.as_bool()) == Some(true),
+            backing: text("backing-filename").map(str::to_owned),
+            snapshots: info
+                .get("snapshots")
+                .and_then(|v| v.as_array())
+                .map_or(0, Vec::len),
+        })
     }
-    serde_json::from_slice(&out.stdout).ok()
 }
 
-/// Whether QEMU's probe reads the disk image at `path` as neither qcow2 nor raw, which a create
-/// converts ([`foreign_disk`]), with the qemu-img of `profile`'s QEMU.
-pub fn is_foreign(path: &Path, profile: Profile) -> bool {
-    let Ok(img) = install::qemu_img(profile) else {
-        return false;
-    };
-    probe(&img, path).is_some_and(|p| p.format != "qcow2" && p.format != "raw")
+/// Runs the qemu-img at `img` with `args` then `path`, made absolute so that a name starting with
+/// `-` is no option.
+fn ask_img(img: &Path, args: &[&str], path: &Path) -> std::io::Result<std::process::Output> {
+    let path = std::path::absolute(path)?;
+    let limit = if args[0] == "info" { LIMIT } else { LONG };
+    ask_within(Command::new(img).args(args).arg(path), limit)
 }
 
-/// A disk image QEMU's probe reads as neither qcow2 nor raw, which a create converts to qcow2 in
-/// the VM's directory ([`foreign_disk`]).
+/// What qemu-img at `img` answers in JSON to `args` then `path`: none where it fails, and an error
+/// where it doesn't answer ([`ask_within`]), as a disk it can't tell of is not one it refused.
+fn qemu_img_json(img: &Path, args: &[&str], path: &Path) -> Result<Option<serde_json::Value>> {
+    match ask_img(img, args, path) {
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(e).with_context(|| format!("read {}", paths::tilde(path)))
+        }
+        Ok(o) if o.status.success() => Ok(serde_json::from_slice(&o.stdout).ok()),
+        _ => Ok(None),
+    }
+}
+
+/// A disk image a create writes anew as a qcow2 disk in the VM's directory: one QEMU's probe reads
+/// as neither qcow2 nor raw, or one to copy over a backing file ([`foreign_disk`]).
 pub struct Foreign {
     /// Its format, by qemu-img's name.
     pub format: String,
@@ -1023,6 +1625,10 @@ pub struct Foreign {
     pub virtual_size: Option<u64>,
     /// The bytes the qcow2 copy takes at first, as `qemu-img measure` reads them.
     pub needed: Option<u64>,
+    /// Whether it lies over a backing file, which is copied with it into one disk.
+    pub over: bool,
+    /// Whether it is a qcow2 image holding snapshots, which the copy doesn't have.
+    pub snapshots: bool,
     /// The qemu-img that read it, which converts it.
     img: PathBuf,
 }
@@ -1030,60 +1636,85 @@ pub struct Foreign {
 /// The disk image at `path` where QEMU's probe reads it as neither qcow2 nor raw
 /// ([`check_disk_format`]), which a create converts ([`convert_disk`]): none where qemu-img
 /// isn't there or doesn't open it, where it goes on as [`ImageFormat::detect`] reads it, or
-/// where it is qcow2 or raw. Refuses one whose conversion would not be the same disk, saying
-/// why: encrypted, whose key reims-ctl doesn't take; over a backing file, which the conversion
-/// would flatten into it; holding snapshots, which it would drop. `profile` names the QEMU whose
-/// qemu-img reads it.
-pub fn foreign_disk(path: &Path, profile: Profile) -> Result<Option<Foreign>> {
+/// where it is raw, or qcow2 that is used in place or lies over no backing file. A qcow2 one to
+/// copy over a backing file is here too, as a copy of its file alone would still need the images
+/// under it. Refuses an encrypted one, whose key reims-ctl doesn't take, one whose backing file
+/// can't be opened, and one of another format holding snapshots, which its conversion would drop,
+/// saying why. `profile` names the QEMU whose qemu-img reads it.
+pub fn foreign_disk(path: &Path, mode: ImportMode, profile: Profile) -> Result<Option<Foreign>> {
     let Ok(img) = install::qemu_img(profile) else {
         return Ok(None);
     };
-    let Some(p) = probe(&img, path) else {
+    let Some(p) = probe(&img, path)? else {
         return Ok(None);
     };
-    if p.format == "qcow2" || p.format == "raw" {
+    let what = format!("{} is a {} image", paths::tilde(path), p.format);
+    if p.format == "raw" {
         return Ok(None);
     }
-    let what = format!("{} is a {} image", paths::tilde(path), p.format);
-    let yourself = format!(
-        "`{} convert -O qcow2 {} <new>.qcow2`",
-        crate::qemu::quote(&img.to_string_lossy()),
-        crate::qemu::quote(&path.to_string_lossy())
-    );
+    let qcow2 = p.format == "qcow2";
     if p.encrypted {
         bail!(
-            "{what}, encrypted, which reims-ctl doesn't convert: it takes no image's key. Give a \
-             decrypted copy of it"
+            "{what}, encrypted, which reims-ctl {}: it takes no image's key. Give a decrypted copy \
+             of it",
+            if qcow2 {
+                "can't open"
+            } else {
+                "doesn't convert"
+            }
         );
     }
-    if let Some(b) = &p.backing {
+    let over = p.backing.is_some();
+    if qcow2 && !(over && mode == ImportMode::Copy) {
+        return Ok(None);
+    }
+    if let Some(b) = &p.backing
+        && let Err(e) = images_under(&img, path)
+    {
         bail!(
-            "{what} over a backing file ({b}), which reims-ctl doesn't convert: the conversion \
-             would flatten the two into one disk. To use that disk, flatten it yourself, \
-             {yourself}, and give the copy"
+            "{} holds only part of a disk: the rest is in {b}, or in an image under that, and \
+             can't be read ({e}). Put it back where it was, then create the VM again",
+            paths::tilde(path)
         );
     }
-    if p.snapshots > 0 {
+    if p.snapshots > 0 && !qcow2 {
         bail!(
             "{what} holding {} snapshot{}, which reims-ctl doesn't convert: the conversion keeps \
              the disk as it is now and drops them. To use one state, convert it yourself, \
-             {yourself} (with -l <snapshot> for a snapshot's), and give the copy",
+             {} (with -l <snapshot> for a snapshot's), and give the copy",
             p.snapshots,
-            if p.snapshots == 1 { "" } else { "s" }
+            if p.snapshots == 1 { "" } else { "s" },
+            convert_by_hand(&img, path)
         );
     }
     let needed = qemu_img_json(
         &img,
         &["measure", "--output=json", "-U", "-O", "qcow2"],
         path,
-    )
+    )?
     .and_then(|m| m.get("required")?.as_u64());
     Ok(Some(Foreign {
         format: p.format,
         virtual_size: p.virtual_size,
         needed,
+        over,
+        snapshots: p.snapshots > 0,
         img,
     }))
+}
+
+/// Whether the qemu-img at `img` opens each image under the one at `path`, its backing file and
+/// that one's; what it says where it doesn't.
+fn images_under(img: &Path, path: &Path) -> std::result::Result<(), String> {
+    let args = ["info", "--backing-chain", "--output=json", "-U"];
+    match ask_img(img, &args, path) {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let said = String::from_utf8_lossy(&o.stderr);
+            Err(said.trim().trim_start_matches("qemu-img: ").to_owned())
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Refuses to convert `path`, `f`, into `dir` where the file system there has less room than
@@ -1123,32 +1754,37 @@ fn convert_disk(
     let part = dst.with_file_name(format!("{name}.part"));
     let src = std::path::absolute(src)?;
     let (shown, needed) = (file_name(&src), f.needed.map(reims_util::size));
-    progress(&format!(
-        "converting {shown}, a {} image, to qcow2 in the VM's directory{}",
-        f.format,
-        needed
-            .as_ref()
-            .map(|n| format!(": {n} to write"))
-            .unwrap_or_default()
-    ));
+    let write = (needed.as_ref())
+        .map(|n| format!(": {n} to write"))
+        .unwrap_or_default();
+    let doing = if f.over {
+        progress(&format!(
+            "{shown} holds only part of its disk, and the images under it hold the rest: copying \
+             them all into one disk in the VM's directory{write}. The originals stay as they are, \
+             and the VM doesn't need them{}",
+            if f.snapshots {
+                "; the snapshots in it aren't copied"
+            } else {
+                ""
+            }
+        ));
+        format!("copying {shown} and the images under it")
+    } else {
+        progress(&format!(
+            "converting {shown}, a {} image, to qcow2 in the VM's directory{write}",
+            f.format
+        ));
+        format!("converting {shown} to qcow2")
+    };
     let of = needed.map(|n| format!(" of {n}")).unwrap_or_default();
-    let doing = format!("converting {shown} to qcow2");
     // Read as the format the probe named, as a VM would have.
     let args = ["convert", "-p", "-f", f.format.as_str(), "-O", "qcow2"];
-    if let Err(e) = convert_told(
-        &f.img,
-        &args,
-        &src,
-        &part,
-        &doing,
-        &of,
-        progress,
-        Some(cancel),
-    ) {
+    let go = || !cancel.load(std::sync::atomic::Ordering::SeqCst);
+    if let Err(e) = convert_told(&f.img, &args, &src, &part, &doing, &of, progress, &go) {
         let _ = std::fs::remove_file(&part);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&part, &dst) {
+    if let Err(e) = crate::os::rename_held(&part, &dst, crate::os::HELD_FILE) {
         let _ = std::fs::remove_file(&part);
         return Err(e).with_context(|| format!("rename {}", part.display()));
     }
@@ -1159,15 +1795,15 @@ fn convert_disk(
 fn gib(bytes: u64) -> String {
     let g = bytes as f64 / (1u64 << 30) as f64;
     if g.fract() == 0.0 {
-        format!("{g} GiB")
+        format!("{g} GB")
     } else {
-        format!("{g:.1} GiB")
+        format!("{g:.1} GB")
     }
 }
 
 /// Removes everything in `dir` but the entry named `keep`: each entry it can, then the first
 /// error, if any.
-fn empty(dir: &Path, keep: Option<&std::ffi::OsStr>) -> std::io::Result<()> {
+pub fn empty(dir: &Path, keep: Option<&std::ffi::OsStr>) -> std::io::Result<()> {
     let mut first = Ok(());
     for e in std::fs::read_dir(dir)? {
         let removed = e.and_then(|e| {
@@ -1194,6 +1830,27 @@ fn not_empty(dir: &Path) -> anyhow::Error {
     )
 }
 
+/// Makes `dir` for a VM, where it isn't there, for the user alone (0700), as it holds the VM's
+/// disk: a Mac's accounts can read each other's home directories. So is reims-ctl's own directory
+/// of VMs; any other on the way to `dir` takes the user's umask, and one that is there already
+/// keeps its mode. Whether `dir` was made.
+fn make_dir(dir: &Path) -> std::io::Result<bool> {
+    let made = |d: &Path| match crate::os::create_private_dir(d) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && d.is_dir() => Ok(false),
+        Err(e) => Err(e),
+    };
+    let vms = paths::default_vms_dir();
+    if dir.starts_with(&vms) {
+        std::fs::create_dir_all(paths::data_dir())?;
+        made(&vms)?;
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    made(dir)
+}
+
 /// Takes `dir` for a VM being made: makes it, or takes it as it is where it is empty, and marks
 /// it, so that another create into it finds it taken, though its own check came before this
 /// one's download. A directory an interrupted create left is emptied and taken: everything in
@@ -1201,8 +1858,7 @@ fn not_empty(dir: &Path) -> anyhow::Error {
 /// ([`leftover`]). Its downloads are not in it but in the installers' directory, where the next
 /// create's download carries on.
 fn claim(dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Claim> {
-    let made = !dir.exists();
-    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let made = make_dir(dir).with_context(|| format!("create {}", dir.display()))?;
     if std::fs::read_dir(dir)?.next().is_some() {
         let Some(marker) = leftover(dir)? else {
             return Err(not_empty(dir));
@@ -1268,22 +1924,26 @@ fn asked_version(
 }
 
 fn base_config(spec: &Spec, profile: Profile, disk: PathBuf, disk_format: ImageFormat) -> VmConfig {
-    // Saved by name: an image made for the one it is on may not suit another.
+    let (cpus, threads_per_core) = cpus_of(profile, spec.cpus, spec.threads_per_core);
+    // Its graphics saved by name: an image made for the one it is on may not suit another.
     VmConfig {
         name: spec.name.clone(),
         profile,
-        cpus: spec.cpus.unwrap_or_else(default_cpus),
+        cpus,
+        threads_per_core,
         memory_mib: spec.memory_mib.unwrap_or_else(default_memory_mib),
         disk,
         disk_format,
         stop_timeout_secs: 90,
         extra_args: vec![],
+        wireless: spec.wireless,
+        webcam: Default::default(),
         graphics: Some(spec.graphics.unwrap_or_default()),
         display: spec.display.clone(),
         gpu: spec.gpu.clone(),
         audio: Audio {
             enabled: spec.audio,
-            backend: None,
+            ..Audio::default()
         },
         network: Network {
             enabled: spec.network,
@@ -1301,27 +1961,6 @@ fn base_config(spec: &Spec, profile: Profile, disk: PathBuf, disk_format: ImageF
         usb: vec![],
         host_disks: vec![],
     }
-}
-
-fn file_name(p: &Path) -> String {
-    p.file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-fn qemu_img(profile: Profile, args: &[&std::ffi::OsStr]) -> Result<()> {
-    let img = install::qemu_img(profile)?;
-    let out = Command::new(&img)
-        .args(args)
-        .output()
-        .with_context(|| format!("run {}", img.display()))?;
-    if !out.status.success() {
-        bail!(
-            "qemu-img failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(())
 }
 
 /// What a create that gives macOS on an existing disk a new OpenCore image presenting a Mac of
@@ -1369,18 +2008,16 @@ fn image_beside(disk: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The Mac macOS on an existing disk ran on, where the create is given no image: the one the
-/// image beside the disk presents ([`image_beside`]), with that image. The VM's image is made to
-/// present it, so the disk's macOS boots on the Mac it knows and opens no Setup Assistant, which
-/// would hold up its shutdowns ([`new_mac_note`]). None for a copy of the disk of a VM reims-ctl
-/// has, `copy_of` ([`copy_of_a_vm`]): that copy runs beside the VM, so it is a Mac of its own,
-/// as two VMs running as one Mac would be one Mac to Apple's services, which know a Mac by its
-/// serial number, MLB and ROM. A VM given that disk in place runs the VM's own macOS, never
-/// beside it (runtime.rs refuses a start on a disk another VM runs on), so it keeps the Mac.
-/// `progress` hears why an image beside the disk is not taken.
-/// The image beside the disk, the Mac it presents and the installer's language it sets, where it
-/// sets one: an image made for the disk keeps that Mac, and its language, as a renewal of the
-/// image does.
+/// The Mac macOS on an existing disk ran on, where the create is given no image: the image beside
+/// the disk ([`image_beside`]), the Mac it presents and the installer's language it sets, empty
+/// where it sets none. The VM's image is made to present that Mac in that language, as a renewal of
+/// the image does, so the disk's macOS boots on the Mac it knows and opens no Setup Assistant,
+/// which would hold up its shutdowns ([`new_mac_note`]). None for a copy of the disk of a VM
+/// reims-ctl has, `copy_of` ([`copy_of_a_vm`]): that copy runs beside the VM, so it is a Mac of its
+/// own, as two VMs running as one Mac would be one Mac to Apple's services, which know a Mac by its
+/// serial number, MLB and ROM. A VM given that disk in place runs the VM's own macOS, never beside
+/// it (runtime.rs refuses a start on a disk another VM runs on), so it keeps the Mac. `progress`
+/// hears why an image beside the disk is not taken.
 fn disks_mac(
     spec: &Spec,
     copy_of: Option<&str>,
@@ -1399,17 +2036,11 @@ fn disks_mac(
         ));
         return None;
     }
-    match ImageFormat::detect(&image).and_then(|f| opencore::Config::read(&image, f)) {
-        Ok(c) => match c.identity() {
-            Ok(id) => Some((image, id, c.prev_lang().unwrap_or_default())),
-            Err(e) => {
-                progress(&format!(
-                    "could not read the Mac {} presents: {e:#}",
-                    paths::tilde(&image)
-                ));
-                None
-            }
-        },
+    let read = ImageFormat::detect(&image)
+        .and_then(|f| opencore::Config::read(&image, f))
+        .and_then(|c| Ok((c.identity()?, c.prev_lang().unwrap_or_default())));
+    match read {
+        Ok((id, prev_lang)) => Some((image, id, prev_lang)),
         Err(e) => {
             progress(&format!(
                 "could not read the Mac {} presents: {e:#}",
@@ -1430,6 +2061,70 @@ fn copy_of_a_vm(spec: &Spec) -> Result<Option<String>> {
         }) if spec.opencore.is_none() && image_beside(path).is_some() => vm_with_disk(path),
         _ => Ok(None),
     }
+}
+
+/// Holds the VM whose disk the spec's copied disk is ([`crate::hold`]), so that it does not start
+/// while its disk is copied; none for any other disk. Refused while a VM runs on the disk: QEMU
+/// holds a part of the image's tables, and the guest of its files, in memory, and a full copy
+/// takes minutes over what they write meanwhile, so the copy would be of no one moment. Refused
+/// too where a restore of a snapshot of the VM was cut off, which may have left the disk half
+/// restored. A suspended VM's disk is whole, as after a power cut: `progress` is told so. A disk
+/// another program's QEMU has open is refused by QEMU's own lock on it ([`refuse_locked`]).
+fn hold_source(spec: &Spec, progress: &mut dyn FnMut(&str)) -> Result<Option<crate::hold::Hold>> {
+    let Some(DiskSource::Existing {
+        path,
+        mode: ImportMode::Copy,
+    }) = &spec.disk
+    else {
+        return Ok(None);
+    };
+    let disk = std::fs::canonicalize(path).with_context(|| format!("read {}", path.display()))?;
+    let whether = format!("a VM runs on {}", paths::tilde(&disk));
+    let on_it = |vm: &Vm| std::fs::canonicalize(vm.disk()).is_ok_and(|theirs| theirs == disk);
+    let running = || {
+        crate::runtime::other_using(None, &whether, |vm| {
+            on_it(vm) && crate::runtime::running(vm)
+        })
+    };
+    let refuse = |runs: Option<String>| match runs {
+        Some(name) => Err(anyhow::anyhow!(
+            "{name} is running on {}, and a copy of a disk in use can be corrupt: stop {name} \
+             first",
+            paths::tilde(&disk)
+        )),
+        None => Ok(()),
+    };
+    refuse(running()?)?;
+    let Some(name) = vm_with_disk(path)? else {
+        refuse_locked(&disk)?;
+        return Ok(None);
+    };
+    let vm = Registry::load()?.open(&name)?;
+    let held = crate::hold::with_disk(&vm, "copying its disk")?;
+    // One started since it was looked at, before it was held.
+    refuse(running()?)?;
+    refuse_locked(&disk)?;
+    crate::snapshot::refuse_cut_off(&vm)?;
+    if crate::suspend::saved(&vm) {
+        progress(&format!(
+            "{name} is suspended: the copy of its disk starts as after a power cut, without what \
+             was unsaved in {name}'s open apps"
+        ));
+    }
+    Ok(Some(held))
+}
+
+/// Refuses to copy `disk` where a QEMU that reims-ctl did not start, as virt-manager's, has it open
+/// to write ([`crate::os::qemu_writes`]).
+fn refuse_locked(disk: &Path) -> Result<()> {
+    if crate::os::qemu_writes(disk) {
+        bail!(
+            "{} is open in another program, such as a VM of virt-manager's, and a copy of a disk \
+             in use can be corrupt: shut that VM down first",
+            paths::tilde(disk)
+        );
+    }
+    Ok(())
 }
 
 /// The VM of those reims-ctl has whose disk `disk` is, by name: an error where that can't be
@@ -1458,14 +2153,20 @@ fn mac_of_rom(rom: &str) -> Option<String> {
 
 /// What [`make_q35`] is given beside the spec: the macOS version, where an installer was
 /// downloaded for it; the VM whose disk the spec's copied disk is ([`copy_of_a_vm`]); a disk of
-/// another format than qcow2 or raw, which is converted ([`foreign_disk`]); and the flag that
-/// stops a conversion.
+/// another format than qcow2 or raw, which is converted ([`foreign_disk`]); the drivers of its
+/// Wi-Fi card; the flag that stops a conversion or a copy; and which of them a stop says it
+/// stopped.
 struct Made<'a> {
     macos: Option<&'a str>,
     copy_of: Option<&'a str>,
     foreign: Option<&'a Foreign>,
+    drivers: WifiDrivers,
     cancel: &'a std::sync::atomic::AtomicBool,
+    doing: std::cell::Cell<&'static str>,
 }
+
+/// A DMG installer's conversion, as [`Made::doing`] names it.
+const INSTALLER_CONVERSION: &str = "installer's conversion";
 
 /// Makes an x86-64 VM on `graphics`, which its settings save by name.
 fn make_q35(
@@ -1480,18 +2181,9 @@ fn make_q35(
     let (disk, disk_format) = match spec.disk.clone() {
         Some(DiskSource::New { size_mib }) => {
             progress("creating the disk");
-            let d = dir.join("disk.qcow2");
-            qemu_img(
-                Profile::Q35X86_64,
-                &[
-                    "create".as_ref(),
-                    "-q".as_ref(),
-                    "-f".as_ref(),
-                    "qcow2".as_ref(),
-                    d.as_os_str(),
-                    format!("{size_mib}M").as_ref(),
-                ],
-            )?;
+            // With no QEMU here the VM would not start.
+            install::qemu_img(Profile::Q35X86_64)?;
+            crate::new_disk::make(&dir.join("disk.qcow2"), size_mib << 20)?;
             (PathBuf::from("disk.qcow2"), ImageFormat::Qcow2)
         }
         Some(DiskSource::Existing { path, mode }) => match made.foreign {
@@ -1507,7 +2199,7 @@ fn make_q35(
                 }
                 convert_disk(&path, f, dir, "disk", progress, made.cancel)?
             }
-            None => import_disk(&path, mode, dir, "disk", progress)?,
+            None => import_disk(&path, mode, dir, "disk", progress, made.cancel)?,
         },
         None => bail!("give the VM a disk: a new one's size, or an existing image"),
     };
@@ -1525,7 +2217,7 @@ fn make_q35(
         .unwrap_or_else(random_mac);
     let (oc_name, oc_format) = match &spec.opencore {
         None => {
-            let kexts = reims_util::kext_args(graphics)?;
+            let kexts = reims_util::kext_args(graphics, made.drivers)?;
             let image = dir.join("opencore.qcow2");
             match &kept {
                 Some((beside, id, beside_lang)) => {
@@ -1555,14 +2247,7 @@ fn make_q35(
         Some(src) => {
             progress("copying the OpenCore image");
             let format = ImageFormat::detect(src)?;
-            let name = format!(
-                "opencore.{}",
-                if format == ImageFormat::Qcow2 {
-                    "qcow2"
-                } else {
-                    "img"
-                }
-            );
+            let name = format!("opencore.{}", format.ext());
             copy::file(src, &dir.join(&name), progress)?;
             // The Mac it presents was chosen for the macOS it was made for, which may not be
             // the disk's.
@@ -1589,7 +2274,10 @@ fn make_q35(
     let _ = crate::os::make_writable(&dir.join("OVMF_VARS.fd"));
 
     let installer = match spec.installer.clone() {
-        Some(i) => Some(installer_media(&i, dir, progress)?),
+        Some(i) => {
+            made.doing.set(INSTALLER_CONVERSION);
+            Some(installer_media_until(&i, dir, progress, made.cancel)?)
+        }
         None => None,
     };
     let mut c = base_config(spec, Profile::Q35X86_64, disk, disk_format);
@@ -1605,7 +2293,6 @@ fn make_q35(
         cpu_model: default_cpu_model(),
         cpu_flags: default_cpu_flags(),
         disk_controller: Some(DiskController::Nvme),
-        disk_cache: spec.disk_cache.unwrap_or_default(),
         disk_port: 3,
     });
     Ok(Vm {
@@ -1620,32 +2307,17 @@ fn import_disk(
     dir: &Path,
     stem: &str,
     progress: &mut dyn FnMut(&str),
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<(PathBuf, ImageFormat)> {
-    if crate::vm::is_windows_raw_device(src) {
-        if mode != ImportMode::InPlace {
-            bail!(
-                "raw Windows disk/partition {} can only be used in-place (--disk-mode in-place)",
-                src.display()
-            );
-        }
-        return Ok((src.to_path_buf(), ImageFormat::Raw));
-    }
-    if !src.is_file() {
-        bail!("the disk {} does not exist", src.display());
-    }
+    check_disk_file(src)?;
     let src = std::fs::canonicalize(src)?;
     let format = ImageFormat::detect(&src)?;
     Ok(match mode {
         ImportMode::InPlace => (src, format),
         ImportMode::Copy => {
             progress(&format!("copying {}", file_name(&src)));
-            let ext = if format == ImageFormat::Qcow2 {
-                "qcow2"
-            } else {
-                "img"
-            };
-            let name = format!("{stem}.{ext}");
-            copy::file(&src, &dir.join(&name), progress)?;
+            let name = format!("{stem}.{}", format.ext());
+            copy::image(&src, &dir.join(&name), progress, cancel)?;
             let _ = crate::os::make_writable(&dir.join(&name));
             // The snapshots reims-ctl kept inside the disk are its VM's: their records stay with
             // it, and the copy has no use for them.
@@ -1667,6 +2339,59 @@ fn import_disk(
             (PathBuf::from(name), format)
         }
     })
+}
+
+/// Refuses a disk to give a VM that is no file: a folder, as another program's VM is, a device, or
+/// nothing.
+fn check_disk_file(path: &Path) -> Result<()> {
+    if path.is_dir() {
+        bail!(
+            "the disk {} is a folder: give the disk image in it",
+            path.display()
+        );
+    }
+    if !path.exists() {
+        bail!("the disk {} does not exist", path.display());
+    }
+    if !path.is_file() {
+        bail!("the disk {} is no file: give a disk image", path.display());
+    }
+    Ok(())
+}
+
+/// Refuses an installer to give a VM that no Mac starts from, which the VM would show nothing of:
+/// a folder, as an app is; a package or a zip archive, by its first bytes; and a qcow2 image,
+/// which QEMU reads as the raw image an installer is.
+pub fn check_installer(path: &Path) -> Result<()> {
+    let p = path.display();
+    if !path.exists() {
+        bail!("the installer {p} does not exist");
+    }
+    let mut magic = Vec::new();
+    if !path.is_dir() {
+        std::fs::File::open(path)
+            .and_then(|f| f.take(4).read_to_end(&mut magic))
+            .with_context(|| format!("open {p}"))?;
+    }
+    let what = match magic.as_slice() {
+        b"QFI\xfb" => {
+            let img = install::qemu_img(Profile::Q35X86_64).unwrap_or_else(|_| "qemu-img".into());
+            let [img, from] = [&img, path].map(|p| crate::qemu::quote(&p.to_string_lossy()));
+            bail!(
+                "the installer {p} is a qcow2 image, and a VM reads its installer as a raw one: \
+                 `{img} convert -O raw {from} installer.img` makes a raw copy to give instead"
+            );
+        }
+        b"xar!" => "a package",
+        b"PK\x03\x04" => "a zip archive",
+        _ if !path.is_dir() => return Ok(()),
+        _ if path.extension().is_some_and(|e| e == "app") => "an app",
+        _ => "a folder",
+    };
+    bail!(
+        "the installer {p} is {what}, and a VM's is a disk image, such as BaseSystem.dmg: \
+         reims-ctl create NAME --macos tahoe downloads one"
+    );
 }
 
 /// The VM's raw copy of an installer DMG, in its directory.
@@ -1701,7 +2426,20 @@ pub fn is_dmg(p: &Path) -> Result<bool> {
 /// The conversion writes the whole raw image, which no reflink can make from a DMG, so it says so
 /// first with the image's size, then how far it is, as a long full copy does ([`copy`]). A raw
 /// image `dir`'s file system can't hold, on FAT, is refused before it is written ([`check_fits`]).
+/// It stops at Ctrl-C where its caller has it ([`restore::stop_at_interrupt`]) and as the interface
+/// quits, and removes the part it wrote.
 pub fn installer_media(src: &Path, dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
+    let _busy = restore::RUNNING.one();
+    installer_media_until(src, dir, progress, restore::cancel_flag())
+}
+
+/// [`installer_media`], stopped when `cancel` is set.
+fn installer_media_until(
+    src: &Path,
+    dir: &Path,
+    progress: &mut dyn FnMut(&str),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<PathBuf> {
     if !is_dmg(src)? {
         return Ok(src.to_path_buf());
     }
@@ -1716,8 +2454,9 @@ pub fn installer_media(src: &Path, dir: &Path, progress: &mut dyn FnMut(&str)) -
             paths::tilde(&img)
         );
     }
-    let part = dir.join(format!("{INSTALLER_COPY}.part"));
-    let converted = convert_dmg(src, &part, progress);
+    let part = installer_part(dir);
+    let _awake = crate::awake::hold();
+    let converted = convert_dmg(src, &part, progress, cancel);
     if let Err(e) = converted {
         let _ = std::fs::remove_file(&part);
         let e = format!("{e:#}");
@@ -1735,17 +2474,39 @@ pub fn installer_media(src: &Path, dir: &Path, progress: &mut dyn FnMut(&str)) -
     }
     // The rename can still fail, on Windows where the VM started during the conversion: the
     // part is removed then.
-    if let Err(e) = std::fs::rename(&part, &img) {
+    if let Err(e) = crate::os::rename_held(&part, &img, crate::os::HELD_FILE) {
         let _ = std::fs::remove_file(&part);
         return Err(e).with_context(|| format!("rename {}", part.display()));
     }
     Ok(PathBuf::from(INSTALLER_COPY))
 }
 
+/// What an installer DMG's conversion writes, in the VM's directory `dir`, until it is whole.
+fn installer_part(dir: &Path) -> PathBuf {
+    dir.join(format!("{INSTALLER_COPY}.part"))
+}
+
+/// Removes the part that a conversion ended by a kill or a power cut left in the VM's directory
+/// `dir`, up to 20 GB that nothing else would remove but the next DMG's conversion. One written
+/// within the last day stays: another reims-ctl may be writing it, and takes minutes.
+pub fn tidy_installer_part(dir: &Path) {
+    let part = installer_part(dir);
+    let written = std::fs::metadata(&part).and_then(|m| m.modified());
+    let old = |t: std::time::SystemTime| t.elapsed().is_ok_and(|e| e.as_secs() > 24 * 60 * 60);
+    if written.is_ok_and(old) {
+        let _ = std::fs::remove_file(&part);
+    }
+}
+
 /// Converts the DMG `src` to the raw image `dst` with qemu-img, telling `progress` the raw
 /// image's size and why it is written in full, then how far it is: each whole percent, at most
 /// once a second but for the first and the last.
-fn convert_dmg(src: &Path, dst: &Path, progress: &mut dyn FnMut(&str)) -> Result<()> {
+fn convert_dmg(
+    src: &Path,
+    dst: &Path,
+    progress: &mut dyn FnMut(&str),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
     let img = install::qemu_img(Profile::Q35X86_64)?;
     let name = file_name(src);
     let total = raw_size(&img, src);
@@ -1768,12 +2529,15 @@ fn convert_dmg(src: &Path, dst: &Path, progress: &mut dyn FnMut(&str)) -> Result
     ));
     let args = ["convert", "-p", "-f", "dmg", "-O", "raw"];
     let doing = format!("converting {name} to a raw image");
-    convert_told(&img, &args, src, dst, &doing, &of, progress, None)
+    let go = || !cancel.load(std::sync::atomic::Ordering::SeqCst);
+    convert_told(&img, &args, src, dst, &doing, &of, progress, &go)
 }
 
 /// Runs the qemu-img at `img` with `args`, then `src` and `dst`, a `convert -p`, telling
 /// `progress` how far it is, "`doing`: N%`of`", each whole percent, at most once a second but
-/// for the first and the last. Where `cancel` is set, it stops qemu-img and fails.
+/// for the first and the last. Once `go` says no, it stops qemu-img and fails. qemu-img ends
+/// with its image still in the host's memory, so the image is written to its disk before this says
+/// it is there: a person can delete the original at once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn convert_told(
     img: &Path,
@@ -1783,7 +2547,7 @@ pub(crate) fn convert_told(
     doing: &str,
     of: &str,
     progress: &mut dyn FnMut(&str),
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    go: &dyn Fn() -> bool,
 ) -> Result<()> {
     use std::sync::mpsc::RecvTimeoutError;
     let mut cmd = Command::new(img);
@@ -1807,7 +2571,7 @@ pub(crate) fn convert_told(
         }
         s
     });
-    // Read on a thread of its own, so that a set `cancel` is seen while qemu-img prints nothing.
+    // Read on a thread of its own, so that `go` is asked while qemu-img prints nothing.
     let mut out = child.stdout.take().context("qemu-img's output")?;
     let (tx, rx) = std::sync::mpsc::channel();
     let out_thread = std::thread::spawn(move || {
@@ -1831,10 +2595,10 @@ pub(crate) fn convert_told(
             }
         }
     });
-    let mut shown: Option<(u64, Instant)> = None;
+    let mut shown = crate::work::Paced::default();
     let mut stopped = false;
     loop {
-        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+        if !go() {
             let _ = child.kill();
             stopped = true;
             break;
@@ -1844,12 +2608,7 @@ pub(crate) fn convert_told(
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        let due = match shown {
-            None => true,
-            Some((p, t)) => p != pct && (pct == 100 || t.elapsed() >= Duration::from_secs(1)),
-        };
-        if due {
-            shown = Some((pct, Instant::now()));
+        if shown.due(pct, pct == 100) {
             progress(&format!("{doing}: {pct}%{of}"));
         }
     }
@@ -1863,7 +2622,11 @@ pub(crate) fn convert_told(
     if !status.success() {
         bail!("qemu-img failed: {}", err.trim());
     }
-    Ok(())
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dst)
+        .and_then(|f| reims_restore::sys::synced(&f))
+        .with_context(|| format!("sync {}", dst.display()))
 }
 
 /// The whole percent in a line of `qemu-img convert -p`'s progress, `    (12.50/100%)`.
@@ -1878,12 +2641,8 @@ fn convert_percent(line: &str) -> Option<u64> {
 
 /// The size of the raw image of the DMG `src`, as qemu-img reads it, or None where it reads none.
 fn raw_size(img: &Path, src: &Path) -> Option<u64> {
-    let out = Command::new(img)
-        .args(["info", "--output=json", "-f", "dmg"])
-        .arg(src)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let info = ["info", "--output=json", "-f", "dmg"];
+    let out = ask(Command::new(img).args(info).arg(src)).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1917,8 +2676,10 @@ fn own_firmware(opencore: &Path) -> Result<(PathBuf, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::time::Instant;
 
-    /// A sysfs topology for [`HybridCores::of_sysfs`]: each online CPU's package and core id,
+    /// A sysfs topology for [`HostCores::of_sysfs`]: each online CPU's package and core id,
     /// as their files hold them (with the newline).
     fn topology(cores: Vec<u32>) -> impl Fn(u32) -> Option<(String, String)> {
         move |cpu| {
@@ -1934,13 +2695,13 @@ mod tests {
         let cores = (0..24)
             .map(|c| if c < 8 { c * 4 } else { 32 + c })
             .collect();
-        let hybrid = HybridCores::of_sysfs("0-23\n", Some("8-23\n"), topology(cores));
-        let want = HybridCores {
+        let hybrid = HostCores::of_sysfs("0-23\n", Some("8-23\n"), topology(cores));
+        let want = HostCores {
             performance: 8,
             efficiency: 16,
         };
         assert_eq!(hybrid, Some(want));
-        assert_eq!(cpus_for(24, hybrid), 16);
+        assert_eq!(cpus_for(24, hybrid, false).cpus(), 16);
     }
 
     /// 6 performance cores of two threads each (CPUs 0-11, siblings sharing a core id) and 8
@@ -1951,30 +2712,328 @@ mod tests {
         let cores = (0..20)
             .map(|c| if c < 12 { c / 2 * 4 } else { 24 + c })
             .collect();
-        let hybrid = HybridCores::of_sysfs("0-19", Some("12-19"), topology(cores));
-        let want = HybridCores {
+        let hybrid = HostCores::of_sysfs("0-19", Some("12-19"), topology(cores));
+        let want = HostCores {
             performance: 6,
             efficiency: 8,
         };
         assert_eq!(hybrid, Some(want));
-        assert_eq!(cpus_for(20, hybrid), 10);
+        assert_eq!(cpus_for(20, hybrid, false).cpus(), 10);
         let cores = (0..12).map(|c| if c < 4 { c / 2 } else { 8 + c }).collect();
-        let hybrid = HybridCores::of_sysfs("0-11", Some("4-11"), topology(cores));
-        assert_eq!(cpus_for(12, hybrid), 6);
+        let hybrid = HostCores::of_sysfs("0-11", Some("4-11"), topology(cores));
+        assert_eq!(cpus_for(12, hybrid, false).cpus(), 6);
     }
 
-    /// An 8-core SMT AMD CPU (CPUs n and n + 8 one core) has no cpu_atom list: not hybrid, so
-    /// today's rule, half its 16 logical CPUs, 8, unchanged. A 32-thread one stays at 8 too, and a
-    /// 6-core one without SMT gets 3.
+    /// A CPU of one kind has no cpu_atom list, or an empty one, and gets a vCPU for each core: 4 and
+    /// 6 cores without SMT all of them, an 8-core SMT one (CPUs n and n + 8 one core) 8 where this
+    /// process may run on fewer than all its threads, and one of 16 cores 8 too. A process that may
+    /// run on fewer CPUs than there are cores counts those. Cores that all are efficiency ones are of
+    /// one kind.
     #[test]
-    fn default_cpus_without_cpu_atom_is_half_the_logical_cpus_at_most_8() {
-        let cores = (0..16).map(|c| c % 8).collect();
-        let hybrid = HybridCores::of_sysfs("0-15", None, topology(cores));
-        assert_eq!(hybrid, None);
-        assert_eq!(cpus_for(16, hybrid), 8);
-        assert_eq!(cpus_for(32, None), 8);
-        assert_eq!(cpus_for(6, None), 3);
-        assert_eq!(cpus_for(2, None), 2);
+    fn default_cpus_of_one_kind_of_core_is_one_for_each_up_to_8() {
+        let read = |online, atom, cores| HostCores::of_sysfs(online, atom, topology(cores));
+        let one_kind = |performance| {
+            Some(HostCores {
+                performance,
+                efficiency: 0,
+            })
+        };
+        let four = read("0-3\n", None, (0..4).collect());
+        assert_eq!(four, one_kind(4));
+        assert_eq!(cpus_for(4, four, false).cpus(), 4);
+        assert_eq!(cpus_for(3, four, false).cpus(), 3);
+        let six = read("0-5", Some("\n"), (0..6).collect());
+        assert_eq!(cpus_for(6, six, false).cpus(), 6);
+        let smt = read("0-15", None, (0..16).map(|c| c % 8).collect());
+        assert_eq!(smt, one_kind(8));
+        assert_eq!(cpus_for(8, smt, false).cpus(), 8);
+        assert_eq!(cpus_for(12, smt, false).cpus(), 8);
+        let sixteen = read("0-31", None, (0..32).map(|c| c % 16).collect());
+        assert_eq!(cpus_for(16, sixteen, false).cpus(), 8);
+        let small = read("0-3", Some("0-3"), (0..4).collect());
+        assert_eq!(cpus_for(4, small, false).cpus(), 4);
+        assert_eq!(cpus_for(1, one_kind(1), false).cpus(), 2);
+    }
+
+    /// A CPU whose cores are of one kind and run two threads each gives a vCPU for each thread of at
+    /// most 8 cores, where this process may run on them all: 12 of 6 cores, 16 of 8 and of 16. A
+    /// hybrid CPU's count stays the one of its cores, whatever its performance cores run, and so does
+    /// a Windows host's.
+    #[test]
+    fn default_cpus_of_cores_of_two_threads_is_one_for_each_thread() {
+        let cores = |performance, efficiency| {
+            Some(HostCores {
+                performance,
+                efficiency,
+            })
+        };
+        let of = |logical, cores| {
+            let l = cpus_for(logical, cores, false);
+            (l.cores, l.threads)
+        };
+        let counts = [1, 2, 4, 6, 8, 12, 16].map(|n| (n, of(2 * n, cores(n, 0))));
+        let want = [
+            (1, (1, 2)),
+            (2, (2, 2)),
+            (4, (4, 2)),
+            (6, (6, 2)),
+            (8, (8, 2)),
+            (12, (8, 2)),
+            (16, (8, 2)),
+        ];
+        assert_eq!(counts, want);
+        let windows = cpus_for(16, cores(8, 0), true);
+        assert_eq!((windows.cores, windows.threads), (8, 1));
+        assert_eq!(of(8, cores(0, 4)), (4, 2));
+        assert_eq!(of(20, cores(6, 8)), (10, 1));
+        assert_eq!(of(12, cores(8, 0)), (8, 1));
+    }
+
+    /// A VM's vCPUs are laid out as cores of two threads only where they are more than the cores of
+    /// a host that runs two on each and gives this process all of them, and an even count; and as
+    /// a core each everywhere else, a count no more than the host's cores among them.
+    #[test]
+    fn vcpus_past_the_cores_of_an_smt_host_are_two_threads_of_a_core() {
+        let of = |cpus, logical, performance, efficiency| {
+            let cores = HostCores {
+                performance,
+                efficiency,
+            };
+            let l = cpu_layout(cpus, None, logical, Some(cores));
+            (l.cores, l.threads)
+        };
+        assert_eq!(of(16, 16, 8, 0), (8, 2));
+        assert_eq!(of(12, 12, 6, 0), (6, 2));
+        assert_eq!(of(16, 24, 12, 0), (8, 2));
+        assert_eq!(of(10, 16, 8, 0), (5, 2));
+        for (cpus, logical, performance, efficiency) in [
+            (8, 16, 8, 0),
+            (2, 16, 8, 0),
+            (11, 16, 8, 0),
+            (16, 32, 16, 0),
+            (12, 12, 8, 0),
+            (8, 8, 8, 0),
+            (20, 20, 6, 8),
+        ] {
+            let got = of(cpus, logical, performance, efficiency);
+            assert_eq!(got, (cpus, 1), "{cpus} on {logical}");
+        }
+        let unknown = cpu_layout(16, None, 16, None);
+        assert_eq!((unknown.cores, unknown.threads), (16, 1));
+    }
+
+    fn one_kind_of(performance: u32) -> HostCores {
+        HostCores {
+            performance,
+            efficiency: 0,
+        }
+    }
+
+    fn laid(cores: u32, threads: u32) -> CpuLayout {
+        CpuLayout { cores, threads }
+    }
+
+    /// The threads a VM's settings name are its cores' on every host, those of one thread a core
+    /// and of two kinds of cores among them; but an odd count, which a host with fewer CPUs than
+    /// the VM asks for can give it, is a core each.
+    #[test]
+    fn the_threads_that_settings_name_are_the_cores_on_every_host() {
+        let hybrid = HostCores {
+            performance: 6,
+            efficiency: 8,
+        };
+        for (logical, cores) in [
+            (16, Some(one_kind_of(8))),
+            (8, Some(one_kind_of(8))),
+            (20, Some(hybrid)),
+            (16, None),
+        ] {
+            assert_eq!(cpu_layout(8, Some(1), logical, cores), laid(8, 1));
+            assert_eq!(cpu_layout(16, Some(1), logical, cores), laid(16, 1));
+            assert_eq!(cpu_layout(8, Some(2), logical, cores), laid(4, 2));
+            assert_eq!(cpu_layout(16, Some(2), logical, cores), laid(8, 2));
+            assert_eq!(cpu_layout(7, Some(2), logical, cores), laid(7, 1));
+        }
+    }
+
+    /// A new VM that names neither its vCPUs nor their threads gets its default on every host, and
+    /// names the threads only where the count would be laid out in another way: 8 cores of two
+    /// threads on a host of 16. An arm64 VM's cores have one each, and one that names the threads
+    /// alone has the default's cores.
+    #[test]
+    fn a_new_vm_gets_the_default_s_layout() {
+        use Profile::{Q35X86_64 as X86, VmappleArm64 as Arm};
+        on_a_host_of(one_kind_of(8), 16, 65536);
+        assert_eq!(cpus_of(X86, None, None), (16, None));
+        assert_eq!(cpus_of(X86, None, Some(1)), (8, Some(1)));
+        assert_eq!(cpus_of(X86, Some(12), None), (12, None));
+        assert_eq!(cpus_of(Arm, None, None), (8, None));
+        assert_eq!(default_layout(Arm), laid(8, 1));
+        assert_eq!(asked_of(X86, laid(8, 2)).unwrap(), (16, None));
+        assert_eq!(asked_of(X86, laid(4, 2)).unwrap(), (8, Some(2)));
+        assert_eq!(asked_of(X86, laid(8, 1)).unwrap(), (8, Some(1)));
+        assert_eq!(asked_of(Arm, laid(8, 1)).unwrap(), (8, None));
+        on_a_host_of(one_kind_of(16), 32, 65536);
+        assert_eq!(cpus_of(X86, None, None), (16, Some(2)));
+        assert_eq!(asked_of(X86, laid(8, 2)).unwrap(), (16, Some(2)));
+        on_a_host_of(one_kind_of(8), 8, 65536);
+        assert_eq!(cpus_of(X86, None, None), (8, None));
+        assert_eq!(cpus_of(X86, None, Some(2)), (16, Some(2)));
+        assert_eq!(asked_of(X86, laid(8, 1)).unwrap(), (8, None));
+    }
+
+    /// A form's layout changes a VM's settings only where it is another than the one they give it:
+    /// its threads twice as many keep the cores and double the vCPUs, and back. They are named
+    /// where they were changed, or where the new count alone would be laid out in another way.
+    #[test]
+    fn a_new_layout_keeps_what_was_not_changed() {
+        on_a_host_of(one_kind_of(8), 16, 65536);
+        let after = |cpus, threads, new| {
+            let mut c = crate::vm::tests::x86_64_config();
+            (c.cpus, c.threads_per_core) = (cpus, threads);
+            lay_out(&mut c, new).unwrap();
+            assert_eq!(layout_of(&c), new);
+            (c.cpus, c.threads_per_core)
+        };
+        assert_eq!(after(8, None, laid(8, 1)), (8, None));
+        assert_eq!(after(16, None, laid(8, 2)), (16, None));
+        assert_eq!(after(8, None, laid(8, 2)), (16, Some(2)));
+        assert_eq!(after(16, Some(2), laid(8, 1)), (8, Some(1)));
+        assert_eq!(after(8, None, laid(6, 1)), (6, None));
+        assert_eq!(after(16, None, laid(6, 2)), (12, None));
+        assert_eq!(after(16, None, laid(4, 2)), (8, Some(2)));
+        assert_eq!(after(8, None, laid(12, 1)), (12, Some(1)));
+    }
+
+    /// What a form says of the threads: which to pick on this host and why, the CPUs that macOS
+    /// then has, and where the host has fewer.
+    #[test]
+    fn a_form_says_what_a_core_s_threads_come_to() {
+        let hybrid = HostCores {
+            performance: 6,
+            efficiency: 8,
+        };
+        let windows = threads_help_for(16, Some(one_kind_of(8)), true);
+        assert!(windows.ends_with("busy: we recommend 1."), "{windows}");
+        for (logical, cores, said) in [
+            (
+                16,
+                Some(one_kind_of(8)),
+                "This host's cores run two threads each: we recommend 2.",
+            ),
+            (
+                8,
+                Some(one_kind_of(8)),
+                "This host's cores have one thread each to give: we recommend 1.",
+            ),
+            (
+                20,
+                Some(hybrid),
+                "This host has two kinds of cores, on which 2 is untested: we recommend 1.",
+            ),
+            (8, None, "We recommend 1 on this host."),
+        ] {
+            let help = threads_help_for(logical, cores, false);
+            assert!(help.ends_with(said), "{help}");
+        }
+        on_a_host_of(one_kind_of(8), 8, 65536);
+        assert_eq!(cpus_said(laid(8, 2)), "16 CPUs in macOS");
+        assert_eq!(cpus_said(laid(1, 1)), "1 CPU in macOS");
+        assert_eq!(cpus_short(laid(4, 2)), None);
+        let short = "This host has 8 threads: macOS gets 8 CPUs.";
+        assert_eq!(cpus_short(laid(8, 2)).as_deref(), Some(short));
+    }
+
+    /// The forms name cores as cores and threads as threads: 8 cores of 16 threads are not 16. More
+    /// than the cores is noted, where the threads would let a VM have them.
+    #[test]
+    fn a_form_names_the_host_s_cores_and_not_its_threads_as_cores() {
+        let cores = |performance, efficiency| HostCores {
+            performance,
+            efficiency,
+        };
+        for (logical, cores, said, over) in [
+            (
+                16,
+                cores(8, 0),
+                "This host has 8 cores (16 threads): we recommend 8.",
+                Some(8),
+            ),
+            (
+                20,
+                cores(6, 8),
+                "This host has 14 cores, 6 performance and 8 efficiency (20 threads): we \
+                 recommend 10.",
+                Some(14),
+            ),
+            (
+                24,
+                cores(8, 16),
+                "This host has 24 cores, 8 performance and 16 efficiency: we recommend 16.",
+                None,
+            ),
+            // The same one, of which a container has 4 CPUs.
+            (
+                4,
+                cores(8, 16),
+                "This host has 24 cores, 8 performance and 16 efficiency, and reims-ctl may use 4 \
+                 of its threads: we recommend 4.",
+                None,
+            ),
+            // A Mac of 12 and 4.
+            (
+                16,
+                cores(16, 0),
+                "This host has 16 cores: we recommend 8.",
+                None,
+            ),
+        ] {
+            let count = cpus_for(logical, Some(cores), false).cores;
+            assert_eq!(cores_help_for(count, logical, Some(cores)), said);
+            assert_eq!(cores_over_for(logical, cores).map(|o| o.0), over, "{said}");
+        }
+        assert_eq!(
+            cores_help_for(cpus_for(8, None, false).cores, 8, None),
+            "This host runs 8 threads: we recommend 4."
+        );
+        on_a_host_of(cores(6, 8), 20, 65536);
+        assert_eq!(cores_unit(), "up to 14");
+        let said = cores_help(Profile::Q35X86_64);
+        assert!(said.ends_with("we recommend 10."), "{said}");
+    }
+
+    /// Cores that are not known give half the logical CPUs, at least 2 and at most 8.
+    #[test]
+    fn default_cpus_of_unknown_cores_is_half_the_logical_cpus() {
+        let counts = [2, 4, 6, 12, 16, 32].map(|logical| cpus_for(logical, None, false).cpus());
+        assert_eq!(counts, [2, 2, 3, 6, 8, 8]);
+    }
+
+    /// Windows' records of a CPU's cores: six of one class are six cores, whatever each record's
+    /// size, and of two or three classes the highest's are the performance ones; no record, a
+    /// record cut short and one of no size are none.
+    #[test]
+    fn windows_records_count_the_cores_of_each_class() {
+        let record = |class: u8, size: u32| {
+            let mut record = vec![0u8; size as usize];
+            record[4..8].copy_from_slice(&size.to_ne_bytes());
+            record[9] = class;
+            record
+        };
+        let six: Vec<u8> = (0..6).flat_map(|n| record(0, 48 + 16 * (n % 2))).collect();
+        let cores = HostCores::of_records(&six);
+        assert_eq!(cores.map(|c| (c.performance, c.efficiency)), Some((6, 0)));
+        assert_eq!(cpus_for(6, cores, false).cpus(), 6);
+        let of = |classes: &[(u8, u32)]| {
+            let each = classes.iter().flat_map(|&(c, n)| (0..n).map(move |_| c));
+            let records: Vec<u8> = each.flat_map(|class| record(class, 48)).collect();
+            HostCores::of_records(&records).map(|c| (c.performance, c.efficiency))
+        };
+        assert_eq!(of(&[(1, 6), (0, 8)]), Some((6, 8)));
+        assert_eq!(of(&[(0, 8), (2, 6), (1, 2)]), Some((6, 10)));
+        assert_eq!(HostCores::of_records(&[]), None);
+        assert_eq!(HostCores::of_records(&six[..six.len() - 1]), None);
+        assert_eq!(HostCores::of_records(&[0; 48]), None);
     }
 
     /// A VM asking for more vCPUs than the host's process may run on gets the host's count, and
@@ -1982,37 +3041,49 @@ mod tests {
     /// what it asks for, and none of them says more.
     #[test]
     fn a_vm_gets_its_vcpus_up_to_the_hosts_cpus() {
+        on_a_host_of(one_kind_of(8), 16, 65536);
+        let line = |cpus, present| {
+            let c = VmConfig {
+                cpus,
+                ..crate::vm::tests::x86_64_config()
+            };
+            cpus_line(&c, present)
+        };
         assert_eq!(vm_cpus(16, 8), 8);
         assert_eq!(
             cpus_note(16, 8).as_deref(),
-            Some("asks for 16 vCPUs; this host has 8, so it gets 8")
+            Some("asks for 16 vCPUs; this host gives reims-ctl 8 threads, so it gets 8")
         );
         assert_eq!(
             cpus_comment(16, 8),
-            "\nThe VM asks for 16 vCPUs; this host has 8, so it gets 8."
+            "\nThe VM asks for 16 vCPUs; this host gives reims-ctl 8 threads, so it gets 8."
         );
-        assert_eq!(cpus_line(16, 8), "16 (this host has 8: the VM gets 8)");
+        assert_eq!(
+            line(16, 8),
+            "16 (this host gives reims-ctl 8 threads: the VM gets 8)"
+        );
         for asked in [8, 4] {
             assert_eq!(vm_cpus(asked, 8), asked);
             assert_eq!(cpus_note(asked, 8), None);
             assert_eq!(cpus_comment(asked, 8), "");
-            assert_eq!(cpus_line(asked, 8), asked.to_string());
+            assert_eq!(line(asked, 8), asked.to_string());
         }
+        assert_eq!(line(16, 16), "16 (8 cores, 2 threads each)");
     }
 
     /// The default count's floor of 2 is above a host of one CPU, which gives its VM one.
     #[test]
     fn a_default_vm_on_a_host_of_one_cpu_gets_one() {
-        assert_eq!(vm_cpus(cpus_for(1, None), 1), 1);
+        assert_eq!(vm_cpus(cpus_for(1, None, false).cpus(), 1), 1);
         assert_eq!(
-            cpus_note(cpus_for(1, None), 1).as_deref(),
-            Some("asks for 2 vCPUs; this host has 1, so it gets 1")
+            cpus_note(cpus_for(1, None, false).cpus(), 1).as_deref(),
+            Some("asks for 2 vCPUs; this host gives reims-ctl 1 thread, so it gets 1")
         );
     }
 
     /// A topology that cannot be read takes today's rule: a CPU whose files are missing, a core
     /// id that is not a number, a list that does not parse, an efficiency list naming a CPU that
-    /// is not online or naming none, and one core listed as both kinds.
+    /// is not online, and one core listed as both kinds.
     #[test]
     fn default_cpus_of_an_unreadable_topology_is_todays_rule() {
         let msi = || {
@@ -2020,9 +3091,9 @@ mod tests {
                 .map(|c| if c < 8 { c * 4 } else { 32 + c })
                 .collect::<Vec<u32>>()
         };
-        let short = HybridCores::of_sysfs("0-23", Some("8-23"), topology(msi()[..20].to_vec()));
+        let short = HostCores::of_sysfs("0-23", Some("8-23"), topology(msi()[..20].to_vec()));
         assert_eq!(short, None);
-        let garbled = HybridCores::of_sysfs("0-23", Some("8-23"), |cpu| {
+        let garbled = HostCores::of_sysfs("0-23", Some("8-23"), |cpu| {
             Some((
                 "0".into(),
                 if cpu == 3 {
@@ -2034,42 +3105,38 @@ mod tests {
         });
         assert_eq!(garbled, None);
         assert_eq!(
-            HybridCores::of_sysfs("0-a", Some("8-23"), topology(msi())),
+            HostCores::of_sysfs("0-a", Some("8-23"), topology(msi())),
             None
         );
         assert_eq!(
-            HybridCores::of_sysfs("23-0", Some("8-23"), topology(msi())),
+            HostCores::of_sysfs("23-0", Some("8-23"), topology(msi())),
             None
         );
         assert_eq!(
-            HybridCores::of_sysfs("0-23", Some("8-31"), topology(msi())),
-            None
-        );
-        assert_eq!(
-            HybridCores::of_sysfs("0-23", Some("\n"), topology(msi())),
+            HostCores::of_sysfs("0-23", Some("8-31"), topology(msi())),
             None
         );
         let shared = (0..24).map(|c| c % 8).collect();
         assert_eq!(
-            HybridCores::of_sysfs("0-23", Some("8-23"), topology(shared)),
+            HostCores::of_sysfs("0-23", Some("8-23"), topology(shared)),
             None
         );
-        assert_eq!(cpus_for(24, None), 8);
+        assert_eq!(cpus_for(24, None, false).cpus(), 8);
     }
 
     /// The hybrid count's bounds: at least 2 (1 + 1 / 2 = 1), at most 16 (16 + 16 / 2 = 24).
     #[test]
     fn default_cpus_of_hybrid_cores_is_between_2_and_16() {
-        let small = HybridCores {
+        let small = HostCores {
             performance: 1,
             efficiency: 1,
         };
-        assert_eq!(cpus_for(2, Some(small)), 2);
-        let large = HybridCores {
+        assert_eq!(cpus_for(2, Some(small), false).cpus(), 2);
+        let large = HostCores {
             performance: 16,
             efficiency: 16,
         };
-        assert_eq!(cpus_for(48, Some(large)), 16);
+        assert_eq!(cpus_for(48, Some(large), false).cpus(), 16);
     }
 
     /// A sysfs CPU list: ranges and single CPUs, comma-separated, with the file's newline.
@@ -2218,14 +3285,14 @@ mod tests {
     #[test]
     fn only_fat_holds_no_file_of_4_gib() {
         let dir = Path::new("/media/u/STICK/vms/t");
-        let what = "the VM's disk grows to 128 GiB";
+        let what = "the VM's disk grows to 128 GB";
         for fs in ["vfat", "msdos", "fat", "FAT", "FAT32"] {
             assert_eq!(too_large(fs, dir, FAT_LARGEST, what, PUT_ELSEWHERE), None);
             assert_eq!(
                 too_large(fs, dir, FAT_LARGEST + 1, what, PUT_ELSEWHERE),
                 Some(format!(
-                    "{} is on a FAT file system ({fs}), which holds no file of 4 GiB or more, and \
-                     the VM's disk grows to 128 GiB: put the VM on another file system (--dir)",
+                    "{} is on a FAT file system ({fs}), which holds no file of 4 GB or more, and \
+                     the VM's disk grows to 128 GB: put the VM on another file system (--dir)",
                     paths::tilde(dir)
                 ))
             );
@@ -2239,8 +3306,63 @@ mod tests {
                 "{fs}"
             );
         }
-        assert_eq!(gib(4 << 30), "4 GiB");
-        assert_eq!(gib(9 << 29), "4.5 GiB");
+        assert_eq!(gib(4 << 30), "4 GB");
+        assert_eq!(gib(9 << 29), "4.5 GB");
+    }
+
+    /// Stopped, as by Ctrl-C, the conversion of a DMG installer leaves none of the gigabytes it
+    /// wrote in the VM's directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_conversion_of_a_dmg_leaves_nothing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let env = crate::testenv::Env::new("installer-stopped");
+        let bin = env.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // Writes a part of the image, `convert -p -f dmg -O raw SRC DST`'s last argument, and is
+        // then at it for a while.
+        let script = "#!/bin/sh\ncase \"$1\" in\ninfo) echo '{\"virtual-size\": 4096}' ;;\n\
+                      *) echo part > \"$8\"; exec sleep 5 ;;\nesac\n";
+        crate::testenv::program(&bin.join("qemu-img"), script);
+        env.set("REIMS_CTL_QEMU", bin.join("qemu-system-x86_64"));
+        let dmg = env.root.join("Install.dmg");
+        let mut udif = vec![0u8; 4096];
+        udif[4096 - 512..4096 - 508].copy_from_slice(b"koly");
+        std::fs::write(&dmg, &udif).unwrap();
+        let dir = env.root.join("vms/t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cancel, part) = (AtomicBool::new(false), dir.join("installer.img.part"));
+        let e = std::thread::scope(|s| {
+            s.spawn(|| {
+                let end = Instant::now() + Duration::from_secs(4);
+                while !part.exists() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                cancel.store(true, Ordering::SeqCst);
+            });
+            installer_media_until(&dmg, &dir, &mut |_| {}, &cancel).unwrap_err()
+        });
+        assert!(format!("{e:#}").contains("was stopped"), "{e:#}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    /// The part of a DMG's conversion that a kill cut off goes a day later, at the VM's next
+    /// start; one written just now stays, as another reims-ctl may be writing it.
+    #[test]
+    fn an_old_part_of_an_installer_goes_and_a_new_one_stays() {
+        let env = crate::testenv::Env::new("installer-part");
+        let part = installer_part(&env.root);
+        tidy_installer_part(&env.root);
+        std::fs::write(&part, "x").unwrap();
+        tidy_installer_part(&env.root);
+        assert!(part.exists());
+        let days = Duration::from_secs(2 * 24 * 60 * 60);
+        let file = std::fs::File::options().write(true).open(&part).unwrap();
+        file.set_modified(std::time::SystemTime::now() - days)
+            .unwrap();
+        drop(file);
+        tidy_installer_part(&env.root);
+        assert!(!part.exists());
     }
 
     /// A DMG installer's raw copy that the VM's directory, on FAT, can't hold is refused before
@@ -2271,8 +3393,8 @@ mod tests {
         assert_eq!(
             format!("{e:#}"),
             format!(
-                "{} is on a FAT file system (FAT32), which holds no file of 4 GiB or more, and the \
-                 raw copy of Install.dmg is 8 GiB: convert it to a raw image on another file \
+                "{} is on a FAT file system (FAT32), which holds no file of 4 GB or more, and the \
+                 raw copy of Install.dmg is 8 GB: convert it to a raw image on another file \
                  system, which the VM uses in place",
                 paths::tilde(&dir)
             )
@@ -2318,7 +3440,7 @@ mod tests {
         };
         let fat = |at: &Path, fs: &str, what: &str, then: &str| {
             format!(
-                "{} is on a FAT file system ({fs}), which holds no file of 4 GiB or more, and \
+                "{} is on a FAT file system ({fs}), which holds no file of 4 GB or more, and \
                  {what}: {then}",
                 paths::tilde(at)
             )
@@ -2326,7 +3448,7 @@ mod tests {
         let given = on_file_system(&[(&stick, "vfat")]);
         assert_eq!(
             refused(new(4 << 10, false)),
-            fat(&dir, "vfat", "the VM's disk grows to 4 GiB", PUT_ELSEWHERE)
+            fat(&dir, "vfat", "the VM's disk grows to 4 GB", PUT_ELSEWHERE)
         );
         // A copy of a qcow2 image grows to its guest's size.
         let image = env.root.join("big.qcow2");
@@ -2348,7 +3470,7 @@ mod tests {
             fat(
                 &dir,
                 "vfat",
-                "the copy of big.qcow2 grows to 8 GiB",
+                "the copy of big.qcow2 grows to 8 GB",
                 PUT_ELSEWHERE
             )
         );
@@ -2370,7 +3492,7 @@ mod tests {
             fat(
                 &stick,
                 "vfat",
-                "the disk held.qcow2 grows to 8 GiB",
+                "the disk held.qcow2 grows to 8 GB",
                 "move it to another file system"
             )
         );
@@ -2428,8 +3550,8 @@ mod tests {
         assert_eq!(
             e,
             format!(
-                "{} is on a FAT file system (msdos), which holds no file of 4 GiB or more, and the \
-                 disk disk.qcow2 grows to 8 GiB: move it to another file system",
+                "{} is on a FAT file system (msdos), which holds no file of 4 GB or more, and the \
+                 disk disk.qcow2 grows to 8 GB: move it to another file system",
                 paths::tilde(&dir)
             )
         );
@@ -2448,6 +3570,8 @@ mod tests {
         measure: PathBuf,
         /// Where it is there, `convert` says 0% and waits a minute.
         hold: PathBuf,
+        /// Where it is there, an `info --backing-chain` fails, saying what it holds.
+        missing: PathBuf,
         /// Each call's arguments, a line each, added to.
         asked: PathBuf,
     }
@@ -2464,12 +3588,15 @@ mod tests {
             info: env.root.join("info"),
             measure: env.root.join("measure"),
             hold: env.root.join("hold"),
+            missing: env.root.join("missing"),
             asked: env.root.join("asked"),
         };
         let script = r#"#!/bin/sh
 printf '%s\n' "$@" >> 'ASKED'
 case "$1" in
-info) [ -f 'INFO' ] && cat 'INFO' ;;
+info)
+  if [ "$2" = --backing-chain ] && [ -f 'MISSING' ]; then cat 'MISSING' >&2; exit 1; fi
+  [ -f 'INFO' ] && cat 'INFO' ;;
 measure) [ -f 'MEASURE' ] && printf '{"required": %s}\n' "$(cat 'MEASURE')" ;;
 convert)
   eval "dst=\${$#}"
@@ -2483,7 +3610,8 @@ esac
         .replace("ASKED", &q.asked.display().to_string())
         .replace("INFO", &q.info.display().to_string())
         .replace("MEASURE", &q.measure.display().to_string())
-        .replace("HOLD", &q.hold.display().to_string());
+        .replace("HOLD", &q.hold.display().to_string())
+        .replace("MISSING", &q.missing.display().to_string());
         crate::testenv::program(&q.img, &script);
         env.set("REIMS_CTL_QEMU", bin.join("qemu-system-x86_64"));
         q
@@ -2530,7 +3658,6 @@ esac
     }
 
     /// A Linux host on x86-64.
-    #[cfg(unix)]
     fn linux_x86_64() -> Host {
         use crate::host::{Arch, Os};
         Host {
@@ -2623,6 +3750,51 @@ esac
         }
     }
 
+    /// A converted disk is written to the host's disk before it is the VM's: where it can't be,
+    /// here as its file takes no writer, the conversion fails and leaves nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_converted_disk_is_synced_before_it_is_the_vms() {
+        use reims_restore::sys::syncs::{Holds, Synced, watch};
+        let env = crate::testenv::Env::new("create-sync");
+        let q = fake_qemu_img(&env);
+        let src = env.root.join("old.vdi");
+        std::fs::write(&src, b"vdi").unwrap();
+        let script = std::fs::read_to_string(&q.img).unwrap();
+        let shut = script.replace(
+            "*) exit 1 ;;\nesac\n",
+            "*) exit 1 ;;\nesac\nchmod 0400 \"$dst\"\n",
+        );
+        assert_ne!(script, shut);
+        let f = Foreign {
+            img: q.img.clone(),
+            format: "vdi".into(),
+            virtual_size: None,
+            needed: None,
+            over: false,
+            snapshots: false,
+        };
+        let go = std::sync::atomic::AtomicBool::new(false);
+        let convert = || convert_disk(&src, &f, &env.root, "disk", &mut |_| {}, &go);
+        // Whole on the disk under the name it is written by, before it takes its own.
+        let (made, synced) = watch(convert);
+        made.unwrap();
+        let part = Synced {
+            path: std::fs::canonicalize(&env.root)
+                .unwrap()
+                .join("disk.qcow2.part"),
+            holds: Holds::Bytes(std::fs::read(env.root.join("disk.qcow2")).unwrap()),
+        };
+        assert!(synced.contains(&part), "{synced:?}");
+        std::fs::remove_file(env.root.join("disk.qcow2")).unwrap();
+        std::fs::remove_file(&q.img).unwrap();
+        crate::testenv::program(&q.img, &shut);
+        let e = format!("{:#}", convert().unwrap_err());
+        assert!(e.starts_with("sync "), "{e}");
+        assert!(!env.root.join("disk.qcow2").exists());
+        assert!(!env.root.join("disk.qcow2.part").exists());
+    }
+
     /// A create goes on without a conversion where QEMU's probe reads the disk as qcow2 or raw,
     /// and where qemu-img doesn't open it, as its magic reads: here to reims-util, which makes
     /// the OpenCore image after the disk's copy.
@@ -2658,9 +3830,9 @@ esac
 
     /// A create refuses a disk QEMU's probe reads as neither qcow2 nor raw whose conversion
     /// would not be the same disk, saying why, before anything runs or is made: one encrypted,
-    /// whose key reims-ctl doesn't take, one over a backing file, which the conversion would
-    /// flatten into it, and one holding snapshots, which it would drop. It refuses one whose
-    /// qcow2 copy takes more than the VM's file system has free, as `qemu-img measure` reads it.
+    /// whose key reims-ctl doesn't take, one over a backing file that can't be opened, and one
+    /// holding snapshots, which it would drop. It refuses one whose qcow2 copy takes more than
+    /// the VM's file system has free, as `qemu-img measure` reads it.
     #[cfg(unix)]
     #[test]
     fn a_disk_whose_conversion_would_not_be_the_same_disk_is_refused() {
@@ -2702,9 +3874,10 @@ esac
             (
                 r#""backing-filename": "base.vmdk""#,
                 format!(
-                    "{what} over a backing file (base.vmdk), which reims-ctl doesn't convert: \
-                     the conversion would flatten the two into one disk. To use that disk, \
-                     flatten it yourself, {yourself}, and give the copy"
+                    "{} holds only part of a disk: the rest is in base.vmdk, or in an image under \
+                     that, and can't be read (Could not open 'base.vmdk': No such file or \
+                     directory). Put it back where it was, then create the VM again",
+                    paths::tilde(&disk)
                 ),
             ),
             (
@@ -2718,6 +3891,8 @@ esac
             ),
         ];
         std::fs::write(&q.measure, "3000000").unwrap();
+        let gone = "qemu-img: Could not open 'base.vmdk': No such file or directory\n";
+        std::fs::write(&q.missing, gone).unwrap();
         for (field, want) in cases {
             let said = format!(r#"{{"format": "vmdk", "virtual-size": 1073741824, {field}}}"#);
             std::fs::write(&q.info, said).unwrap();
@@ -2740,6 +3915,257 @@ esac
                 "{mode:?}: {e}"
             );
         }
+    }
+
+    /// A qcow2 disk to copy over a backing file is copied with the images under it into one disk,
+    /// said first, as a copy of its file alone would still need them; it is refused where one of
+    /// them can't be opened. Used in place, it is the VM's disk as it is. An encrypted one, which
+    /// no VM can open, is refused either way.
+    #[cfg(unix)]
+    #[test]
+    fn a_copied_qcow2_disk_over_a_backing_file_takes_the_images_under_it() {
+        let env = crate::testenv::Env::new("create-backing");
+        let q = fake_qemu_img(&env);
+        let disk = env.root.join("top.qcow2");
+        std::fs::write(&disk, b"QFI\xfb").unwrap();
+        std::fs::write(&q.measure, "3000000").unwrap();
+        let says = |field: &str| {
+            let said = format!(r#"{{"format": "qcow2", "virtual-size": 1073741824, {field}}}"#);
+            std::fs::write(&q.info, said).unwrap();
+        };
+        says(r#""backing-filename": "base.qcow2""#);
+        let dir = env.root.join("vms/t");
+        let spec = Spec {
+            opencore: Some(given_opencore(&env)),
+            ..existing("t", &dir, &disk, ImportMode::Copy)
+        };
+        let mut said = Vec::new();
+        let vm = create(spec, linux_x86_64(), &mut |s| said.push(s.to_string())).unwrap();
+        assert_eq!(vm.config.disk, PathBuf::from("disk.qcow2"));
+        let (path, part) = (
+            disk.display().to_string(),
+            dir.join("disk.qcow2.part").display().to_string(),
+        );
+        let (path, part) = (path.as_str(), part.as_str());
+        let calls: [&[&str]; 4] = [
+            &["info", "--output=json", "-U", path],
+            &["info", "--backing-chain", "--output=json", "-U", path],
+            &["measure", "--output=json", "-U", "-O", "qcow2", path],
+            &["convert", "-p", "-f", "qcow2", "-O", "qcow2", path, part],
+        ];
+        assert_eq!(asked(&q), calls.concat());
+        let first = "top.qcow2 holds only part of its disk, and the images under it hold the rest: \
+                     copying them all into one disk in the VM's directory: 3 MB to write. The \
+                     originals stay as they are, and the VM doesn't need them";
+        assert!(said.iter().any(|s| s == first), "{said:?}");
+
+        let disk_of = |mode| foreign_disk(&disk, mode, Profile::Q35X86_64);
+        assert!(disk_of(ImportMode::InPlace).unwrap().is_none());
+        std::fs::write(&q.missing, "qemu-img: no base.qcow2\n").unwrap();
+        let Err(e) = disk_of(ImportMode::Copy) else {
+            panic!("a disk whose backing file is missing was taken");
+        };
+        assert!(
+            e.to_string().contains("can't be read (no base.qcow2)"),
+            "{e}"
+        );
+        says(r#""encrypted": true"#);
+        for mode in [ImportMode::Copy, ImportMode::InPlace] {
+            let Err(e) = disk_of(mode) else {
+                panic!("an encrypted qcow2 disk was taken, {mode:?}");
+            };
+            assert!(e.to_string().contains("Give a decrypted copy"), "{e}");
+        }
+    }
+
+    /// The one disk made of a disk and the image under it, which it names by a relative path,
+    /// reads as the two did once both are gone, and names no image under it.
+    #[test]
+    fn a_disk_copied_with_the_image_under_it_reads_without_it() {
+        let env = crate::testenv::Env::new("create-flatten");
+        let Some(img) = crate::testenv::qemu_img_for(&env, "a_disk_copied_with_the_image_under_it")
+        else {
+            return;
+        };
+        let old = env.root.join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        let (raw, base, top) = (
+            old.join("raw"),
+            old.join("base.qcow2"),
+            old.join("top.qcow2"),
+        );
+        let bytes: Vec<u8> = (0..1u32 << 20).map(|i| (i / 4096 + 1) as u8).collect();
+        std::fs::write(&raw, &bytes).unwrap();
+        let run = |args: &[&std::ffi::OsStr]| crate::testenv::run_qemu_img(&img, args);
+        run(&[
+            "convert".as_ref(),
+            "-O".as_ref(),
+            "qcow2".as_ref(),
+            raw.as_ref(),
+            base.as_ref(),
+        ]);
+        let over = [
+            "create",
+            "-q",
+            "-f",
+            "qcow2",
+            "-F",
+            "qcow2",
+            "-b",
+            "base.qcow2",
+        ];
+        let mut args: Vec<&std::ffi::OsStr> = over.iter().map(|a| a.as_ref()).collect();
+        args.push(top.as_os_str());
+        run(&args);
+        let f = foreign_disk(&top, ImportMode::Copy, Profile::Q35X86_64)
+            .unwrap()
+            .expect("a disk over a backing file");
+        let dir = env.root.join("vm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        convert_disk(&top, &f, &dir, "disk", &mut |_| {}, &cancel).unwrap();
+        std::fs::remove_dir_all(&old).unwrap();
+        let (disk, read) = (dir.join("disk.qcow2"), dir.join("read"));
+        run(&[
+            "convert".as_ref(),
+            "-O".as_ref(),
+            "raw".as_ref(),
+            disk.as_ref(),
+            read.as_ref(),
+        ]);
+        assert!(std::fs::read(&read).unwrap() == bytes);
+        let made = probe(&img, &disk).unwrap().unwrap();
+        assert!(made.backing.is_none() && made.format == "qcow2");
+    }
+
+    /// A create on a Linux too old for a VM on reims-vgpu's GPU says so, whatever the VM; on
+    /// another device, a newer kernel or another host it says nothing.
+    #[test]
+    fn a_create_on_an_old_kernel_says_the_vm_won_t_start() {
+        use crate::host::{Arch, Os};
+        let host = |os| Host {
+            os,
+            arch: Arch::X86_64,
+        };
+        let note = |os, graphics, v| old_kernel_note("mac", host(os), graphics, v);
+        assert_eq!(
+            note(Os::Linux, Graphics::ReimsVgpu, Some((7, 1))).as_deref(),
+            Some(
+                "this host runs Linux 7.1, and VMs on reims-vgpu's GPU need Linux 7.2 or later: \
+                 mac won't start here until you install a newer kernel"
+            )
+        );
+        for (os, graphics, v) in [
+            (Os::Linux, Graphics::ReimsVgpu, Some((7, 2))),
+            (Os::Linux, Graphics::ReimsVgpu, None),
+            (Os::Linux, Graphics::VmwareSvga, Some((6, 18))),
+            (Os::Windows, Graphics::ReimsVgpu, Some((6, 18))),
+        ] {
+            assert_eq!(note(os, graphics, v), None, "{os:?}, {graphics:?}, {v:?}");
+        }
+    }
+
+    /// A create on a Linux host whose /dev/kvm doesn't open says so first, with what mends it,
+    /// before anything is asked for or made, and a start is refused with the same words; the VM
+    /// is made all the same.
+    #[test]
+    fn a_create_says_that_kvm_does_not_open_before_the_download() {
+        use crate::host::tests::with_no_kvm;
+        use std::io::ErrorKind;
+        let env = crate::testenv::Env::new("create-no-kvm");
+        env.set("REIMS_CTL_UTIL", env.root.join("none").join("reims-util"));
+        let created = |why, host| {
+            let mut said = Vec::new();
+            let mut spec = Spec::new("mac");
+            spec.profile = Some(Profile::Q35X86_64);
+            spec.disk = Some(DiskSource::New { size_mib: 1024 });
+            // The create ends here, at an installer that is not there.
+            spec.installer = Some(env.root.join("none.dmg"));
+            let progress = &mut |s: &str| said.push(s.to_string());
+            let r = with_no_kvm(why, || create(spec, host, progress));
+            assert!(format!("{:#}", r.unwrap_err()).contains("none.dmg does not exist"));
+            said.retain(|s| s.contains("won't start here yet"));
+            said
+        };
+        let linux = linux_x86_64();
+        for (why, mend, not) in [
+            (ErrorKind::PermissionDenied, "kvm group", "virtualization"),
+            (ErrorKind::NotFound, "turn on virtualization", "kvm group"),
+        ] {
+            let said = created(why, linux);
+            let begins = "mac won't start here yet: /dev/kvm cannot be opened (";
+            assert!(
+                said.len() == 1 && said[0].starts_with(begins),
+                "{why}: {said:?}"
+            );
+            assert!(said[0].contains(mend) && !said[0].contains(not), "{said:?}");
+            let start = with_no_kvm(why, || Profile::Q35X86_64.kvm_problem(linux)).unwrap();
+            assert!(said[0].ends_with(&start), "{start}: {said:?}");
+        }
+        let arm64_on_tcg = Profile::VmappleArm64;
+        let none = with_no_kvm(ErrorKind::NotFound, || arm64_on_tcg.kvm_problem(linux));
+        assert_eq!(none, None);
+    }
+
+    /// A create with a QEMU that can't start says so before anything is asked for or made, with what
+    /// mends it, as doctor does; the VM is made all the same.
+    #[test]
+    fn a_create_says_that_qemu_can_t_start_before_the_download() {
+        let env = crate::testenv::Env::new("create-dead-qemu");
+        env.set("REIMS_CTL_UTIL", env.root.join("none").join("reims-util"));
+        let bin = env.root.join("qemu/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = "#!/bin/sh\necho \"$0: error while loading shared libraries: libfdt.so.1: \
+                      cannot open shared object file\" >&2\nexit 127\n";
+        let at = bin.join(Profile::Q35X86_64.qemu_binary());
+        env.set("REIMS_CTL_QEMU", crate::testenv::program(&at, script));
+        let mut said = Vec::new();
+        let mut spec = Spec::new("mac");
+        spec.profile = Some(Profile::Q35X86_64);
+        spec.disk = Some(DiskSource::New { size_mib: 1024 });
+        spec.installer = Some(env.root.join("none.dmg"));
+        let r = create(spec, linux_x86_64(), &mut |s: &str| {
+            said.push(s.to_string())
+        });
+        assert!(format!("{:#}", r.unwrap_err()).contains("none.dmg does not exist"));
+        let way = "mac won't start here yet: A library that reims-vgpu's QEMU loads is gone";
+        assert!(said.iter().any(|s| s.starts_with(way)), "{said:?}");
+    }
+
+    /// A create of a new disk says where there is little room for macOS, and, on the same file
+    /// system or another, for an offline installer's download.
+    #[test]
+    fn a_create_with_little_room_says_so_before_the_download() {
+        let (dir, down) = (Path::new("/vms/mac"), Path::new("/down"));
+        let note = |downloads: Option<&Path>, at_vm: u64, at_down: u64, one: bool| {
+            let free = |p: &Path| Some(if p == dir { at_vm } else { at_down } * 1_000_000_000);
+            room_note(dir, downloads, &free, &|_, _| one)
+        };
+        // As the note shows them: on Windows, with its separators.
+        let (vm, installers) = (paths::tilde(dir), paths::tilde(down));
+        assert_eq!(note(None, 55, 0, true), None);
+        assert_eq!(
+            note(None, 22, 0, true).unwrap(),
+            format!(
+                "an installed macOS takes about 55.0 GB, and {vm} has 22.0 GB free: the VM pauses \
+                 when that is full. Free some space, or put the VM on another disk (--dir)"
+            )
+        );
+        assert_eq!(note(Some(down), 75, 75, true), None);
+        let one = note(Some(down), 60, 60, true).unwrap();
+        let start =
+            format!("macOS and its offline installer take about 75.0 GB, and {vm} has 60.0 GB");
+        assert!(one.starts_with(&start), "{one}");
+        assert_eq!(note(Some(down), 60, 20, false), None);
+        assert_eq!(
+            note(Some(down), 60, 9, false).unwrap(),
+            format!(
+                "an offline installer takes up to 20.0 GB, and {installers} has 9.0 GB free: free \
+                 some space"
+            )
+        );
+        // A host that does not tell is no reason to warn.
+        assert_eq!(room_note(dir, Some(down), &|_| None, &|_, _| true), None);
     }
 
     /// A disk's conversion stops where the create's cancel is set, as at Ctrl-C or as the
@@ -2782,8 +4208,120 @@ esac
         assert!(started.elapsed() < Duration::from_secs(30));
         assert!(!dir.exists());
         assert!(Registry::load().unwrap().find("t").is_none());
-        assert_eq!(restore::running(), 0);
+        assert_eq!(restore::RUNNING.now(), 0);
         assert_eq!(std::fs::read(&disk).unwrap(), b"a VDI");
+    }
+
+    /// A DMG installer's conversion, as of the one `--macos` downloads, stops where the create's
+    /// cancel is set too, and the create leaves nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_create_s_installer_conversion_stops_at_cancel_and_leaves_nothing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let env = crate::testenv::Env::new("create-installer-cancel");
+        let q = fake_qemu_img(&env);
+        std::fs::write(&q.info, info("qcow2")).unwrap();
+        let dmg = env.root.join("Install.dmg");
+        let mut udif = vec![0u8; 4096];
+        udif[4096 - 512..4096 - 508].copy_from_slice(b"koly");
+        std::fs::write(&dmg, &udif).unwrap();
+        // A qcow2 disk is used in place, so that the installer's is the only conversion.
+        let disk = env.root.join("disk.qcow2");
+        std::fs::write(&disk, b"QFI\xfb").unwrap();
+        let dir = env.root.join("vms/t");
+        let spec = Spec {
+            opencore: Some(given_opencore(&env)),
+            installer: Some(dmg.clone()),
+            ..existing("t", &dir, &disk, ImportMode::InPlace)
+        };
+        let cancel = AtomicBool::new(false);
+        let mut busy = 0;
+        let e = create_with(
+            spec,
+            linux_x86_64(),
+            &mut |s| {
+                if s.starts_with("converting Install.dmg") {
+                    busy = restore::RUNNING.now();
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            },
+            &restore::Pipeline,
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            "the installer's conversion was stopped, and t was not made"
+        );
+        assert_eq!(busy, 1, "the interface waits for it as it quits");
+        assert_eq!(restore::RUNNING.now(), 0);
+        assert!(!dir.exists());
+        assert!(Registry::load().unwrap().find("t").is_none());
+        assert!(dmg.exists());
+    }
+
+    /// At a terminal, SIGTERM and Ctrl-C end a create while it downloads macOS, which leaves
+    /// nothing of the VM, and then stop its installer's conversion, which removes what it made.
+    #[cfg(unix)]
+    #[test]
+    fn a_create_at_a_terminal_takes_ctrl_c_once_its_download_is_done() {
+        use std::sync::atomic::Ordering;
+        let env = crate::testenv::Env::new("create-terminal");
+        let q = fake_qemu_img(&env);
+        std::fs::write(&q.info, info("qcow2")).unwrap();
+        let dmg = env.root.join("BaseSystem.dmg");
+        let mut udif = vec![0u8; 4096];
+        udif[4096 - 512..4096 - 508].copy_from_slice(b"koly");
+        std::fs::write(&dmg, &udif).unwrap();
+        let util = env.root.join("reims-util");
+        let done = format!(
+            r#"{{"event":"done","result":{{"title":"macOS Big Sur 11","image":"{}"}}}}"#,
+            dmg.display()
+        );
+        let step = r#"{"event":"step","message":"Downloading macOS"}"#;
+        crate::testenv::program(&util, &format!("#!/bin/sh\necho '{step}'\necho '{done}'\n"));
+        env.set("REIMS_CTL_UTIL", &util);
+        let disk = env.root.join("disk.qcow2");
+        std::fs::write(&disk, b"QFI\xfb").unwrap();
+        let dir = env.root.join("vms/t");
+        let spec = Spec {
+            opencore: Some(given_opencore(&env)),
+            macos: Some(reims_util::Download {
+                version: "11".into(),
+                offline: false,
+            }),
+            ..existing("t", &dir, &disk, ImportMode::InPlace)
+        };
+        let handled = || {
+            // SAFETY: a null action only reads the signal's, into a structure of its own.
+            unsafe {
+                let mut now: libc::sigaction = std::mem::zeroed();
+                assert_eq!(
+                    libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut now),
+                    0
+                );
+                ![libc::SIG_DFL, libc::SIG_IGN].contains(&now.sa_sigaction)
+            }
+        };
+        let (mut downloading, mut converting) = (None, None);
+        let e = create_at_terminal(spec, linux_x86_64(), &mut |s| {
+            if s == "downloading macOS" {
+                downloading = Some(handled());
+            } else if s.starts_with("converting BaseSystem.dmg") && converting.is_none() {
+                converting = Some(handled());
+                assert_eq!(converting, Some(true));
+                // SAFETY: the handler just seen takes it.
+                unsafe { libc::raise(libc::SIGTERM) };
+            }
+        });
+        restore::cancel_flag().store(false, Ordering::SeqCst);
+        assert_eq!(
+            format!("{:#}", e.unwrap_err()),
+            "the installer's conversion was stopped, and t was not made"
+        );
+        assert_eq!((downloading, converting), (Some(false), Some(true)));
+        assert!(!handled());
+        assert!(!dir.exists());
     }
 
     /// A start refuses a VM whose disk QEMU's probe reads as neither qcow2 nor raw, as a VM made
@@ -2951,6 +4489,76 @@ esac
             d.join("udrw.dmg")
         );
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// What people have in place of an installer's disk image is refused by what it is, with what
+    /// to give instead: the app, a folder, a package, an archive and a qcow2 image. A create does
+    /// so before its download or the making of anything, and calls a folder given as a disk one.
+    #[test]
+    fn an_installer_that_is_no_disk_image_is_refused_by_what_it_is() {
+        let env = crate::testenv::Env::new("create-installer");
+        env.set("REIMS_CTL_UTIL", env.root.join("none").join("reims-util"));
+        let file = |name: &str, bytes: &[u8]| {
+            let p = env.root.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let folder = |name: &str| {
+            let p = env.root.join(name);
+            std::fs::create_dir(&p).unwrap();
+            p
+        };
+        let made = env.root.join("vms/t");
+        let created = |disk, installer| {
+            let mut spec = Spec::new("t");
+            spec.profile = Some(Profile::Q35X86_64);
+            spec.dir = Some(made.clone());
+            spec.disk = Some(disk);
+            spec.installer = installer;
+            let e = create(spec, linux_x86_64(), &mut |_| {}).unwrap_err();
+            assert!(!made.exists());
+            e.to_string()
+        };
+        for (path, what) in [
+            (folder("Install macOS Tahoe.app"), "an app"),
+            (folder("Tahoe"), "a folder"),
+            (file("InstallAssistant.pkg", b"xar!\0\x1c"), "a package"),
+            (file("macOS.zip", b"PK\x03\x04\x14"), "a zip archive"),
+            (file("tahoe.qcow2", b"QFI\xfb\0\0\0\x03"), "a qcow2 image"),
+        ] {
+            let e = created(DiskSource::New { size_mib: 1024 }, Some(path.clone()));
+            let begins = format!("the installer {} is {what}, and a VM", path.display());
+            assert!(e.starts_with(&begins), "{e}");
+            let way = match what {
+                "a qcow2 image" => " convert -O raw ",
+                _ => "--macos tahoe downloads one",
+            };
+            assert!(e.contains(way), "{e}");
+        }
+        for (name, bytes) in [("raw.img", vec![0u8; 4096]), ("short.img", vec![1u8])] {
+            check_installer(&file(name, &bytes)).unwrap();
+        }
+        let bundle = folder("mac.utm");
+        let disk = DiskSource::Existing {
+            path: bundle.clone(),
+            mode: ImportMode::Copy,
+        };
+        assert_eq!(
+            created(disk, None),
+            format!(
+                "the disk {} is a folder: give the disk image in it",
+                bundle.display()
+            )
+        );
+        #[cfg(unix)]
+        {
+            let device = DiskSource::Existing {
+                path: "/dev/null".into(),
+                mode: ImportMode::Copy,
+            };
+            let says = "the disk /dev/null is no file: give a disk image";
+            assert_eq!(created(device, None), says);
+        }
     }
 
     #[test]
@@ -3141,6 +4749,48 @@ esac
         assert!(saved.contains("disk_controller = \"nvme\"\n"), "{saved}");
     }
 
+    /// A VM made while another reims-ctl changes the list of VMs waits for that one and goes on the
+    /// list as it is then: the VM the other put there meanwhile stays on it
+    #[test]
+    fn a_create_keeps_a_vm_put_on_the_list_as_it_ends() {
+        use crate::host::{Arch, Os};
+        use crate::opencore::tests::{image, plist, qcow2};
+        let env = crate::testenv::Env::new("create-beside-create");
+        let made = env.root.join("made.qcow2");
+        std::fs::write(&made, qcow2(&image(plist("").as_bytes()))).unwrap();
+        let script = format!(
+            "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\ncp '{made}' \"$2\"\n\
+             echo '{{\"event\":\"done\",\"result\":{{}}}}'\n",
+            made = made.display(),
+        );
+        let util = crate::testenv::program(&env.root.join("reims-util"), &script);
+        env.set("REIMS_CTL_UTIL", &util);
+        std::fs::write(env.root.join("disk.img"), b"a disk").unwrap();
+        let mut spec = Spec::new("mac");
+        spec.dir = Some(env.root.join("vms/mac"));
+        spec.disk = Some(DiskSource::Existing {
+            path: env.root.join("disk.img"),
+            mode: ImportMode::Copy,
+        });
+        let host = Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let mut other = Some(crate::vm::tests::changing_by_another());
+        create(spec, host, &mut |said| {
+            if said.starts_with("waiting to put the VM on the list") {
+                let mut theirs = Registry::load().unwrap();
+                theirs.add("theirs", &env.root.join("theirs")).unwrap();
+                theirs.save().unwrap();
+                drop(other.take());
+            }
+        })
+        .unwrap();
+        let list = Registry::load().unwrap().vms;
+        let names: Vec<&str> = list.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["mac", "theirs"]);
+    }
+
     /// A create given an OpenCore image copies it, and names the Mac it presents with the macOS
     /// releases that Mac runs, which the disk's must be: the image, not the disk's macOS, chose
     /// it.
@@ -3174,6 +4824,146 @@ esac
             said.contains("an iMac20,1, which runs macOS 10.15.6 to 26"),
             "{said}"
         );
+    }
+
+    /// A create does not copy the disk of a VM that runs, nor of one another command holds, nor of
+    /// one whose restore was cut off, and makes nothing then; stopped, the VM is held while its
+    /// disk is copied, and is free after. Of a suspended one, it says what its disk holds.
+    #[test]
+    fn a_disk_in_use_is_not_copied() {
+        let env = crate::testenv::Env::new("create-in-use");
+        let dir = env.root.join("mac");
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let mut config = crate::vm::tests::x86_64_config();
+        config.name = "mac".into();
+        let mac = Vm { dir, config };
+        std::fs::write(mac.disk(), b"a disk").unwrap();
+        mac.save().unwrap();
+        let mut reg = Registry::load().unwrap();
+        reg.add("mac", &mac.dir).unwrap();
+        reg.save().unwrap();
+        let made = env.root.join("vms").join("t");
+        let spec = || Spec {
+            dir: Some(made.clone()),
+            disk: Some(DiskSource::Existing {
+                path: mac.disk(),
+                mode: ImportMode::Copy,
+            }),
+            opencore: Some(env.root.join("none.qcow2")),
+            ..Spec::new("t")
+        };
+        let linux = Host {
+            os: crate::host::Os::Linux,
+            arch: crate::host::Arch::X86_64,
+        };
+        std::fs::create_dir_all(mac.pidfile().parent().unwrap()).unwrap();
+        let mut qemu = crate::runtime::test_qemu(&mac.pidfile(), 30);
+        let e = create(spec(), linux, &mut |_| {}).unwrap_err().to_string();
+        let _ = qemu.kill();
+        let _ = qemu.wait();
+        assert!(
+            e.starts_with("mac is running on ") && e.ends_with(": stop mac first"),
+            "{e}"
+        );
+        assert!(!made.exists());
+        let other = crate::hold::tests::by_another(&mac, "starting it");
+        let e = create(spec(), linux, &mut |_| {}).unwrap_err().to_string();
+        assert!(e.starts_with("mac is busy: another reims-ctl"), "{e}");
+        drop(other);
+        let snapshots = mac.dir.join(crate::snapshot::DIR);
+        std::fs::create_dir_all(&snapshots).unwrap();
+        let journal = snapshots.join(".restoring");
+        std::fs::write(
+            &journal,
+            "id = \"a\"\nname = \"before\"\nstep = \"apply\"\n",
+        )
+        .unwrap();
+        let e = create(spec(), linux, &mut |_| {}).unwrap_err().to_string();
+        assert!(
+            e.starts_with("mac: a restore of \"before\" was cut off"),
+            "{e}"
+        );
+        assert!(!made.exists());
+        std::fs::remove_file(&journal).unwrap();
+        let mut said = Vec::new();
+        let held = hold_source(&spec(), &mut |s| said.push(s.to_string())).unwrap();
+        assert!(held.is_some());
+        assert!(said.is_empty(), "{said:?}");
+        std::thread::scope(|s| {
+            let e = s.spawn(|| crate::hold::of(&mac, "starting it").map(drop));
+            let e = e.join().unwrap().unwrap_err().to_string();
+            assert!(e.contains("this reims-ctl is copying its disk"), "{e}");
+        });
+        // A disk of no VM's, and one used in place, hold none.
+        std::fs::write(env.root.join("own.img"), b"a disk").unwrap();
+        for (path, mode) in [
+            (env.root.join("own.img"), ImportMode::Copy),
+            (mac.disk(), ImportMode::InPlace),
+        ] {
+            let mut spec = spec();
+            spec.disk = Some(DiskSource::Existing { path, mode });
+            assert!(hold_source(&spec, &mut |_| {}).unwrap().is_none());
+        }
+        drop(held);
+        crate::suspend::suspended_on(&mac.dir, &[]);
+        drop(hold_source(&spec(), &mut |s| said.push(s.to_string())).unwrap());
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("mac is suspended: "), "{said:?}");
+    }
+
+    /// A disk another program's QEMU has open to write is not copied, a raw one as well as a qcow2:
+    /// the create says so before it makes anything, and goes on once that VM is shut down. The lock
+    /// held here is the one QEMU takes to write, a read lock on the file's byte 101 that belongs to
+    /// the open file (block/file-posix.c, RAW_LOCK_PERM_BASE and BLK_PERM_WRITE). A lock on the byte
+    /// before, which a QEMU that only reads the disk takes too, refuses nothing. The lock is
+    /// taken off, not left to the file's close: a child that another test's thread forked meanwhile
+    /// has the open file too, until it runs its program, and would hold the lock on until then.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_open_in_another_programs_qemu_is_not_copied() {
+        use std::os::fd::AsRawFd;
+        let env = crate::testenv::Env::new("create-locked");
+        let made = env.root.join("vms/t");
+        for (name, magic) in [("theirs.img", b"\0\0\0\0"), ("theirs.qcow2", b"QFI\xfb")] {
+            let disk = env.root.join(name);
+            std::fs::write(&disk, [&magic[..], &[0u8; 4092]].concat()).unwrap();
+            let spec = || Spec {
+                profile: Some(Profile::Q35X86_64),
+                dir: Some(made.clone()),
+                disk: Some(DiskSource::Existing {
+                    path: disk.clone(),
+                    mode: ImportMode::Copy,
+                }),
+                ..Spec::new("t")
+            };
+            let free = || hold_source(&spec(), &mut |_| {}).unwrap().is_none();
+            assert!(free(), "{name}");
+            let theirs = std::fs::File::open(&disk).unwrap();
+            let set = |kind, byte| {
+                // SAFETY: a flock of zeroes is one, and its fields are set below.
+                let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+                lock.l_type = kind;
+                lock.l_whence = libc::SEEK_SET as _;
+                (lock.l_start, lock.l_len) = (byte, 1);
+                // SAFETY: an open file's descriptor and a flock that outlives the call.
+                let took = unsafe { libc::fcntl(theirs.as_raw_fd(), libc::F_OFD_SETLK, &lock) };
+                assert_eq!(took, 0, "{}", std::io::Error::last_os_error());
+            };
+            set(libc::F_RDLCK as _, 100);
+            assert!(free(), "{name}: only read");
+            set(libc::F_RDLCK as _, 101);
+            let e = create(spec(), linux_x86_64(), &mut |_| {}).unwrap_err();
+            let e = e.to_string();
+            let says = format!("{name} is open in another program");
+            assert!(e.contains(&says), "{e}");
+            assert!(!made.exists());
+            // As in a child not at its exec yet: the same open file.
+            let child = theirs.try_clone().unwrap();
+            set(libc::F_UNLCK as _, 101);
+            drop(theirs);
+            assert!(free(), "{name}: let go of");
+            drop(child);
+        }
     }
 
     #[test]
@@ -3245,6 +5035,30 @@ esac
         let e = format!("{:#}", r.unwrap_err());
         assert!(e.contains("is not empty"), "{e}");
         assert!(Registry::load().unwrap().find("a").is_none());
+    }
+
+    /// The directory a create makes for a VM is the user's alone, and so is reims-ctl's own
+    /// directory of VMs; one on the way to a directory the user names isn't, and one that is there
+    /// already keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_vms_directory_is_the_users_alone() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let env = crate::testenv::Env::new("claim-mode");
+        let mode = |d: &Path| std::fs::metadata(d).unwrap().mode() & 0o777;
+        let own = paths::default_vms_dir();
+        drop(claim(&own.join("mac"), &mut |_| {}).unwrap());
+        assert_eq!((mode(&own), mode(&own.join("mac"))), (0o700, 0o700));
+        // What the umask leaves of a directory made with no mode of its own.
+        let plain = env.root.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let given = env.root.join("drive").join("mac");
+        drop(claim(&given, &mut |_| {}).unwrap());
+        assert_eq!(mode(&given), 0o700);
+        assert_eq!(mode(&env.root.join("drive")), mode(&plain));
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!claim(&plain, &mut |_| {}).unwrap().made);
+        assert_eq!(mode(&plain), 0o755);
     }
 
     /// Of two creates into one directory, the one that takes it second finds it taken while the
@@ -3352,7 +5166,7 @@ esac
     /// A claim's lock outlives the claim while a child forked meanwhile holds the marker open,
     /// until the child execs (flock's lock is the open file's, which the fork shares): the next
     /// create waits for it, and takes what the ended create left. A clone of the marker's
-    /// descriptor, let go 100 ms after the claim ends, stands in for the child.
+    /// descriptor, let go while the marker's lock is waited for, stands in for the child.
     #[test]
     fn a_lock_a_forked_child_holds_on_is_waited_out() {
         let _env = crate::testenv::Env::new("claim-held");
@@ -3360,16 +5174,18 @@ esac
         let _ = std::fs::remove_dir_all(&d);
         let first = claim(&d, &mut |_| {}).unwrap();
         std::fs::write(d.join("disk.qcow2"), b"made").unwrap();
-        let child = first._marker.try_clone().unwrap();
+        let mut child = Some(first._marker.try_clone().unwrap());
         drop(first);
-        let exec = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            drop(child);
+        let left = left_and_locked(&d, |marker| {
+            let mut execs = || drop(child.take());
+            reims_restore::download::try_lock_pausing(marker, &mut execs)
         });
+        assert!(left.is_some());
+        assert!(child.is_none(), "the child held it on");
+        drop(left);
         assert!(check_free(&d).is_ok());
         let second = claim(&d, &mut |_| {}).unwrap();
         assert!(!d.join("disk.qcow2").exists());
-        exec.join().unwrap();
         drop(second);
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -3427,11 +5243,86 @@ esac
         assert!(Registry::load().unwrap().find("t").is_none());
     }
 
+    /// The installer a create downloaded isn't deleted while the create makes the VM, which boots
+    /// from it where it is: until its settings are written, no VM names it. After the create, a
+    /// failed one here, it is deleted.
+    #[test]
+    fn a_new_vms_installer_is_kept_while_the_vm_is_made() {
+        use crate::host::{Arch, Os};
+        let env = crate::testenv::Env::new("create-installer-kept");
+        let installers = paths::installers_dir();
+        std::fs::create_dir_all(&installers).unwrap();
+        let name = "macOS-Tahoe-26.6.2-25G83-offline-installer.img";
+        let image = installers.join(name);
+        std::fs::write(&image, b"installer").unwrap();
+        let done = serde_json::json!({ "event": "done", "result": {
+            "installer": { "version": "26.6.2" }, "image": image } });
+        let script = format!("#!/bin/sh\ncat <<'END'\n{done}\nEND\n");
+        let util = crate::testenv::program(&env.root.join("reims-util"), &script);
+        env.set("REIMS_CTL_UTIL", &util);
+        // No QEMU, so the create fails at its disk, after the download.
+        let qemu = env.root.join("none").join("qemu-system-x86_64");
+        env.set("REIMS_CTL_QEMU", &qemu);
+        let mut spec = Spec::new("t");
+        spec.profile = Some(Profile::Q35X86_64);
+        spec.disk = Some(DiskSource::New { size_mib: 1024 });
+        spec.macos = Some(Download {
+            version: "26.6.2".into(),
+            offline: true,
+        });
+        let host = Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let mut tried = None;
+        let r = create(spec, host, &mut |p| {
+            if p == "creating the disk" {
+                tried = Some(crate::downloads::delete(name).map_err(|e| e.to_string()));
+            }
+        });
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("is missing"), "{e}");
+        let refused = tried.expect("a create that got to its disk").unwrap_err();
+        assert!(refused.contains("in use"), "{refused}");
+        assert!(image.exists());
+        crate::downloads::delete(name).unwrap();
+        assert!(!image.exists());
+    }
+
+    /// A create stops before it takes a directory, downloads or says anything where the list of VMs
+    /// can't be changed, since the VM would be on no list at its end.
+    #[test]
+    fn a_create_stops_first_where_the_list_of_vms_cannot_be_changed() {
+        use crate::host::{Arch, Os};
+        let env = crate::testenv::Env::new("create-no-lock");
+        // No reims-util, so that a create that goes on all the same downloads nothing.
+        env.set("REIMS_CTL_UTIL", env.root.join("none").join("reims-util"));
+        std::fs::create_dir_all(paths::registry_file().with_extension("lock")).unwrap();
+        let host = Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let mut spec = Spec::new("t");
+        spec.macos = Some(Download {
+            version: "tahoe".into(),
+            offline: false,
+        });
+        let mut said = Vec::new();
+        let r = create(spec, host, &mut |p| said.push(p.to_string()));
+        let e = format!("{:#}", r.unwrap_err());
+        let why = "the list of VMs can't be changed: opening its lock, ";
+        assert!(e.starts_with(why) && e.contains("rmdir "), "{e}");
+        assert!(said.is_empty(), "{said:?}");
+        assert!(!default_dir("t").exists());
+    }
+
     /// What a test's restore does: write files into the VM's directory, then succeed with an
     /// ECID past TOML's integers, fail, or wait for its cancel.
     enum Fake {
         Succeeds,
         Fails,
+        /// Its IPSW is damaged.
+        Damaged,
         WaitsForCancel,
         /// Its download waits for the cancel.
         StopsDownloading,
@@ -3442,7 +5333,7 @@ esac
     /// An IPSW path is taken as it is; `latest` is a download, of an IPSW of 1 MiB, or of
     /// 15 GiB for [`Fake::Large`].
     impl crate::ipsw::Source for Fake {
-        fn find(&self, want: &str) -> Result<crate::ipsw::Found> {
+        fn find(&self, want: &str, _: &mut dyn FnMut(&str)) -> Result<crate::ipsw::Found> {
             if crate::ipsw::is_path(want) {
                 return crate::ipsw::here(want);
             }
@@ -3454,6 +5345,7 @@ esac
                     url: "https://updates.cdn-apple.com/x/UniversalMac_27.2.1_26B131_Restore.ipsw"
                         .into(),
                     sha1: None,
+                    size: None,
                 },
                 total: if let Fake::Large = self {
                     15 << 30
@@ -3470,7 +5362,7 @@ esac
             progress: &mut dyn FnMut(&str),
             cancel: &std::sync::atomic::AtomicBool,
         ) -> Result<PathBuf> {
-            assert!(!matches!(self, Fake::Large), "a 15 GiB IPSW downloaded");
+            assert!(!matches!(self, Fake::Large), "a 15 GB IPSW downloaded");
             progress("Downloading macOS 27.2.1 (26B131): 0%");
             if let Fake::StopsDownloading = self {
                 while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
@@ -3522,7 +5414,8 @@ esac
                             .context(format!("the restore failed: its log is {}", log.display())),
                     )
                 }
-                Fake::Large => panic!("a 15 GiB IPSW restored"),
+                Fake::Damaged => bail!("Firmware/a.im4p's CRC-32 is 00000001: the IPSW is damaged"),
+                Fake::Large => panic!("a 15 GB IPSW restored"),
                 Fake::WaitsForCancel | Fake::StopsDownloading => {
                     while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
                         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -3581,8 +5474,8 @@ esac
         assert_eq!(
             format!("{e:#}"),
             format!(
-                "{} is on a FAT file system (msdos), which holds no file of 4 GiB or more, and the \
-                 VM's disk is 64 GiB: put the VM on another file system (--dir)",
+                "{} is on a FAT file system (msdos), which holds no file of 4 GB or more, and the \
+                 VM's disk is 64 GB: put the VM on another file system (--dir)",
                 paths::tilde(&dir)
             )
         );
@@ -3599,14 +5492,128 @@ esac
         assert_eq!(
             format!("{e:#}"),
             format!(
-                "{} is on a FAT file system (vfat), which holds no file of 4 GiB or more, and the \
-                 IPSW of macOS 27.2.1 (26B131) is 15 GiB: move it to another file system for the \
+                "{} is on a FAT file system (vfat), which holds no file of 4 GB or more, and the \
+                 IPSW of macOS 27.2.1 (26B131) is 15 GB: move it to another file system for the \
                  download",
                 paths::tilde(&installers)
             )
         );
         assert_eq!(steps, Vec::<String>::new());
         assert!(!dir.exists());
+    }
+
+    /// An arm64 create refuses a disk smaller or larger than its restore makes, naming the least or
+    /// the largest, before the IPSW is downloaded or restored: it said no step, and the VM's
+    /// directory is not there.
+    #[test]
+    fn an_arm64_create_refuses_a_disk_of_a_wrong_size_before_its_download() {
+        let env = crate::testenv::Env::new("create-arm64-size");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        for (size_mib, refused) in [
+            (
+                30 << 10,
+                "a 30 GB disk is too small for macOS: give it at least 32 GB",
+            ),
+            (4 << 20, "a 4096 GB disk is too large: the largest disk"),
+        ] {
+            let spec = Spec {
+                ipsw: Some("latest".into()),
+                disk: Some(DiskSource::New { size_mib }),
+                ..arm64_spec(&env)
+            };
+            let mut steps = Vec::new();
+            let e = create_with(
+                spec,
+                arm64(),
+                &mut |p| steps.push(p.to_string()),
+                &Fake::Large,
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(format!("{e:#}").contains(refused), "{e:#}");
+            assert_eq!(steps, Vec::<String>::new());
+            assert!(!env.root.join("vms/t").exists());
+        }
+    }
+
+    /// A create with less memory than the macOS installer starts with is refused before the
+    /// installer's download, whether reims-ctl downloads it or is given it.
+    #[test]
+    fn a_create_refuses_too_little_memory_for_the_installer_before_its_download() {
+        use crate::host::{Arch, Os};
+        let env = crate::testenv::Env::new("create-installer-memory");
+        let host = Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let download = Download {
+            version: "tahoe".into(),
+            offline: false,
+        };
+        let given = env.root.join("BaseSystem.img");
+        for (macos, installer) in [(Some(download), None), (None, Some(given))] {
+            let spec = Spec {
+                dir: Some(env.root.join("vms/t")),
+                profile: Some(Profile::Q35X86_64),
+                disk: Some(DiskSource::New { size_mib: 64 << 10 }),
+                memory_mib: Some(2560),
+                macos,
+                installer,
+                ..Spec::new("t")
+            };
+            let mut steps = Vec::new();
+            let e = create(spec, host, &mut |p| steps.push(p.to_string())).unwrap_err();
+            assert_eq!(
+                format!("{e:#}"),
+                "a VM with a macOS installer needs at least 3 GB of memory, not 2560 MB, as macOS \
+                 26's doesn't start with less"
+            );
+            assert_eq!(steps, Vec::<String>::new());
+            assert!(!env.root.join("vms/t").exists());
+        }
+    }
+
+    /// Settings no VM can be saved with are refused before the IPSW's download and its restore,
+    /// after which the save would refuse them.
+    #[test]
+    fn a_create_refuses_wrong_settings_before_its_download() {
+        let env = crate::testenv::Env::new("create-settings");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        type Wrong<'a> = (&'a dyn Fn(&mut Spec), &'a str);
+        let wrong: [Wrong; 4] = [
+            (&|s| s.cpus = Some(0), "cpus must be 1 to 256, not 0"),
+            (&|s| s.cpus = Some(300), "cpus must be 1 to 256, not 300"),
+            (
+                &|s| s.memory_mib = Some(1024),
+                "memory must be at least 2 GB, not 1024 MB",
+            ),
+            (
+                &|s| {
+                    s.ssh_port = Some(2222);
+                    s.forwards = vec![crate::vm::Forward::parse("tcp:127.0.0.1:2222-:22").unwrap()];
+                },
+                "host port tcp:2222 is forwarded twice, as the SSH port and as a forward",
+            ),
+        ];
+        for (set, refused) in wrong {
+            let mut spec = Spec {
+                ipsw: Some("latest".into()),
+                ..arm64_spec(&env)
+            };
+            set(&mut spec);
+            let mut steps = Vec::new();
+            let e = create_with(
+                spec,
+                arm64(),
+                &mut |p| steps.push(p.to_string()),
+                &Fake::Large,
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(format!("{e:#}").contains(refused), "{e:#}");
+            assert_eq!(steps, Vec::<String>::new());
+            assert!(!env.root.join("vms/t").exists());
+        }
     }
 
     /// The create names no step to run by hand after the restore: the VM's first start runs its
@@ -3671,6 +5678,9 @@ esac
             saved.config.vmapple.as_ref().unwrap().ecid,
             0xc208_f7ea_febd_c581
         );
+        // Its serial number is its own, not QEMU's, which every VM without one shares.
+        let serial = saved.config.vmapple.as_ref().unwrap().serial.as_deref();
+        assert!(serial.unwrap().starts_with("REIMS"), "{serial:?}");
         assert_eq!(saved.config.graphics, Some(Graphics::ReimsVgpu));
         // It starts: on a Mac, whose start needs no /dev/kvm, the restore's files are what it
         // needs.
@@ -3679,6 +5689,35 @@ esac
             arch: crate::host::Arch::Aarch64,
         };
         crate::runtime::preflight(&saved, mac).unwrap();
+    }
+
+    /// An arm64 Linux host whose CPU has no pointer authentication is refused before anything is
+    /// downloaded or restored, and no VM is left; one that has it makes the VM.
+    #[test]
+    fn an_arm64_create_refuses_a_cpu_without_pointer_authentication() {
+        use crate::host::tests::{ARMV8_2, ARMV9, with_arm64_features};
+        let env = crate::testenv::Env::new("create-arm64-cpu");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let made = |features: &str| {
+            let mut said = Vec::new();
+            let made = with_arm64_features(features, || {
+                let progress = &mut |s: &str| said.push(s.to_string());
+                create_with(
+                    arm64_spec(&env),
+                    arm64(),
+                    progress,
+                    &Fake::Succeeds,
+                    &cancel,
+                )
+            });
+            (made, said)
+        };
+        let (without, said) = made(ARMV8_2);
+        let e = format!("{:#}", without.unwrap_err());
+        assert!(e.contains("pointer authentication"), "{e}");
+        assert_eq!(said, Vec::<String>::new());
+        assert!(!env.root.join("vms/t").exists());
+        made(ARMV9).0.unwrap();
     }
 
     /// On Linux and Windows on x86-64, whose default is an x86-64 VM, an IPSW makes an arm64 one,
@@ -3711,6 +5750,28 @@ esac
         assert_eq!(vm.config.profile, Profile::VmappleArm64);
     }
 
+    /// A restore that finds its IPSW damaged says how to download it again where reims-ctl
+    /// downloaded it, as the next create takes the same file; one the user gave is the user's.
+    #[test]
+    fn a_damaged_download_is_named_with_the_way_to_a_new_one() {
+        let env = crate::testenv::Env::new("create-arm64-damaged");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut spec = arm64_spec(&env);
+        let e = create_with(spec.clone(), arm64(), &mut |_| {}, &Fake::Damaged, &cancel);
+        let damaged = "Firmware/a.im4p's CRC-32 is 00000001: the IPSW is damaged";
+        assert_eq!(format!("{:#}", e.unwrap_err()), damaged);
+        spec.ipsw = Some("latest".into());
+        let e = create_with(spec, arm64(), &mut |_| {}, &Fake::Damaged, &cancel);
+        assert_eq!(
+            format!("{:#}", e.unwrap_err()),
+            format!(
+                "{damaged}\nDelete the damaged download with reims-ctl downloads delete \
+                 UniversalMac_27.2.1_26B131_Restore.ipsw, and create the VM again: that downloads \
+                 it anew"
+            )
+        );
+    }
+
     /// A failed or stopped restore leaves no VM: its directory goes, with what the restore wrote,
     /// and the registry doesn't list it.
     #[test]
@@ -3737,7 +5798,7 @@ esac
         );
         assert!(!dir.exists());
         assert!(Registry::load().unwrap().find("t").is_none());
-        assert_eq!(restore::running(), 0);
+        assert_eq!(restore::RUNNING.now(), 0);
         // Its log is kept out of the VM's directory.
         let kept = env.root.join("cache/reims-ctl/restore/logs/t/restore.log");
         assert_eq!(std::fs::read(&kept).unwrap(), b"what the restore did");
@@ -3840,7 +5901,7 @@ esac
         );
         assert!(!env.root.join("vms/u").exists());
         assert!(Registry::load().unwrap().find("u").is_none());
-        assert_eq!(restore::running(), 0);
+        assert_eq!(restore::RUNNING.now(), 0);
     }
 
     /// What an arm64 create needs is checked before its directory is made.
@@ -3930,7 +5991,7 @@ esac
                 "copying",
                 "",
                 &mut |_| {},
-                None,
+                &|| true,
             );
             return;
         }

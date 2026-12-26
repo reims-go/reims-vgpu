@@ -3,7 +3,7 @@
 //! window's pointer driving the guest's own mouse (`POINTER_MOTION`).
 
 use reims_vgpu_graphics::Spot;
-use reims_vgpu_window::Landed;
+use reims_vgpu_window::{GuestScroll, Landed, MomentumPhase, ScrollPhase};
 
 use super::*;
 
@@ -60,62 +60,43 @@ fn the_display_count_makes_one_to_four_displays() {
 }
 
 /// Each display of a headless device reads back at 1920 × 1080, black with no scanout, and its
-/// cursor is at (0, 0); a display past the count reads as (0, 0), refused, with nothing written,
-/// and display 0's read and cursor are `read_display`'s and `cursor_position`'s
+/// cursor is at (0, 0); a read of a display past the count is refused, and its cursor is there too
 #[test]
 fn each_display_reads_back_and_one_past_the_count_is_refused() {
     let device = headless_of(2, GraphicsCallbacks::default());
-    let mut dst = vec![0x55u8; 1920 * 1080 * 4];
     for display in 0..2 {
-        dst.fill(0x55);
-        assert_eq!(
-            device.read_display_at(display, &mut dst),
-            ((1920, 1080), Ok(())),
-            "display {display}"
-        );
+        let (size, pixels) = read_of(&device, display).unwrap();
+        assert_eq!(size, (1920, 1080), "display {display}");
+        assert_eq!(pixels.len(), 1920 * 1080 * 4, "display {display}");
         assert!(
-            dst.chunks(4).all(|px| px == [0, 0, 0, 0xff]),
+            pixels.chunks(4).all(|px| px == [0, 0, 0, 0xff]),
             "display {display}"
         );
-        assert_eq!(device.cursor_position_at(display), (0, 0));
+        assert_eq!(device.cursor_position(display), (0, 0));
     }
-    dst.fill(0x55);
-    assert_eq!(
-        device.read_display_at(2, &mut dst),
-        ((0, 0), Err(Error::InvalidArgument))
-    );
-    assert!(dst.iter().all(|&b| b == 0x55));
-    assert_eq!(device.cursor_position_at(2), (0, 0));
-    assert_eq!(device.read_display(&mut dst), ((1920, 1080), Ok(())));
-    assert_eq!(device.cursor_position(), device.cursor_position_at(0));
+    assert_eq!(read_of(&device, 2), Err(Error::InvalidArgument));
+    assert_eq!(device.cursor_position(2), (0, 0));
 }
 
 /// What the host's cursor callbacks of every display were told, in order: the display, then
 /// what.
 type ToldAt = Arc<Mutex<Vec<(u32, Told)>>>;
 
-/// Display 0's three cursor callbacks and the `_at` three of displays 1 and up, recording what
-/// they are told.
+/// The host's cursor callbacks, recording what they are told of which display.
 fn telling_at(told: &ToldAt) -> GraphicsCallbacks {
     let at = |told: &ToldAt| Arc::clone(told);
     let (glyph, show, moved) = (at(told), at(told), at(told));
-    let (glyph_at, show_at, moved_at) = (at(told), at(told), at(told));
     let glyph_of =
         |g: &CursorGlyph<'_>| Told::Glyph(g.width, g.height, g.hot_spot, g.rgba.to_vec());
     GraphicsCallbacks {
-        cursor_glyph: Some(Arc::new(move |g: &CursorGlyph<'_>| {
-            glyph.lock().push((0, glyph_of(g)));
+        cursor_glyph: Some(Arc::new(move |display, g: &CursorGlyph<'_>| {
+            glyph.lock().push((display, glyph_of(g)));
         })),
-        cursor_show: Some(Arc::new(move |s| show.lock().push((0, Told::Show(s))))),
-        cursor_move: Some(Arc::new(move || moved.lock().push((0, Told::Move)))),
-        cursor_glyph_at: Some(Arc::new(move |display, g: &CursorGlyph<'_>| {
-            glyph_at.lock().push((display, glyph_of(g)));
+        cursor_show: Some(Arc::new(move |display, s| {
+            show.lock().push((display, Told::Show(s)));
         })),
-        cursor_show_at: Some(Arc::new(move |display, s| {
-            show_at.lock().push((display, Told::Show(s)));
-        })),
-        cursor_move_at: Some(Arc::new(move |display| {
-            moved_at.lock().push((display, Told::Move));
+        cursor_move: Some(Arc::new(move |display| {
+            moved.lock().push((display, Told::Move));
         })),
         ..GraphicsCallbacks::default()
     }
@@ -124,11 +105,7 @@ fn telling_at(told: &ToldAt) -> GraphicsCallbacks {
 /// `SET_CURSOR` of `display`, a 1 × 1 image at `slot`.
 fn set_cursor(display: u32, slot: u64) -> Vec<u8> {
     RgfxSetCursor {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_SET_CURSOR,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_SET_CURSOR, 0, 0),
         display,
         width: 1,
         height: 1,
@@ -144,11 +121,7 @@ fn set_cursor(display: u32, slot: u64) -> Vec<u8> {
 /// `MOVE_CURSOR` of `display` to (`x`, `y`), shown.
 fn move_cursor(display: u32, x: i32, y: i32) -> Vec<u8> {
     RgfxMoveCursor {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_MOVE_CURSOR,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_MOVE_CURSOR, 0, 0),
         display,
         x,
         y,
@@ -159,11 +132,10 @@ fn move_cursor(display: u32, x: i32, y: i32) -> Vec<u8> {
 }
 
 /// Display 1's cursor, set and moved by a guest that took `MULTI_DISPLAY`, reaches the host by
-/// the `_at` callbacks naming display 1, and `cursor_position_at(1)` reads it, while display 0's
-/// callbacks are told nothing and its cursor stays at (0, 0); a reset puts display 1's at
-/// (0, 0) too
+/// the callbacks naming display 1, and `cursor_position(1)` reads it, while nothing is told of
+/// display 0's, which stays at (0, 0); a reset puts display 1's at (0, 0) too
 #[test]
-fn display_1_s_cursor_reaches_the_host_by_the_at_callbacks() {
+fn display_1_s_cursor_reaches_the_host_under_its_number() {
     let told: ToldAt = Arc::new(Mutex::new(Vec::new()));
     let device = headless_of(2, telling_at(&told));
     let wait = |count: usize| {
@@ -195,14 +167,14 @@ fn display_1_s_cursor_reaches_the_host_by_the_at_callbacks() {
         wait(3),
         [format!("1 {glyph:?}"), "1 Show(1)".into(), "1 Move".into()]
     );
-    assert_eq!(device.cursor_position_at(1), (100, 50));
-    assert_eq!(device.cursor_position(), (0, 0));
+    assert_eq!(device.cursor_position(1), (100, 50));
+    assert_eq!(device.cursor_position(0), (0, 0));
 
     device.reset();
     // Each display's cursor goes to (0, 0), display 0's first, and display 1's hides with its
     // image gone.
     assert_eq!(wait(6)[3..], ["0 Move", "1 Show(0)", "1 Move"]);
-    assert_eq!(device.cursor_position_at(1), (0, 0));
+    assert_eq!(device.cursor_position(1), (0, 0));
 }
 
 /// A guest that did not take `MULTI_DISPLAY` sees display 0 alone: its `SET_CURSOR` of display 1
@@ -254,21 +226,13 @@ fn a_one_display_window_s_pointer_asks_where_the_hidden_cursor_goes() {
     device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
     let mut guest = Guest::new(&device);
     let places = RgfxHiddenPlaces {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_HIDDEN_PLACES,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_HIDDEN_PLACES, 0, 0),
         reports: 1,
         reserved_14: 0,
     };
     carried(&device, &mut guest, places.as_bytes().to_vec());
     let hide = RgfxMoveCursor {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_MOVE_CURSOR,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_MOVE_CURSOR, 0, 0),
         display: 0,
         x: 10,
         y: 10,
@@ -348,11 +312,7 @@ fn a_window_s_pointer_tells_the_guest_its_display_and_waits_for_its_cursor() {
 /// `SET_VBLANK` of `display`.
 fn vblank(display: u32, enabled: u32) -> Vec<u8> {
     RgfxSetVblank {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_SET_VBLANK,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_SET_VBLANK, 0, 0),
         display,
         enabled,
     }
@@ -406,11 +366,7 @@ fn side_by_side() -> SideBySide {
     let mut guest = Guest::new(&device);
     for display in 0..2u32 {
         let scanout = RgfxSetScanout {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_SET_SCANOUT,
-                size: 0,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_SET_SCANOUT, 0, 0),
             display,
             width: 1920,
             height: 1080,
@@ -422,11 +378,7 @@ fn side_by_side() -> SideBySide {
             RGFX_STATUS_OK
         );
         let bounds = RgfxDisplayBounds {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_DISPLAY_BOUNDS,
-                size: 0,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_DISPLAY_BOUNDS, 0, 0),
             display,
             min_x: 1920 * display as i32,
             min_y: 0,
@@ -568,7 +520,8 @@ fn a_drag_s_end_past_the_shared_edge_puts_the_host_s_pointer_on_the_guest_s_curs
 /// device gives the guest's mouse ([`crate::window::give_motion`]), one with a pointer callback,
 /// is told how long the guest has hidden its cursor, and its motion reaches a guest that took
 /// `POINTER_MOTION` as the event, and its scrolling a guest that named its devices that scroll as
-/// `SCROLL`; a window with no pointer callback is given no mouse
+/// `SCROLL`, or as `SCROLL_STEP` with its phases where they glide; a window with no pointer
+/// callback is given no mouse
 #[test]
 fn a_window_s_device_offers_pointer_motion_and_drives_the_guest_s_mouse() {
     let offers = |device: &GraphicsDevice<FakePlatform>| {
@@ -610,11 +563,7 @@ fn a_window_s_device_offers_pointer_motion_and_drives_the_guest_s_mouse() {
         "the guest has not hidden its cursor"
     );
     let hide = RgfxMoveCursor {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_MOVE_CURSOR,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_MOVE_CURSOR, 0, 0),
         display: 0,
         x: 10,
         y: 10,
@@ -631,13 +580,22 @@ fn a_window_s_device_offers_pointer_motion_and_drives_the_guest_s_mouse() {
     carried(&device, &mut guest, move_cursor(0, 10, 10));
     assert_eq!(mouse.hidden_for(), None, "shown again");
     // The guest's devices that scroll take the window's scrolling, sideways to the right.
-    assert!(!mouse.scrolled((1, 2), false), "no devices named");
-    let devices = RgfxScrollDevices {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_SCROLL_DEVICES,
-            size: 0,
-            seqno: 0,
-        },
+    let turned = |delta| GuestScroll {
+        delta,
+        glide: true,
+        ..GuestScroll::default()
+    };
+    let swiped = |delta, phase, momentum| GuestScroll {
+        delta,
+        precise: true,
+        glide: false,
+        phase,
+        momentum,
+        coast: false,
+    };
+    assert!(!mouse.scrolled(turned((1, 2))), "no devices named");
+    let mut devices = RgfxScrollDevices {
+        header: RgfxMsgHeader::of(RGFX_CMD_SCROLL_DEVICES, 0, 0),
         devices: RGFX_SCROLL_DEVICE_WHEEL | RGFX_SCROLL_DEVICE_PRECISE,
         reserved_14: 0,
     };
@@ -647,22 +605,53 @@ fn a_window_s_device_offers_pointer_motion_and_drives_the_guest_s_mouse() {
         assert_eq!(s.header.r#type, RGFX_EVT_SCROLL);
         (s.notches_up, s.notches_right, s.fine_up, s.fine_right)
     };
-    assert!(mouse.scrolled((1, 2), false));
+    assert!(mouse.scrolled(turned((1, 2))));
     assert_eq!(scroll(&mut guest), (1, -2, 0, 0));
-    assert!(mouse.scrolled((256, 512), true));
+    let began = swiped((256, 512), ScrollPhase::Began, MomentumPhase::None);
+    assert!(mouse.scrolled(began));
     assert_eq!(scroll(&mut guest), (0, 0, 256, -512));
+    devices.devices |= RGFX_SCROLL_DEVICE_GLIDE | RGFX_SCROLL_DEVICE_PHASES;
+    carried(&device, &mut guest, devices.as_bytes().to_vec());
+    let step = |guest: &mut Guest| {
+        let s = RgfxScrollStep::read_from_bytes(&guest.event().unwrap()).unwrap();
+        assert_eq!(s.header.r#type, RGFX_EVT_SCROLL_STEP);
+        (
+            (s.notches_up, s.notches_right, s.fine_up, s.fine_right),
+            (s.flags, s.phase, s.momentum),
+        )
+    };
+    assert!(mouse.scrolled(turned((1, 2))));
+    assert_eq!(
+        step(&mut guest),
+        ((1, -2, 0, 0), (RGFX_SCROLL_STEP_GLIDE, 0, 0))
+    );
+    mouse.end_glide();
+    assert_eq!(
+        step(&mut guest),
+        ((0, 0, 0, 0), (RGFX_SCROLL_STEP_END, 0, 0))
+    );
+    use {MomentumPhase as M, ScrollPhase as P};
+    for (phase, momentum, sent) in [
+        (P::MayBegin, M::None, (RGFX_SCROLL_PHASE_MAY_BEGIN, 0)),
+        (P::Cancelled, M::None, (RGFX_SCROLL_PHASE_CANCELLED, 0)),
+        (P::Began, M::None, (RGFX_SCROLL_PHASE_BEGAN, 0)),
+        (P::Changed, M::None, (RGFX_SCROLL_PHASE_CHANGED, 0)),
+        (P::Ended, M::None, (RGFX_SCROLL_PHASE_ENDED, 0)),
+        (P::None, M::Began, (0, RGFX_SCROLL_PHASE_BEGAN)),
+        (P::None, M::Changed, (0, RGFX_SCROLL_PHASE_CHANGED)),
+        (P::None, M::Ended, (0, RGFX_SCROLL_PHASE_ENDED)),
+    ] {
+        assert!(mouse.scrolled(swiped((256, 512), phase, momentum)));
+        assert_eq!(step(&mut guest), ((0, 0, 256, -512), (0, sent.0, sent.1)));
+    }
 }
 
-/// The rates of the modes display 0 lists in `device`'s answer to a `GET_DISPLAYS` (the guest
-/// took no `DISPLAY_SCALE`), each once, in the order listed; a `DISPLAY_CHANGED` before the
-/// answer is passed over.
-fn listed_rates(device: &GraphicsDevice<FakePlatform>, guest: &mut Guest) -> Vec<u32> {
+/// The modes display 0 lists in `device`'s answer to a `GET_DISPLAYS` (the guest took no
+/// `DISPLAY_SCALE`), each its width, height and rate, in the order listed; a `DISPLAY_CHANGED`
+/// before the answer is passed over.
+fn listed_modes(device: &GraphicsDevice<FakePlatform>, guest: &mut Guest) -> Vec<[u32; 3]> {
     let ask = RgfxGetDisplays {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_GET_DISPLAYS,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_GET_DISPLAYS, 0, 0),
     };
     guest.send(device, ask.as_bytes().to_vec());
     let bytes = loop {
@@ -672,11 +661,45 @@ fn listed_rates(device: &GraphicsDevice<FakePlatform>, guest: &mut Guest) -> Vec
         }
     };
     let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    let mut rates: Vec<u32> = (0..word(32) as usize)
-        .map(|i| word(36 + i * 12 + 8))
+    (0..word(32) as usize)
+        .map(|i| [0, 4, 8].map(|at| word(36 + i * 12 + at)))
+        .collect()
+}
+
+/// The rates of [`listed_modes`], each once, in the order listed.
+fn listed_rates(device: &GraphicsDevice<FakePlatform>, guest: &mut Guest) -> Vec<u32> {
+    let mut rates: Vec<u32> = (listed_modes(device, guest).iter())
+        .map(|&[_, _, rate]| rate)
         .collect();
     rates.dedup();
     rates
+}
+
+/// A borderless window whose whole points come to a column less than its screen's pixels (1706
+/// points at 1.5 on a 2560 × 1440 screen) offers its guest the screen's own size first; the same
+/// window titled offers its own, to the step
+#[test]
+fn a_window_a_column_short_of_the_screen_it_fills_offers_the_screen_s_size() {
+    let (device, _platform) = windowed();
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+    *device.shown.as_ref().unwrap().drawable.lock() = Some(Drawable {
+        pixels: (2559, 1440),
+        scale: 1.5,
+    });
+    let first = |guest: &mut Guest| listed_modes(&device, guest)[0];
+    assert_eq!(first(&mut guest), [2544, 1440, 60_000]);
+    let window = device.window_of(0).unwrap();
+    window.fills(Some(reims_vgpu_window::HostScreen {
+        id: 1,
+        pixels: (2560, 1440),
+        scale: 1.5,
+        refresh_hz: 180.0,
+        rates_hz: vec![180.0],
+    }));
+    assert_eq!(first(&mut guest), [2560, 1440, 180_000]);
+    window.fills(None);
+    assert_eq!(first(&mut guest), [2544, 1440, 60_000]);
 }
 
 /// A titled window's display offers each of its sizes at the rate of the screen it opened on
@@ -781,7 +804,7 @@ fn a_titled_window_s_display_offers_the_rate_of_the_screen_it_is_on() {
 }
 
 /// The screen the device is given for a display, its window's or the headless one behind the
-/// host's cursor ([`SharedScreen`]), passes on its mode, its rates and the refresh rate set for
+/// host's cursor ([`ScreenSlot`]), passes on its mode, its rates and the refresh rate set for
 /// it ([`Screen::fixed_rate`]), which the device's list of modes is made from
 #[test]
 fn a_display_s_screen_passes_on_the_rate_set_for_it() {
@@ -808,12 +831,10 @@ fn a_display_s_screen_passes_on_the_rate_set_for_it() {
         fn power(&self, _on: bool) {}
     }
     let platform = Arc::new(FakePlatform::new());
-    let shared = SharedScreen {
-        screen: Arc::new(Set),
-        cursor: Arc::new(HostCursor::new(&platform, None, None, None)),
-    };
+    let cursor = Arc::new(HostCursor::new(&platform, &GraphicsCallbacks::default(), 0));
+    let slot = ScreenSlot::new(Arc::new(Set), cursor, None);
     assert_eq!(
-        (shared.mode(), shared.rates(), shared.fixed_rate()),
+        (slot.mode(), slot.rates(), slot.fixed_rate()),
         (Set.mode(), Set.rates(), Some(60_000))
     );
 }
@@ -1001,11 +1022,7 @@ fn a_plug_opens_the_display_s_window_and_an_unplug_closes_it() {
     let mut guest = Guest::new(&device);
     // Display 1's scanout, 64 x 32, in its room of BAR 5, and its cursor, while it is unplugged.
     let scanout = RgfxSetScanout {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_SET_SCANOUT,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_SET_SCANOUT, 0, 0),
         display: 1,
         width: 64,
         height: 32,
@@ -1046,8 +1063,7 @@ fn a_plug_opens_the_display_s_window_and_an_unplug_closes_it() {
     assert!(device.window_of(1).is_none());
     let changed = RgfxDisplayChanged::read_from_bytes(&guest.event().unwrap()).unwrap();
     assert_eq!(changed.display, 1);
-    let mut dst = vec![0u8; 1920 * 1080 * 4];
-    assert_eq!(device.read_display_at(1, &mut dst), ((1920, 1080), Ok(())));
+    assert_eq!(read_of(&device, 1).unwrap().0, (1920, 1080));
     assert_eq!(device.set_display_connected(1, false), Ok(()), "unplugged");
     assert_eq!(
         device.set_display_connected(0, false),
@@ -1060,257 +1076,314 @@ fn a_plug_opens_the_display_s_window_and_an_unplug_closes_it() {
     assert!(device.window_of(0).is_some());
 }
 
-/// A snapshot's save is refused, with one error line naming the reason and the device left
-/// running, where a display after display 0 is plugged in: a snapshot carries no display's
-/// connected state, nor BAR 5's scanout rooms
+/// A save holds which displays are plugged in and the pictures in BAR 5, and its load into a
+/// device made with display 1 unplugged plugs it in: BAR 5 is the guest's again and holds the
+/// saved bytes, the display scans out where it did, and its window is open. The load of a save
+/// whose guest never took display changes opens no window
 #[test]
-fn a_snapshot_save_is_refused_while_a_later_display_is_plugged_in() {
-    use reims_vgpu_vulkan::core::logging;
-
-    let lines = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&lines);
-    assert!(logging::set_hook(
-        log::LevelFilter::Error,
-        Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-    ));
-    let device = plugged_of(2, 0b11);
-    let saved = device.snapshot_save();
-    logging::clear_hook();
-    assert_eq!(saved.err(), Some(Error::HostResources));
-    assert!(!device.device.is_quiesced(), "left running");
-    let lines = lines.lock().clone();
-    let refused = (lines.iter())
-        .filter(|line| line.contains("snapshot refused: display 1 is plugged in"))
-        .count();
-    assert_eq!(refused, 1, "{lines:?}");
-}
-
-/// A snapshot's check gives the save's refusal where a display after display 0 is plugged in,
-/// with its error line, and passes once it is unplugged, without stopping the device
-#[test]
-fn a_snapshot_check_is_refused_while_a_later_display_is_plugged_in() {
-    use reims_vgpu_vulkan::core::logging;
-
-    let lines = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&lines);
-    assert!(logging::set_hook(
-        log::LevelFilter::Error,
-        Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-    ));
-    let device = plugged_of(2, 0b11);
-    let plugged = device.snapshot_check();
-    let plugged_quiesced = device.device.is_quiesced();
-    assert_eq!(device.set_display_connected(1, false), Ok(()));
-    let unplugged = device.snapshot_check();
-    logging::clear_hook();
-    assert_eq!(plugged, Err(Error::HostResources));
-    assert!(!plugged_quiesced);
-    assert_eq!(unplugged, Ok(()));
-    assert!(!device.device.is_quiesced());
-    let lines = lines.lock().clone();
-    let refused = (lines.iter())
-        .filter(|line| line.contains("snapshot refused: display 1 is plugged in"))
-        .count();
-    assert_eq!(refused, 1, "{lines:?}");
-}
-
-/// In fixed guest mode (`REIMS_VGPU_WINDOW_FIXED_MODE=1`), `fixed_mode_scale` scales the host
-/// screen's backing scale by the guest mode's width over the host screen's pixel width (floored
-/// at 1x for normal scales, or the host's own scale below 1x), falling back to the host scale
-/// when no screen width is known, and leaving non-positive or non-finite scales at 0.
-#[test]
-fn fixed_mode_scale_uses_host_screen_width_and_stays_bounded() {
-    // 2880x1800 fixed mode on a 2560x1440 @ 150% monitor: 1.5 * (2880 / 2560) = 1.6875 -> 203.
-    assert_eq!(
-        scale_in_120ths(fixed_mode_scale(1.5, 2880, Some(2560))),
-        203
+fn a_load_plugs_a_display_in_with_its_picture_and_its_window() {
+    let saver = plugged_of(2, 0b01);
+    let hi = (RGFX_FEATURE_MULTI_DISPLAY >> 32) as u32;
+    saver.mmio_write(RGFX_REG_DRIVER_FEATURES_HI.into(), hi);
+    saver.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_EXT.into(),
+        RGFX_FEATURE_EXT_DISPLAY_CONNECT,
     );
-    // 5120x2880 HiDPI supersampled onto a 4K @ 125% monitor: 1.25 * (5120 / 3840) = 1.6667 -> 200.
+    saver.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let unplugged = saved(&saver).unwrap();
+    assert_eq!(saver.set_display_connected(1, true), Ok(()));
+    let mut guest = Guest::new(&saver);
+    // Past the event of the plug: its DISPLAY_CHANGED.
+    guest.event().unwrap();
+    let scanout = RgfxSetScanout {
+        header: RgfxMsgHeader::of(RGFX_CMD_SET_SCANOUT, 0, 0),
+        display: 1,
+        width: 64,
+        height: 32,
+        stride: 256,
+        offset: RGFX_SCANOUTS_OFFSET,
+    };
     assert_eq!(
-        scale_in_120ths(fixed_mode_scale(1.25, 5120, Some(3840))),
-        200
+        answered(&saver, &mut guest, scanout.as_bytes().to_vec()),
+        RGFX_STATUS_OK
     );
-    // 2880x1800 supersampled onto a 1080p @ 100% monitor: 1.0 * (2880 / 1920) = 1.5 -> 180.
-    assert_eq!(
-        scale_in_120ths(fixed_mode_scale(1.0, 2880, Some(1920))),
-        180
-    );
-    // 2560x1600 upscaled onto a 4K @ 150% monitor: 1.5 * (2560 / 3840) = 1.0 -> 120.
-    assert_eq!(
-        scale_in_120ths(fixed_mode_scale(1.5, 2560, Some(3840))),
-        120
-    );
-    // Small fixed mode on a 4K @ 100% monitor floors at 1.0x rather than sub-1x density.
-    assert_eq!(
-        scale_in_120ths(fixed_mode_scale(1.0, 1280, Some(3840))),
-        120
-    );
-    // Missing or zero host screen width keeps the host scale unchanged.
-    assert_eq!(scale_in_120ths(fixed_mode_scale(1.5, 2880, None)), 180);
-    assert_eq!(scale_in_120ths(fixed_mode_scale(1.5, 2880, Some(0))), 180);
-    // Invalid or zero scales stay 0.
-    for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert_eq!(
-            scale_in_120ths(fixed_mode_scale(invalid, 2880, Some(2560))),
-            0
-        );
+    let picture: Vec<u8> = (0..32 * 256).map(|i| (i % 251) as u8).collect();
+    let (scanouts, length) = saver.scanouts().unwrap();
+    // SAFETY: the picture and the last byte lie in the scanouts, mapped while the device lives and
+    // written by nothing else.
+    unsafe {
+        std::ptr::copy_nonoverlapping(picture.as_ptr(), scanouts, picture.len());
+        scanouts.add(length as usize - 1).write(77);
     }
-    assert_eq!(scale_in_120ths(fixed_mode_scale(1.5, 0, Some(2560))), 180);
-}
+    let bytes = saved(&saver).unwrap();
+    assert!(!saver.device.is_quiesced(), "left running");
 
-/// A `WindowScreen` constructed directly for tests, independent of the process environment.
-fn test_window_screen(
-    offered: (u16, u16),
-    host_screen_width: Option<u32>,
-    fixed_mode: bool,
-) -> (Arc<Window>, Arc<Shown>, WindowScreen) {
-    let window = Window::new(WindowConfig::default(), 0, "Test Display".into());
-    window.offered_mode(offered.0, offered.1);
-    let shown = Arc::new(Shown::default());
-    let screen = WindowScreen {
-        window: Arc::clone(&window),
-        shown: Arc::clone(&shown),
-        shows_surface: Box::new(|| false),
-        refresh_mhz: FALLBACK_MODE.refresh_mhz,
-        host_screen_width,
-        fixed_mode,
-        cursor: Mutex::new(CursorState {
-            image: false,
-            visible: true,
-            asleep: false,
-            shown: None,
-        }),
-    };
-    (window, shown, screen)
-}
-
-/// Reads the display-0 `(width, height, scale_120ths)` from `GET_DISPLAYS` after the guest took
-/// `DISPLAY_SCALE`, skipping any preceding `DISPLAY_CHANGED` event.
-fn listed_display_0_with_scale(
-    device: &GraphicsDevice<FakePlatform>,
-    guest: &mut Guest,
-) -> (u32, u32, u32) {
-    let ask = RgfxGetDisplays {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_GET_DISPLAYS,
-            size: 0,
-            seqno: 0,
-        },
-    };
-    guest.send(device, ask.as_bytes().to_vec());
-    let bytes = loop {
-        let bytes = guest.event().expect("DISPLAYS");
-        if RgfxMsgHeader::read_from_prefix(&bytes).unwrap().0.r#type == RGFX_EVT_DISPLAYS {
-            break bytes;
+    let load = |bytes: &[u8]| {
+        let loader = plugged_of(2, 0b01);
+        // The host's part: BAR 2, of which this guest used the control rings.
+        // SAFETY: both regions are mapped while their devices live and are longer than the rings,
+        // and neither device touches them: one is idle, the other not loaded.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                saver.region_base(),
+                loader.region_base(),
+                RGFX_ALLOCATIONS_OFFSET as usize,
+            );
         }
+        assert_eq!(loaded(&loader, bytes), Ok(()));
+        loader
     };
-    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    // Header(16) + count(4) + RgfxDisplayEntry(16) = 36: RgfxDisplayScale(8), then modes at 44.
-    (word(44), word(48), word(36))
+    let loader = load(&bytes);
+    assert!(loader.scanouts_open());
+    assert_eq!(loader.device.connected(1), Some(true));
+    assert!(loader.window_of(1).is_some());
+    let shown = loader.device.export_snapshot().displays[1].scanout.unwrap();
+    assert_eq!((shown.width, shown.height), (64, 32));
+    assert_eq!(shown.offset, RGFX_SCANOUTS_OFFSET);
+    let (scanouts, length) = loader.scanouts().unwrap();
+    // SAFETY: as above.
+    let (first, last) = unsafe {
+        (
+            std::slice::from_raw_parts(scanouts, picture.len()),
+            scanouts.add(length as usize - 1).read(),
+        )
+    };
+    assert!(first == picture);
+    assert_eq!(last, 77);
+
+    let raised = Arc::new(AtomicU32::new(0));
+    let one_display = headless(&raised);
+    let (refused, lines) = with_error_lines(|| kind(loaded(&one_display, &bytes)));
+    assert_eq!(refused, Err(Error::InvalidArgument));
+    assert!(!one_display.device.is_quiesced());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+
+    drop(loader);
+    let loader = plugged_of(2, 0b01);
+    assert_eq!(loaded(&loader, &unplugged), Ok(()));
+    assert_eq!(loader.device.connected(1), Some(false));
+    assert!(loader.window_of(1).is_none());
 }
 
-/// In fixed guest mode, resizing the window or toggling borderless fullscreen on the same host
-/// screen must keep `Mode` (including `scale_120ths`) invariant and emit no `DISPLAY_CHANGED`,
-/// while moving to a screen with a different scale or filled width still notifies the guest.
+/// A load opens the window at the size the guest was last told, not at its config's: a window the
+/// person had resized keeps its size over a suspend, and the guest its mode
 #[test]
-fn fixed_mode_resize_and_fullscreen_do_not_emit_display_changed() {
-    let (device, _platform) = windowed();
-    let (window, shown, screen) = test_window_screen((2880, 1800), Some(2560), true);
-    let screen = Arc::new(screen);
-    device.plugs.slots[0]
-        .slot
-        .swap(Arc::clone(&screen) as Arc<dyn Screen>, &shown);
-    device.mmio_write(
-        RGFX_REG_DRIVER_FEATURES_HI.into(),
-        u32::try_from(RGFX_FEATURE_DISPLAY_SCALE >> 32).unwrap(),
-    );
-    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
-    let mut guest = Guest::new(&device);
-
-    // Windowed draw at 1952x1221 on a 2560x1440 @ 150% host screen.
-    *shown.drawable.lock() = Some(Drawable {
-        pixels: (1952, 1221),
-        scale: 1.5,
+fn a_load_opens_the_window_at_the_size_the_guest_was_told() {
+    let made = |loads_snapshot| {
+        let config = GraphicsConfig {
+            window: Some(WindowConfig::default()),
+            loads_snapshot,
+            ..GraphicsConfig::default()
+        };
+        GraphicsDevice::with_platform(Arc::new(FakePlatform::new()), config).unwrap()
+    };
+    let saver = made(false);
+    *saver.plugs.slots[0].shown.drawable.lock() = Some(Drawable {
+        pixels: (1600, 900),
+        scale: 1.0,
     });
-    assert_eq!(
-        listed_display_0_with_scale(&device, &mut guest),
-        (2880, 1800, 203)
-    );
-    assert!(guest.quiet_for(100), "steady before fullscreen toggle");
+    ask_displays(&saver);
+    let told = || {
+        let told = saver.device.export_snapshot().displays[0].told.clone();
+        told.and_then(|modes| modes.first().copied())
+    };
+    for _ in 0..10_000 {
+        if told().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let bytes = saved(&saver).unwrap();
 
-    // Toggling fullscreen (2560x1440), shrinking (1280x800), and returning to windowed (1952x1221)
-    // on the same host screen must not alter the offered mode or emit DISPLAY_CHANGED.
-    for pixels in [(2560, 1440), (1280, 800), (1952, 1221)] {
-        *shown.drawable.lock() = Some(Drawable { pixels, scale: 1.5 });
-        let mode = screen.mode();
-        assert_eq!(
-            (mode.width, mode.height, mode.scale_120ths),
-            (2880, 1800, 203),
-            "drawable {pixels:?}"
-        );
-        assert!(
-            guest.quiet_for(100),
-            "fixed mode emitted DISPLAY_CHANGED after drawable resize to {pixels:?}"
+    let loader = made(true);
+    assert!(loader.window_of(0).is_none(), "before the load");
+    // The host's part: BAR 2, of which this guest used the control rings.
+    // SAFETY: both regions are mapped while their devices live and are longer than the rings, and
+    // neither device touches them: one is idle, the other not loaded.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            saver.region_base(),
+            loader.region_base(),
+            RGFX_ALLOCATIONS_OFFSET as usize,
         );
     }
-
-    // Moving to a monitor with a different host scale (2.0x) still updates scale_120ths and
-    // notifies the guest once.
-    *shown.drawable.lock() = Some(Drawable {
-        pixels: (2560, 1440),
-        scale: 2.0,
+    assert_eq!(loaded(&loader, &bytes), Ok(()));
+    let window = loader.window_of(0).expect("the load opens the window");
+    assert_eq!(window.offered(), Some((1600, 900)));
+    let mode = loader.plugs.slots[0].slot.screen().mode();
+    assert_eq!((mode.width, mode.height), (1600, 900));
+    assert_eq!(told().map(|m| (m.width, m.height)), Some((1600, 900)));
+    // Its scale and its screen's rates are its own once it has drawn: until then the guest is told
+    // of no other mode than before the save.
+    let settled = |device: &GraphicsDevice<FakePlatform>| {
+        let screen = device.plugs.slots[0].slot.screen();
+        screen.settled()
+    };
+    assert!(settled(&saver), "opened at the device's start");
+    assert!(!settled(&loader), "opened by the load, not drawn yet");
+    loader.plugs.slots[0].shown.drawn(Drawable {
+        pixels: (1600, 900),
+        scale: 1.0,
     });
-    let changed = RgfxDisplayChanged::read_from_bytes(&guest.event().unwrap()).unwrap();
-    assert_eq!(
-        (changed.header.r#type, changed.display),
-        (RGFX_EVT_DISPLAY_CHANGED, 0)
-    );
-    assert_eq!(
-        listed_display_0_with_scale(&device, &mut guest),
-        (2880, 1800, 270)
-    );
-
-    // For a borderless window, `filled_screen`'s pixel width overrides the initial screen width.
-    window.fills(Some(reims_vgpu_window::HostScreen {
-        id: 2,
-        pixels: (3840, 2160),
-        scale: 1.5,
-        refresh_hz: 60.0,
-        rates_hz: vec![60.0],
-    }));
-    *shown.drawable.lock() = Some(Drawable {
-        pixels: (3840, 2160),
-        scale: 1.5,
-    });
-    let mode = screen.mode();
-    assert_eq!(
-        (mode.width, mode.height, mode.scale_120ths),
-        (2880, 1800, 135)
-    );
+    assert!(settled(&loader), "drawn");
 }
 
-/// With fixed guest mode off, `WindowScreen::mode` continues to follow the window's drawable
-/// pixels and report the host screen's raw backing scale.
-#[test]
-fn non_fixed_mode_still_follows_window_pixels_and_host_scale() {
-    let (_window, shown, screen) = test_window_screen((2880, 1800), Some(2560), false);
-    *shown.drawable.lock() = Some(Drawable {
-        pixels: (1952, 1221),
-        scale: 1.5,
-    });
-    let windowed = screen.mode();
-    assert_eq!(
-        (windowed.width, windowed.height, windowed.scale_120ths),
-        (1952, 1220, 180)
-    );
+/// Blocks a load takes again at their addresses, each take in the platform's call log.
+struct Replays {
+    log: reims_vgpu_vulkan::core::testkit::CallLog,
+}
 
-    *shown.drawable.lock() = Some(Drawable {
-        pixels: (2560, 1440),
-        scale: 1.5,
-    });
-    let fullscreen = screen.mode();
-    assert_eq!(
-        (fullscreen.width, fullscreen.height, fullscreen.scale_120ths),
-        (2560, 1440, 180)
+/// The name a [`Replays`]' take has in the log.
+const REPLAYED: &str = "takeBlockReplayed";
+
+impl crate::pool::BlockSource for Replays {
+    fn take_block(
+        &self,
+        _class: crate::pool::MemoryClass,
+        _len: u64,
+    ) -> Result<crate::pool::BlockInfo, crate::pool::BlockError> {
+        (self.log).push(ObjId(0), "BlockSource", "takeBlock", Vec::new());
+        Err(crate::pool::BlockError::OutOfMemory)
+    }
+
+    fn release_block(&self, _block: crate::pool::BlockId) -> Result<(), crate::pool::BlockError> {
+        Ok(())
+    }
+
+    fn replay_identity(&self) -> Result<crate::pool::ReplayIdentity, String> {
+        Ok(crate::pool::ReplayIdentity::default())
+    }
+
+    fn take_block_replayed(
+        &self,
+        cap: crate::pool::BlockCapture,
+        _identity: &[u8],
+    ) -> Result<crate::pool::BlockInfo, crate::pool::BlockError> {
+        (self.log).push(ObjId(0), "BlockSource", REPLAYED, Vec::new());
+        Ok(crate::pool::BlockInfo {
+            id: crate::pool::BlockId(cap.gpu_address),
+            class: cap.class,
+            len: cap.len,
+            gpu_address: cap.gpu_address,
+            contents: None,
+        })
+    }
+
+    fn write_private_block(
+        &self,
+        _block: crate::pool::BlockId,
+        from: &mut dyn FnMut(&mut [u8]) -> Result<(), Refused>,
+    ) -> Result<(), Refused> {
+        from(&mut [0; REPLAYED_LEN])
+    }
+}
+
+/// The length of each block [`Replays`] takes again.
+const REPLAYED_LEN: usize = 0x1_0000;
+
+/// A device made to load a snapshot takes nothing of the GPU before the load has every block of
+/// the guest's again at its address: no window opens at its start or at the host's reset, a read
+/// of a display is black and asks for no draw, and the pool takes no ask; the windows open at the
+/// load. A device not made to refuses a snapshot that has blocks, and takes none
+#[test]
+fn a_load_takes_the_guest_s_blocks_before_the_device_takes_anything() {
+    use crate::pool::{BlockCapture, MemoryClass, PrivateBlockSnapshot};
+
+    let on = |loads_snapshot: bool| {
+        let platform = Arc::new(FakePlatform::new());
+        let log = platform.call_log().clone();
+        crate::platform::fake_block_source(&platform, Arc::new(Replays { log }));
+        let config = GraphicsConfig {
+            display_count: 2,
+            window: Some(WindowConfig::default()),
+            display_windows: vec![WindowConfig::default()],
+            loads_snapshot,
+            ..GraphicsConfig::default()
+        };
+        let device = GraphicsDevice::with_platform(Arc::clone(&platform), config).unwrap();
+        (device, platform)
+    };
+    let (saver, _platform) = on(false);
+    assert!(saver.window_of(0).is_some());
+    saver.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut snap = header_of(&saved(&saver).unwrap());
+    snap.private_blocks.blocks = (1..3)
+        .map(|n| {
+            let gpu_address = (1 << 44) + n * (1 << 20);
+            PrivateBlockSnapshot {
+                gpu_address,
+                context: 1,
+                len: REPLAYED_LEN as u64,
+                serial: n,
+                capture: Some(BlockCapture {
+                    class: MemoryClass::Private,
+                    alloc_len: REPLAYED_LEN as u64,
+                    offset: 0,
+                    len: REPLAYED_LEN as u64,
+                    gpu_address,
+                    opaque_buffer_address: gpu_address,
+                    opaque_memory_address: 0,
+                    imported: false,
+                }),
+            }
+        })
+        .collect();
+    let mut bytes = Vec::new();
+    let mut to = |next: &[u8]| {
+        bytes.extend_from_slice(next);
+        true
+    };
+    let mut writer = Writer::new(&mut to);
+    writer.header(&snap.encode()).unwrap();
+    for _ in &snap.private_blocks.blocks {
+        writer.memory(&[0; REPLAYED_LEN]).unwrap();
+    }
+    writer.raw(&snapshot::SNAPSHOT_END).unwrap();
+
+    let (loader, platform) = on(true);
+    loader.reset();
+    let (_, pixels) = read_of(&loader, 1).unwrap();
+    assert!(pixels.chunks(4).all(|pixel| pixel == [0, 0, 0, 0xff]));
+    assert!(loader.window_of(0).is_none() && loader.window_of(1).is_none());
+    assert_eq!(loaded(&loader, &bytes), Ok(()));
+    assert!(loader.window_of(0).is_some() && loader.window_of(1).is_some());
+    let calls = platform.call_log().sels();
+    let last = calls.iter().rposition(|sel| *sel == REPLAYED).unwrap();
+    let before: Vec<&str> = (calls[..last].iter().copied())
+        .filter(|sel| sel.starts_with("new") || sel.starts_with("commit") || *sel == "takeBlock")
+        .collect();
+    assert!(
+        before.is_empty(),
+        "taken before the guest's blocks: {before:?}"
     );
+    assert_eq!(platform.call_log().count(REPLAYED), 2);
+
+    let (other, platform) = on(false);
+    assert_eq!(kind(loaded(&other, &bytes)), Err(Error::InvalidArgument));
+    assert_eq!(platform.call_log().count(REPLAYED), 0);
+}
+
+/// Who is told of the displays' sleep hears of it as the last one that shows anything turns its
+/// panel off, and of the wake as the first turns it on; a display no guest drives keeps none awake.
+#[test]
+fn the_displays_sleep_once_the_last_one_does() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let sleeps = Arc::new(Sleeps::new(3));
+    let hears = Arc::clone(&told);
+    sleeps.tell(Box::new(move |asleep| hears.lock().push(asleep)));
+    let shows = |display, shows| sleeps.change(display, |of| of.shows = shows);
+    let off = |display, off| sleeps.change(display, |of| of.off = off);
+    shows(0, true);
+    shows(1, true);
+    off(0, true);
+    assert!(told.lock().is_empty(), "display 1 is awake");
+    off(1, true);
+    off(1, true);
+    assert_eq!(*told.lock(), [true]);
+    shows(2, true);
+    assert_eq!(*told.lock(), [true, false], "display 2 shows a scanout");
+    shows(2, false);
+    off(0, false);
+    off(1, false);
+    assert_eq!(*told.lock(), [true, false, true, false]);
 }

@@ -30,17 +30,24 @@
 //!   buffer), or that it declares with `useResource:` or `useHeap:`, which Metal asks for a
 //!   resource a shader reaches through an address (an argument buffer's). Each object over a copy
 //!   holds it from its make, so a use costs one check; a command buffer that uses no copy syncs
-//!   none. Each use notes whether it can write the copy: a buffer bound to a shader's slot, a
-//!   blit's destination or fill, an attachment, a visibility result buffer, a heap, a texture of
-//!   shader-write or atomic usage bound to a shader's slot and a resource declared for writing
-//!   can; an index, indirect or tessellation factor buffer, a blit's source, another texture
-//!   bound to a shader's slot and a resource declared for reading alone cannot.
+//!   none. A render encoder notes a bound buffer for reading, then for writing where a draw's
+//!   pipeline can write its slot, all bound slots for indirect command buffers. A compute encoder
+//!   notes every bound buffer for writing. A blit's destination or fill, an attachment, a
+//!   visibility result buffer, a heap, a texture of shader-write or atomic usage bound to a
+//!   shader's slot (except a YCbCr texture held as its planes, `RtTexture::shader_writes`) and
+//!   a resource declared for writing can write the copy. An index, indirect or tessellation
+//!   factor buffer, a blit's source, another texture bound to a
+//!   shader's slot and a resource declared for reading alone cannot.
 //! - **By the bytes each use reaches** ([`Used::buffer_ranges`], [`Used::texture`]): each use of
 //!   a buffer over the copy (the copy's own, a heap's in it, one pinned in it) notes the bytes it
 //!   reaches from the buffer's offset in the copy's block, the copy's first byte being the
-//!   block's. A blit's copy between buffers, a fill of a buffer, and a copy between a buffer and a
-//!   texture whose rows and images of the texture's format say where its bytes lie
-//!   (`super::blit`'s `buffer_image_ranges`) note the bytes they read or write. A buffer bound to
+//!   block's. A blit's copy between buffers and a fill of a buffer note the bytes they read or
+//!   write. A copy between a buffer and a texture whose rows and images of the texture's format
+//!   say where its bytes lie (`super::blit`'s `buffer_image_ranges`) notes each row from its
+//!   first byte to its last texel's end; where the padding after each row is under a chunk
+//!   (`CHUNK`, 4 KiB), its rows are noted as one span, padding included, and likewise its images
+//!   where the gap after each is under a chunk, as such a gap cannot hold a whole chunk that no
+//!   row reaches. A buffer bound to
 //!   a shader's slot, an index, indirect, tessellation factor or visibility result buffer, a
 //!   synchronize of a buffer, a copy between a buffer and a texture of a combined depth and
 //!   stencil format with no option, which names neither aspect's bytes, and a buffer declared
@@ -57,9 +64,9 @@
 //!   `MTLComputeCommandEncoder.h`), `useHeap:` for a heap's resources and a residency set for
 //!   its members; a shader reaches another resource's bytes only through that resource's
 //!   address, which makes the copy escaped (below), and no header names a byte past a buffer's
-//!   length as the buffer's. Ranges are joined where they touch, at most [`MAX_RANGES`] apart a
-//!   copy and command buffer; a sync goes through each range's 4 KiB chunks alone ("Compared a
-//!   chunk at a time"). Every other use reaches every byte, and syncs the whole of the copy: a
+//!   length as the buffer's. Ranges join where their 4 KiB chunks overlap or touch, keeping up
+//!   to [`MAX_RANGES`] runs each for reads and writes. A sync visits those chunks alone
+//!   ("Compared a chunk at a time"). Every other use syncs the whole of the copy: a
 //!   heap over the copy, whose resources its work may reach through their addresses; a texture
 //!   over a heap in it, or over a buffer that went; a range apart from [`MAX_RANGES`] others; and
 //!   an escaped copy (below). A copy of pages whose GPU writes are dropped is written whole,
@@ -67,13 +74,20 @@
 //!   rt's recorded commands actually write"), at each sync while such a command buffer is in
 //!   flight and at the first after ("Writes dropped"), and one of unchanging pages whole again
 //!   at each completion ("Unchanging pages").
-//! - **Written on the CPU through rt** ([`before_cpu_write`], [`before_cpu_write_of_buffer`]): two
-//!   writes put bytes in the copy, not the pages, outside any command buffer: `replaceRegion:` of
-//!   a texture over a copy, and the bytes of a buffer made with them, not no-copy, that the device
-//!   places at its pin in a copy's block (`super::buffer`'s `copy_in`). The chunks the object lies
-//!   over are synced first as a commit's use that can write them syncs them, so each has its
-//!   base, and the bytes written stay in the copy until a completion whose work can write them
-//!   writes them into the pages.
+//! - **For a tiled texture, at its takes alone** ([`TiledOver`]): a tiled texture
+//!   (`super::buffer`'s docs, "Tiled textures") is an image of its own that takes the bytes it
+//!   lies over at its first use and again at the first after a `didModifyData`, and reads them at
+//!   no other. So a use of one that cannot write it notes the texture, and the commit syncs its
+//!   bytes only where it still owes a take as the command buffer commits: a command buffer never
+//!   committed takes nothing, and the next that uses the texture syncs them. The guest's
+//!   WindowServer draws the pictures of the apps' layers through such textures over read-only
+//!   pages: each frame wrote every picture it drew into its copy again, 200 GB in four minutes of
+//!   moving layers for the 161 MB the textures took (a macOS 26.7.2 guest, 2026-12-24).
+//! - **Written on the CPU through rt** ([`before_cpu_write`]): `replaceRegion:` of a texture over
+//!   a copy puts its bytes in the copy, not the pages, outside any command buffer. The chunks the
+//!   texture lies over are synced first as a commit's use that can write them syncs them, so each
+//!   has its base, and the bytes written stay in the copy until a completion whose work can write
+//!   them writes them into the pages.
 //! - **Named to a device copy** ([`Pending`], [`modified`], [`made`]): a Managed buffer over a
 //!   copy, on a GPU with memory of its own, has a device copy of rt's, which the GPU's work reads
 //!   and writes in place of the copy: rt touches the copy for it only to fill the device copy from
@@ -85,7 +99,9 @@
 //!     from the pages at the make, before rt hears of the buffer ([`made`]);
 //!   - the ranges `didModifyRange:` named, at the first commit, on any queue, of a command buffer
 //!     whose encoders name the buffer, with the bytes the copy holds as rt's copy runs (rt's
-//!     `Buffer::did_modify_range`). Each range is copied in as it is named, before rt hears of it
+//!     `Buffer::did_modify_range`), a range here being the bytes rt may read for the name: the
+//!     whole of a short buffer whose device copy the GPU wrote nothing of (rt's
+//!     `Buffer::modified_range`). Each range is copied in as it is named, before rt hears of it
 //!     ([`modified`]), and kept on the buffer, pending ([`Pending`]), until a commit whose
 //!     command buffer uses the buffer takes it into the bytes that use reads ([`take_named`]).
 //!     An encoder names the buffer in rt by binding it to a slot of any stage, declaring it with
@@ -146,9 +162,8 @@
 //!     one (`Buffer::escaped_copy`) and nothing where it does not. So a member over no copy is
 //!     declared at no commit, and a member's copy at each commit that syncs it, as any escaped
 //!     copy.
-//! - **Refined by what rt's recorded commands actually write** ([`refine_writes`]): a buffer bound
-//!   to a shader's slot (`Used::buffer`) is initially noted as writable because Metal's bind does
-//!   not distinguish read-only from read-write slots. Before `copy_in` and completion scheduling,
+//! - **Refined by what rt's recorded commands actually write** ([`refine_writes`]): even a buffer
+//!   bound to a writable slot may see no work. Before `copy_in` and completion scheduling,
 //!   when `!rt.writes_unbound()`, each copy whose block `rt.wrote_block` proves no recorded
 //!   command wrote is demoted to read-only while keeping its recorded write ranges intact for
 //!   `copy_in`, without expanding `reads` past [`MAX_RANGES`]. A demoted copy whose GPU writes
@@ -231,11 +246,9 @@
 //! use a copy, the bytes the syncs went through (the writable copies' compared, the read-only
 //! ones' written, the unchanging ones' written again), and their nanoseconds, of which the
 //! writable copies' completions' part ([`MERGE_NS_CODE`]); the most KiB the live copies' blocks
-//! and their bases held at once ([`LIVE_MOST_KIB_CODE`], [`BASE_MOST_KIB_CODE`]); the commits and
-//! bytes of the read-only copies by the guest's why ([`WHY_COMMITS_CODES`],
-//! [`WHY_BYTES_CODES`], `crate::core::platform::values::pages_why`); and as each copy of pages
-//! whose writes are dropped is made, its KiB, by whether the pages are unchanging and how their
-//! process maps them ([`UNCHANGING_KIB_CODE`], [`UNCHANGING_COW_KIB_CODE`],
+//! and their bases held at once ([`LIVE_MOST_KIB_CODE`], [`BASE_MOST_KIB_CODE`]); as each copy of
+//! pages whose writes are dropped is made, its KiB, by whether the pages are unchanging and how
+//! their process maps them ([`UNCHANGING_KIB_CODE`], [`UNCHANGING_COW_KIB_CODE`],
 //! [`READ_ONLY_KIB_CODE`]); and the escaped copies the commits declared to rt
 //! ([`DECLARATIONS_CODE`]), with the commits that declared one ([`DECLARING_COMMITS_CODE`]).
 
@@ -252,15 +265,17 @@ use crate::answer::Counter;
 use crate::core::num::{ToU64 as _, ToUsize as _};
 use crate::core::platform::blit::ResourceRef;
 use crate::core::platform::device::NoCopyDeallocator;
+use crate::core::platform::made_again::ImportCapture;
 use crate::core::platform::os::Clock as _;
 use crate::core::platform::os::clock::MonoTime;
 use crate::core::platform::values::PagesAccess;
 use crate::core::sync::Mutex;
+use crate::{counted, first_time};
 
 use super::RtPlatform;
 use super::buffer::RtBuffer;
-use super::device::RtDevice;
 use super::heap::RtHeap;
+use super::tiled::Tiled;
 
 /// The code whose count is the bytes the CPU changed in copied pages whose GPU writes reach them
 /// that commits wrote into their copies ([`copy_in`]).
@@ -307,54 +322,12 @@ pub const NS_CODES: [&str; KINDS] = [
     "rt-copied-unchanging-sync-ns",
 ];
 
-/// The codes whose counts are the commits that sync a copy of read-only pages ("Writes dropped"),
-/// by the guest's why the pages are not unchanging (the index,
-/// `crate::core::platform::values::pages_why`).
-pub const WHY_COMMITS_CODES: [&str; WHYS] = [
-    "rt-copied-read-only-why-0-commits",
-    "rt-copied-read-only-why-1-commits",
-    "rt-copied-read-only-why-2-commits",
-    "rt-copied-read-only-why-3-commits",
-    "rt-copied-read-only-why-4-commits",
-    "rt-copied-read-only-why-5-commits",
-    "rt-copied-read-only-why-6-commits",
-    "rt-copied-read-only-why-7-commits",
-    "rt-copied-read-only-why-8-commits",
-    "rt-copied-read-only-why-9-commits",
-    "rt-copied-read-only-why-10-commits",
-    "rt-copied-read-only-why-11-commits",
-    "rt-copied-read-only-why-12-commits",
-    "rt-copied-read-only-why-13-commits",
-    "rt-copied-read-only-why-14-commits",
-    "rt-copied-read-only-why-15-commits",
-];
-
-/// The codes whose counts are the bytes of copies of read-only pages the commits wrote, by the
-/// guest's why ([`WHY_COMMITS_CODES`]).
-pub const WHY_BYTES_CODES: [&str; WHYS] = [
-    "rt-copied-read-only-why-0-bytes",
-    "rt-copied-read-only-why-1-bytes",
-    "rt-copied-read-only-why-2-bytes",
-    "rt-copied-read-only-why-3-bytes",
-    "rt-copied-read-only-why-4-bytes",
-    "rt-copied-read-only-why-5-bytes",
-    "rt-copied-read-only-why-6-bytes",
-    "rt-copied-read-only-why-7-bytes",
-    "rt-copied-read-only-why-8-bytes",
-    "rt-copied-read-only-why-9-bytes",
-    "rt-copied-read-only-why-10-bytes",
-    "rt-copied-read-only-why-11-bytes",
-    "rt-copied-read-only-why-12-bytes",
-    "rt-copied-read-only-why-13-bytes",
-    "rt-copied-read-only-why-14-bytes",
-    "rt-copied-read-only-why-15-bytes",
-];
+/// The code whose count is the uses of a tiled texture over a copy that synced none of its bytes,
+/// as the texture owed no take ([`TiledOver`]), each once a command buffer.
+pub const TILED_KEPT_CODE: &str = "rt-copied-tiled-uses-kept";
 
 /// The kinds of copies ([`Kind`], [`kind_at`]).
 const KINDS: usize = 3;
-
-/// The guest's whys a copy is counted by ([`WHY_COMMITS_CODES`]): the four bits that carry one.
-const WHYS: usize = 16;
 
 /// The code whose count is the KiB of the copies made of unchanging pages whose process maps them
 /// with no write in their maximum protection ([`import`], [`Kind::Unchanging`]).
@@ -402,13 +375,11 @@ pub const DECLARING_COMMITS_CODE: &str = "rt-copied-escaped-declaring-commits";
 
 /// The counters of the codes the commits and the completions count at each sync, with no lock
 /// (`crate::answer::Counter`): [`COMMITS_CODES`], [`BYTES_CODES`], [`NS_CODES`],
-/// [`WHY_COMMITS_CODES`], [`WHY_BYTES_CODES`], [`IN_BYTES_CODE`], [`BACK_BYTES_CODE`],
-/// [`SYNC_NS_CODE`], [`MERGE_NS_CODE`], [`DECLARATIONS_CODE`] and [`DECLARING_COMMITS_CODE`].
+/// [`IN_BYTES_CODE`], [`BACK_BYTES_CODE`], [`SYNC_NS_CODE`], [`MERGE_NS_CODE`],
+/// [`DECLARATIONS_CODE`] and [`DECLARING_COMMITS_CODE`].
 static COMMITS: [Counter; KINDS] = Counter::each(COMMITS_CODES);
 static BYTES: [Counter; KINDS] = Counter::each(BYTES_CODES);
 static NS: [Counter; KINDS] = Counter::each(NS_CODES);
-static WHY_COMMITS: [Counter; WHYS] = Counter::each(WHY_COMMITS_CODES);
-static WHY_BYTES: [Counter; WHYS] = Counter::each(WHY_BYTES_CODES);
 static IN_BYTES: Counter = Counter::new(IN_BYTES_CODE);
 static BACK_BYTES: Counter = Counter::new(BACK_BYTES_CODE);
 static SYNC_NS: Counter = Counter::new(SYNC_NS_CODE);
@@ -418,157 +389,6 @@ static DECLARING_COMMITS: Counter = Counter::new(DECLARING_COMMITS_CODE);
 
 /// The bytes a sync compares at a time.
 pub(super) const CHUNK: usize = 4096;
-
-const LARGE_DROPS_BYTES: usize = 16 << 20;
-
-#[derive(Clone, Default)]
-pub(super) struct CopyTiming {
-    pub(super) total_ns: u64,
-    pub(super) max_ns: u64,
-    // Bucket i ends at 2^i microseconds. The last bucket includes overflow.
-    buckets: [u64; 32],
-}
-
-impl CopyTiming {
-    pub(super) fn note(&mut self, ns: u64) {
-        self.total_ns += ns;
-        self.max_ns = self.max_ns.max(ns);
-        let us = ns.div_ceil(1000).max(1);
-        let bucket = (u64::BITS - (us - 1).leading_zeros()) as usize;
-        self.buckets[bucket.min(31)] += 1;
-    }
-
-    pub(super) fn percentile_ns(&self, rank: u64) -> u64 {
-        let mut seen = 0;
-        for (i, count) in self.buckets[..31].iter().enumerate() {
-            seen += count;
-            if seen >= rank {
-                return (1000 << i).min(self.max_ns);
-            }
-        }
-        self.max_ns
-    }
-}
-
-#[derive(Clone, Default)]
-pub(super) struct DropsStats {
-    pub(super) calls: u64,
-    pub(super) ranges: u64,
-    pub(super) fallback_calls: u64,
-    pub(super) read: u64,
-    pub(super) written: u64,
-    pub(super) parallel: u64,
-    pub(super) lock: CopyTiming,
-    pub(super) copy: CopyTiming,
-}
-
-struct LargeDrops {
-    stats: Mutex<DropsStats>,
-    #[cfg(windows)]
-    worker: Weak<CopyWorker>,
-}
-
-#[cfg(windows)]
-pub(super) struct CopyWorker(Mutex<WorkerState>);
-
-#[cfg(windows)]
-enum WorkerState {
-    Idle,
-    Running {
-        jobs: std::sync::mpsc::Sender<Arc<Copied>>,
-        done: std::sync::mpsc::Receiver<()>,
-        thread: std::thread::JoinHandle<()>,
-    },
-    Closed,
-    Disabled,
-}
-
-#[cfg(windows)]
-fn parallel_disabled(value: Option<&std::ffi::OsStr>) -> bool {
-    value == Some(std::ffi::OsStr::new("1"))
-}
-
-#[cfg(windows)]
-impl CopyWorker {
-    pub(super) fn new() -> Self {
-        let disabled =
-            parallel_disabled(std::env::var_os("REIMS_VGPU_COPIED_PARALLEL_DISABLE").as_deref());
-        Self(Mutex::new(if disabled {
-            WorkerState::Disabled
-        } else {
-            WorkerState::Idle
-        }))
-    }
-
-    // The submitter owns base and reserves this slot until both halves finish.
-    fn try_copy(&self, copied: &Arc<Copied>) -> bool {
-        let Some(mut slot) = self.0.try_lock() else {
-            return false;
-        };
-        slot.copy_locked(copied)
-    }
-
-    pub(super) fn close(&self) {
-        self.0.lock().close();
-    }
-
-    pub(super) fn resume(&self) {
-        let mut slot = self.0.lock();
-        if matches!(*slot, WorkerState::Closed) {
-            *slot = WorkerState::Idle;
-        }
-    }
-}
-
-#[cfg(windows)]
-impl WorkerState {
-    fn close(&mut self) {
-        if matches!(self, Self::Disabled) {
-            return;
-        }
-        if let Self::Running { jobs, thread, .. } = std::mem::replace(self, Self::Closed) {
-            drop(jobs);
-            // A disconnected worker may have unwound. Join before reusing either mapping.
-            let _ = thread.join();
-        }
-    }
-
-    fn copy_locked(&mut self, copied: &Arc<Copied>) -> bool {
-        if matches!(self, WorkerState::Idle) {
-            let (jobs, next) = std::sync::mpsc::channel::<Arc<Copied>>();
-            let (finished, done) = std::sync::mpsc::channel();
-            let thread = std::thread::Builder::new()
-                .name("reims-vgpu.copy".into())
-                .spawn(move || {
-                    for copied in next {
-                        copied.copy_bytes(copied.split()..copied.len);
-                        drop(copied);
-                        if finished.send(()).is_err() {
-                            break;
-                        }
-                    }
-                });
-            let Ok(thread) = thread else {
-                *self = WorkerState::Closed;
-                return false;
-            };
-            *self = WorkerState::Running { jobs, done, thread };
-        }
-        let WorkerState::Running { jobs, done, .. } = self else {
-            return false;
-        };
-        if jobs.send(Arc::clone(copied)).is_err() {
-            self.close();
-            return false;
-        }
-        copied.copy_bytes(0..copied.split());
-        if done.recv().is_err() {
-            self.close();
-            return false;
-        }
-        true
-    }
-}
 
 /// A chunk's 8-byte words.
 const WORDS: usize = CHUNK / 8;
@@ -580,7 +400,7 @@ const USAGE_READ: u64 = 1;
 const USAGE_SAMPLE: u64 = 4;
 
 /// The live copies, by their blocks (the module's docs, "Released").
-static COPIES: Mutex<BTreeMap<(usize, rt::BlockId), Entry>> = Mutex::new(BTreeMap::new());
+static COPIES: Mutex<BTreeMap<rt::BlockId, Entry>> = Mutex::new(BTreeMap::new());
 
 /// How many copies are live: none, and a commit or a buffer's `contents` asks nothing more.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -609,7 +429,7 @@ fn gauge_rose(gauge: &[AtomicU64; 2], code: &'static str, bytes: u64) {
     let kib = now.div_ceil(1024);
     let was = most.fetch_max(kib, Ordering::AcqRel);
     if kib > was {
-        crate::answer::count_kind_by(code, kib - was);
+        crate::answer::count_measure_by(code, kib - was);
     }
 }
 
@@ -675,9 +495,6 @@ struct Tally {
     /// By kind ([`kind_at`]): whether a copy of it was synced, the bytes the syncs went through,
     /// and their nanoseconds.
     kinds: [(bool, u64, u64); KINDS],
-    /// The copies of read-only pages synced, by the guest's why: whether one was, and the bytes
-    /// the syncs went through.
-    whys: [(bool, u64); WHYS],
 }
 
 impl Tally {
@@ -698,15 +515,9 @@ impl Tally {
         *synced = true;
         *all = all.saturating_add(bytes);
         *ns = ns.saturating_add(took);
-        if copied.kind == Kind::Drops
-            && let Some((used, all)) = self.whys.get_mut(usize::from(copied.why))
-        {
-            *used = true;
-            *all = all.saturating_add(bytes);
-        }
     }
 
-    /// Counts what was noted: at a commit (`commit`), one commit for each kind and why synced.
+    /// Counts what was noted: at a commit (`commit`), one commit for each kind synced.
     fn count(&self, commit: bool) {
         for (k, &(synced, bytes, ns)) in self.kinds.iter().enumerate() {
             if !synced {
@@ -719,12 +530,6 @@ impl Tally {
                 BYTES[k].count_by(bytes);
             }
             NS[k].count_by(ns);
-        }
-        for (why, &(used, bytes)) in self.whys.iter().enumerate() {
-            if used {
-                WHY_COMMITS[why].count();
-                WHY_BYTES[why].count_by(bytes);
-            }
         }
     }
 }
@@ -755,7 +560,8 @@ impl std::fmt::Display for Uncopied {
 }
 
 /// A copy of the `len` bytes of whole pages at `pages`, made on `device` (the module's docs), of
-/// `kind`: its block, the pages' first byte at its start, the GPU's writes to it dropped at each
+/// `kind`, at the GPU address `again` says where given (`super::buffer`'s docs, "An address taken
+/// again"): its block, the pages' first byte at its start, the GPU's writes to it dropped at each
 /// completion where the kind drops them ("Writes dropped", "Unchanging pages"), counted with its
 /// KiB where it does. `release` runs as the copy goes ("Released"), after it stopped syncing. The
 /// copy is held here until the caller's [`Fresh`] of the block goes, by which time an object the
@@ -766,60 +572,25 @@ impl std::fmt::Display for Uncopied {
 /// The `len` bytes at `pages` are mapped readable until `release` runs, and writable too unless
 /// the kind drops the GPU's writes.
 pub(super) unsafe fn import(
-    device: &RtDevice,
+    device: &rt::Device,
     (pages, len): (NonNull<u8>, u64),
-    kind: Kind,
+    (kind, again): (Kind, Option<ImportCapture>),
     release: NoCopyDeallocator,
 ) -> Result<rt::Block, Uncopied> {
-    // SAFETY: the caller keeps the pages mapped until release runs.
-    let copied = unsafe { import_owned(device, (pages, len), kind, release)? };
-    let block = copied.block().ok_or(Uncopied::Unmapped)?.clone();
-    let entry = Entry {
-        copy: Arc::downgrade(&copied),
-        fresh: Some(copied),
+    let block = match again {
+        None => device.take_block(rt::MemoryClass::Shared, len),
+        Some(again) => {
+            device.take_block_replayed(super::again::of(&again), &device.replay_identity())
+        }
     };
-    let mut copies = COPIES.lock();
-    let replaced = copies.insert((device.device_id, block.id), entry);
-    if replaced.is_none() {
-        LIVE.fetch_add(1, Ordering::Release);
-        live_bytes_rose(block.len);
-    }
-    drop(copies);
-    drop(replaced);
-    Ok(block)
-}
-
-// Same mapping contract as import. The caller owns this exact mapping on return.
-unsafe fn import_owned(
-    device: &RtDevice,
-    (pages, len): (NonNull<u8>, u64),
-    kind: Kind,
-    release: NoCopyDeallocator,
-) -> Result<Arc<Copied>, Uncopied> {
-    let block =
-        (device.rt().take_local_block(rt::MemoryClass::Shared, len)).map_err(Uncopied::Rt)?;
+    let block = block.map_err(Uncopied::Rt)?;
     let copy = block.contents.ok_or(Uncopied::Unmapped)?;
-    let id = block.id;
-    let cap = block.len.to_usize();
+    let (id, taken, cap) = (block.id, block.clone(), block.len.to_usize());
     // SAFETY: the caller's; the block's `cap` bytes from `copy` are rt's mapping of it, 64 KiB
     // aligned and taken for the copy alone, mapped while a handle of it lives, which the copy
     // holds.
-    let copied = unsafe {
-        Copied::new(
-            pages,
-            len.to_usize(),
-            kind,
-            (copy, cap, Some((device.device_id, block))),
-        )
-    };
-    let mut copied = copied.ok_or(Uncopied::NoMemory)?;
-    if kind == Kind::Drops {
-        #[cfg(windows)]
-        if let Some(large) = &mut copied.large {
-            large.worker = Arc::downgrade(&device.copy_worker);
-        }
-        copied.why = crate::core::platform::values::pages_why();
-    }
+    let copied = unsafe { Copied::new(pages, len.to_usize(), kind, (copy, cap, Some(block))) };
+    let copied = copied.ok_or(Uncopied::NoMemory)?;
     let code = match kind {
         Kind::Merges => None,
         Kind::Drops => Some(READ_ONLY_KIB_CODE),
@@ -831,32 +602,19 @@ unsafe fn import_owned(
         } => Some(UNCHANGING_COW_KIB_CODE),
     };
     if let Some(code) = code {
-        crate::answer::count_kind_by(code, len.div_ceil(1024));
+        crate::answer::count_measure_by(code, len.div_ceil(1024));
     }
     *copied.release.lock() = Some(release);
     let copied = Arc::new(copied);
-    if copied.large.is_some() {
-        LARGE_COPIES
-            .lock()
-            .insert((device.device_id, id), Arc::downgrade(&copied));
-    }
-    Ok(copied)
-}
-
-static LARGE_COPIES: Mutex<BTreeMap<(usize, rt::BlockId), Weak<Copied>>> =
-    Mutex::new(BTreeMap::new());
-
-pub(super) fn large_drops_stats() -> Vec<(usize, rt::BlockId, DropsStats)> {
-    let live: Vec<_> = LARGE_COPIES
-        .lock()
-        .iter()
-        .filter_map(|(&key, copy)| Some((key, copy.upgrade()?)))
-        .collect();
-    live.into_iter()
-        .filter_map(|((device, id), copied)| {
-            Some((device, id, copied.large.as_ref()?.stats.lock().clone()))
-        })
-        .collect()
+    let entry = Entry {
+        copy: Arc::downgrade(&copied),
+        fresh: Some(copied),
+    };
+    let replaced = COPIES.lock().insert(id, entry);
+    drop(replaced);
+    LIVE.fetch_add(1, Ordering::Release);
+    live_bytes_rose(taken.len);
+    Ok(taken)
 }
 
 /// Whether a copy is live.
@@ -865,36 +623,98 @@ pub(super) fn any() -> bool {
 }
 
 /// Whether the block `id` is a live copy whose GPU writes are dropped ("Writes dropped").
-pub(super) fn drops(device: usize, id: rt::BlockId) -> bool {
-    of(device, id).is_some_and(|copied| copied.kind.drops())
+pub(super) fn drops(id: rt::BlockId) -> bool {
+    of(id).is_some_and(|copied| copied.kind.drops())
 }
 
 /// The live copy whose block is `id`, for an object made over it to hold ("Synced for the command
 /// buffers that use it"); `None` where the block is no live copy.
-pub(super) fn of(device: usize, id: rt::BlockId) -> Option<Arc<Copied>> {
+pub(super) fn of(id: rt::BlockId) -> Option<Arc<Copied>> {
     if !any() {
         return None;
     }
     let copies = COPIES.lock();
-    copies
-        .get(&(device, id))
-        .and_then(|entry| entry.copy.upgrade())
+    copies.get(&id).and_then(|entry| entry.copy.upgrade())
 }
 
 /// [`import`]'s hold of the copy just made in the block it names, which it lets go of as it
 /// drops: the make that asked for the copy holds it by then where it made an object over it, and
 /// else the copy goes with it ("Released").
-pub(super) struct Fresh(pub(super) usize, pub(super) rt::BlockId);
+pub(super) struct Fresh(pub(super) rt::BlockId);
 
 impl Drop for Fresh {
     fn drop(&mut self) {
         if !any() {
             return;
         }
-        let fresh = (COPIES.lock().get_mut(&(self.0, self.1))).and_then(|entry| entry.fresh.take());
+        let fresh = (COPIES.lock().get_mut(&self.0)).and_then(|entry| entry.fresh.take());
         drop(fresh);
     }
 }
+
+/// A tiled texture over a copy, shared by its views: whether its next use takes the bytes it lies
+/// over (the module's docs, "For a tiled texture, at its takes alone").
+pub(super) struct TiledOver {
+    /// Whose take it is.
+    take: Take,
+    /// How many times its next use was to take the bytes: its make, and each call since that asks
+    /// for a take ([`Self::asked`]).
+    asked: AtomicU64,
+    /// What `asked` was as rt last answered that it owed no take: rt is asked no more until the
+    /// next.
+    settled: AtomicU64,
+}
+
+/// Whose take a tiled texture's is.
+enum Take {
+    /// rt's, of its tiled form.
+    Rt(rt::Texture),
+    /// The platform's own (`super::tiled`).
+    Own(Arc<Tiled>),
+}
+
+impl TiledOver {
+    /// Of rt's tiled `texture`, or of one the platform takes itself as `own` says.
+    pub(super) fn new(texture: &rt::Texture, own: Option<&Arc<Tiled>>) -> Arc<TiledOver> {
+        Arc::new(TiledOver {
+            take: match own {
+                Some(own) => Take::Own(Arc::clone(own)),
+                None => Take::Rt(texture.clone()),
+            },
+            asked: AtomicU64::new(1),
+            settled: AtomicU64::new(0),
+        })
+    }
+
+    /// rt was asked, before the call, to have its next use take the bytes again.
+    pub(super) fn asked(&self) {
+        self.asked.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Whether it still owes a take, which the next command buffer of the device's queue order
+    /// that uses it makes: rt's take clears it as that command buffer is submitted, after its
+    /// commit synced the bytes. Where rt cannot answer, it does.
+    fn owes(&self) -> bool {
+        let texture = match &self.take {
+            Take::Own(tiled) => return tiled.is_stale(),
+            Take::Rt(texture) => texture,
+        };
+        // Read before rt's answer: a call that asks for a take meanwhile is counted past it.
+        let asked = self.asked.load(Ordering::Acquire);
+        if self.settled.load(Ordering::Acquire) == asked {
+            return false;
+        }
+        let owes = !matches!(texture.contents_info(), Ok(Some(_)));
+        if !owes {
+            self.settled.store(asked, Ordering::Release);
+        }
+        owes
+    }
+}
+
+/// Where a texture's bytes lie in its copy ([`texture_span`]): its buffer's offset in the copy's
+/// block, and the buffer's bytes from there.
+type Span = (u64, Range<u64>);
 
 /// A copy a command buffer uses, and the bytes of it its uses can read and can write ([`Used`]),
 /// as ranges of the copy's bytes from its first, which is its block's.
@@ -905,8 +725,6 @@ pub(super) struct CopyUse {
     /// The bytes its uses can read: the ranges they reach, or every byte for a use that reaches
     /// every byte ("By the bytes each use reaches").
     reads: Ranges,
-    // Keep tracking blit ranges even after a whole read so overflow stays visible.
-    whole_read: bool,
     /// The bytes its uses can write: the ranges they reach, or every byte for a use that can
     /// write it and reaches every byte; none where its uses can only read it. Kept intact for
     /// `copy_in` even if [`refine_writes`] clears `writes_live`.
@@ -918,55 +736,71 @@ pub(super) struct CopyUse {
     /// noted, each once: the ranges each holds pending join `reads` at the commit
     /// ([`take_named`]; the module's docs, "Named to a device copy").
     named: Vec<Arc<Pending>>,
+    /// The tiled textures over it that its uses only read, each once, and the bytes each takes
+    /// ([`texture_span`]), which join `reads` at the commit where it owes a take ([`Used::take`]).
+    tiled: Vec<(Arc<TiledOver>, Option<Span>)>,
 }
 
 impl CopyUse {
+    /// Whether its uses reach no byte, name no buffer with a device copy and read no tiled
+    /// texture.
+    fn is_empty(&self) -> bool {
+        self.reads.is_empty()
+            && self.writes.is_empty()
+            && self.named.is_empty()
+            && self.tiled.is_empty()
+    }
+
+    /// The bytes of the copy that `bytes` from `offset` are, clamped to its length.
+    fn within(copied: &Copied, offset: u64, bytes: &Range<u64>) -> Range<usize> {
+        let at = |byte: u64| {
+            offset
+                .saturating_add(byte)
+                .min(copied.len.to_u64())
+                .to_usize()
+        };
+        at(bytes.start)..at(bytes.end)
+    }
+
+    /// Joins the bytes of each tiled texture that owes a take to those it reads, and counts the
+    /// others ([`TILED_KEPT_CODE`]).
+    fn take_tiled(&mut self) {
+        for (texture, span) in std::mem::take(&mut self.tiled) {
+            if !texture.owes() {
+                crate::answer::count_measure(TILED_KEPT_CODE);
+                continue;
+            }
+            match span {
+                Some((offset, bytes)) => {
+                    let bytes = Self::within(&self.copied, offset, &bytes);
+                    if !bytes.is_empty() {
+                        self.reads.add(bytes);
+                    }
+                }
+                None => self.reads = Ranges::All,
+            }
+        }
+    }
+
     /// Whether this command buffer's GPU work can still write the copy after [`refine_writes`].
     fn is_written(&self) -> bool {
         self.writes_live && !self.writes.is_empty()
     }
-
-    fn read_ranges(&self) -> &Ranges {
-        if self.whole_read && self.reads != Ranges::Fallback {
-            &Ranges::All
-        } else {
-            &self.reads
-        }
-    }
-
-    fn copy_in_span(&self) -> &Ranges {
-        let reads = self.read_ranges();
-        if self.writes_live || self.writes.is_empty() {
-            return reads;
-        }
-        if *reads == Ranges::Fallback || self.writes == Ranges::Fallback {
-            &Ranges::Fallback
-        } else if *reads == Ranges::All || self.writes == Ranges::All {
-            &Ranges::All
-        } else if reads.is_empty() {
-            &self.writes
-        } else {
-            reads
-        }
-    }
 }
 
-/// The most byte ranges of a copy a command buffer's uses keep apart ([`Ranges`]): a range apart
-/// from that many takes every byte of the copy, so a sync goes through at most as many runs of
-/// chunks, plus one for the other side's.
+/// The most disjoint runs of chunks a command buffer keeps for each of a copy's reads
+/// and writes ([`Ranges`]). One more on either side takes the whole copy on that side.
 const MAX_RANGES: usize = 16;
 
 /// The bytes of a copy a command buffer's uses reach, for reading or for writing ([`CopyUse`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ranges {
-    /// These ranges of the copy's bytes, by start, no two overlapping or touching, at most
-    /// [`MAX_RANGES`] of them; none where no use reaches it so.
+    /// Byte spans in the copy, by start, separated by at least one untouched chunk.
+    /// A span may include padding within its chunks.
     Known(Vec<Range<usize>>),
     /// Every byte of the copy: a use that names no range (the module's docs, "Synced for the
-    /// command buffers that use it").
+    /// command buffers that use it"), or a range apart from [`MAX_RANGES`] others.
     All,
-    /// Refresh every byte because the exact blit footprint was lost.
-    Fallback,
 }
 
 impl Ranges {
@@ -978,34 +812,18 @@ impl Ranges {
         matches!(self, Self::Known(ranges) if ranges.is_empty())
     }
 
-    fn count(&self) -> u64 {
-        match self {
-            Self::All => 1,
-            Self::Fallback => 0,
-            Self::Known(ranges) => ranges.len().to_u64(),
-        }
-    }
-
-    #[cfg(windows)]
-    fn whole(&self, len: usize) -> bool {
-        match self {
-            Self::All => true,
-            Self::Fallback => false,
-            Self::Known(ranges) => {
-                matches!(ranges.as_slice(), [range] if range.start == 0 && range.end == len)
-            }
-        }
-    }
-
-    /// Adds `bytes`, joined with each range it overlaps or touches; every byte, where it lies
-    /// apart from [`MAX_RANGES`] ranges already.
+    /// Adds a nonempty range. Syncs visit whole chunks, so two ranges cost one slot
+    /// unless a whole untouched chunk lies between them. Keep the byte offsets for
+    /// the ranges a refused commit gives back to a Managed buffer ([`Taken::give_back`]).
     fn add(&mut self, bytes: Range<usize>) {
         let Self::Known(ranges) = self else { return };
-        let first = ranges.partition_point(|range| range.end < bytes.start);
-        let count = ranges[first..].partition_point(|range| range.start <= bytes.end);
+        let start = bytes.start / CHUNK;
+        let past = bytes.end.div_ceil(CHUNK);
+        let first = ranges.partition_point(|range| range.end.div_ceil(CHUNK) < start);
+        let count = ranges[first..].partition_point(|range| range.start / CHUNK <= past);
         if count == 0 {
             if ranges.len() == MAX_RANGES {
-                *self = Self::Fallback;
+                *self = Self::All;
             } else {
                 ranges.insert(first, bytes);
             }
@@ -1056,6 +874,11 @@ impl Ranges {
 pub struct Used(Arc<Mutex<Vec<CopyUse>>>);
 
 impl Used {
+    /// Whether the command buffer uses no copy.
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.lock().is_empty()
+    }
+
     /// The command buffer uses `copied`, where it is a copy (an object over none holds `None`), in
     /// a use that can write it where `writes`.
     pub(super) fn add(&self, copied: Option<&Arc<Copied>>, writes: bool) {
@@ -1063,38 +886,15 @@ impl Used {
             return;
         };
         self.note(copied, |u| {
-            u.whole_read = true;
+            u.reads = Ranges::All;
             if writes {
                 u.writes = Ranges::All;
             }
         });
     }
 
-    /// Even with an unknown row footprint, a blit cannot reach past its buffer.
-    pub(super) fn buffer_blit_fallback(&self, buffer: &RtBuffer, writes: bool) {
-        let Some(copied) = buffer.copied() else {
-            return;
-        };
-        if buffer.rt().offset() == 0 && buffer.byte_length() == copied.len.to_u64() {
-            self.unknown_blit(copied, writes);
-        } else if writes {
-            self.buffer(buffer);
-        } else {
-            self.buffer_read(buffer);
-        }
-    }
-
-    fn unknown_blit(&self, copied: &Arc<Copied>, writes: bool) {
-        self.note(copied, |u| {
-            u.reads = Ranges::Fallback;
-            if writes {
-                u.writes = Ranges::Fallback;
-            }
-        });
-    }
-
     /// Notes `note` of the command buffer's use of `copied`, its first or one more; a first that
-    /// reaches no byte and names no buffer with a device copy is not kept.
+    /// reaches no byte, names no buffer with a device copy and reads no tiled texture is not kept.
     fn note(&self, copied: &Arc<Copied>, note: impl FnOnce(&mut CopyUse)) {
         let mut used = self.0.lock();
         match used.iter_mut().find(|u| Arc::ptr_eq(&u.copied, copied)) {
@@ -1103,17 +903,13 @@ impl Used {
                 let mut use_ = CopyUse {
                     copied: Arc::clone(copied),
                     reads: Ranges::EMPTY,
-                    whole_read: false,
                     writes: Ranges::EMPTY,
                     writes_live: true,
                     named: Vec::new(),
+                    tiled: Vec::new(),
                 };
                 note(&mut use_);
-                if use_.whole_read
-                    || !use_.reads.is_empty()
-                    || !use_.writes.is_empty()
-                    || !use_.named.is_empty()
-                {
+                if !use_.is_empty() {
                     used.push(use_);
                 }
             }
@@ -1165,16 +961,10 @@ impl Used {
         self.note(copied, |u| {
             let used = if writes { &mut u.writes } else { &mut u.reads };
             for bytes in ranges {
-                if !matches!(used, Ranges::Known(_)) {
+                if *used == Ranges::All {
                     break;
                 }
-                let at = |byte: u64| {
-                    offset
-                        .saturating_add(byte)
-                        .min(copied.len.to_u64())
-                        .to_usize()
-                };
-                let bytes = at(bytes.start)..at(bytes.end);
+                let bytes = CopyUse::within(copied, offset, &bytes);
                 if !bytes.is_empty() {
                     used.add(bytes);
                 }
@@ -1184,7 +974,7 @@ impl Used {
 
     /// The command buffer reads, or writes where `writes`, the bytes `span` names of `copied`,
     /// its range from its offset ([`Self::add_ranges`]); every byte where `span` is `None`.
-    fn add_span(&self, copied: &Arc<Copied>, writes: bool, span: Option<(u64, Range<u64>)>) {
+    fn add_span(&self, copied: &Arc<Copied>, writes: bool, span: Option<Span>) {
         match span {
             Some((offset, range)) => {
                 self.add_ranges(copied, writes, offset, std::iter::once(range));
@@ -1231,17 +1021,10 @@ impl Used {
     /// offset in the copy's block; every byte of the copy where it lies over no buffer (a heap's
     /// texture) or over one that went. Over a Managed buffer with a device copy, whose work reads
     /// and writes the device copy, the ranges named to the buffer and not yet taken alone (the
-    /// module's docs, "Named to a device copy").
+    /// module's docs, "Named to a device copy"). Of a tiled texture it does not write, those bytes
+    /// at the commit where it owes a take then (the module's docs, "For a tiled texture, at its
+    /// takes alone").
     pub(super) fn texture(&self, texture: &super::texture::RtTexture, writes: bool) {
-        self.texture_use(texture, writes, false);
-    }
-
-    pub(super) fn texture_use(
-        &self,
-        texture: &super::texture::RtTexture,
-        writes: bool,
-        blit_read: bool,
-    ) {
         let Some(copied) = texture.copied() else {
             return;
         };
@@ -1250,7 +1033,15 @@ impl Used {
             self.note_named(copied, pending);
             return;
         }
-        self.texture_bytes(copied, texture, writes, blit_read);
+        if let Some(tiled) = texture.tiled_over().filter(|_| !writes) {
+            self.note(copied, |u| {
+                if !u.tiled.iter().any(|(noted, _)| Arc::ptr_eq(noted, tiled)) {
+                    u.tiled.push((Arc::clone(tiled), Self::span_of(texture)));
+                }
+            });
+            return;
+        }
+        self.texture_bytes(copied, texture, writes);
     }
 
     /// The command buffer synchronizes `texture` (`synchronizeResource:`,
@@ -1266,7 +1057,7 @@ impl Used {
         if let Some(pending) = over.as_ref().and_then(|buffer| buffer.pending()) {
             self.note_named(copied, pending);
         }
-        self.texture_bytes(copied, texture, true, false);
+        self.texture_bytes(copied, texture, true);
     }
 
     /// The bytes of `copied` that `texture`, which lies over it, lies over ([`texture_span`]),
@@ -1276,18 +1067,17 @@ impl Used {
         copied: &Arc<Copied>,
         texture: &super::texture::RtTexture,
         writes: bool,
-        blit_read: bool,
     ) {
+        self.add_span(copied, writes, Self::span_of(texture));
+    }
+
+    /// The bytes of its copy `texture` lies over ([`texture_span`]).
+    fn span_of(texture: &super::texture::RtTexture) -> Option<Span> {
         let over = texture.over().and_then(|(buffer, bytes)| {
             let buffer = buffer.upgrade()?;
             Some((buffer.rt().offset(), buffer.byte_length(), bytes))
         });
-        let span = texture_span(over, texture.is_two_plane());
-        if blit_read && span.is_none() {
-            self.unknown_blit(copied, false);
-        } else {
-            self.add_span(copied, writes, span);
-        }
+        texture_span(over, texture.is_two_plane())
     }
 
     /// The command buffer uses `heap`, whose resources its work can write: its copy, where it lies
@@ -1327,9 +1117,15 @@ impl Used {
         escaped
     }
 
-    /// The copies used, taken: none is used since.
+    /// The copies used, taken as the command buffer commits: none is used since. One whose uses
+    /// all read tiled textures that owe no take is not among them.
     pub(super) fn take(&self) -> Vec<CopyUse> {
-        std::mem::take(&mut *self.0.lock())
+        let mut used = std::mem::take(&mut *self.0.lock());
+        used.retain_mut(|u| {
+            u.take_tiled();
+            !u.is_empty()
+        });
+        used
     }
 }
 
@@ -1404,27 +1200,17 @@ pub(super) fn writes(copies: &[CopyUse]) -> bool {
 
 /// Counts a render pass `sel` made whose attachments lie in the blocks `blocks` where one is a
 /// live copy whose GPU writes are dropped ([`STORE_OUTS_CODE`]); the process's first with a line.
-pub(super) fn store_outs(
-    device: usize,
-    sel: &'static str,
-    mut blocks: impl Iterator<Item = rt::BlockId>,
-) {
-    if !any() || !blocks.any(|id| drops(device, id)) {
+pub(super) fn store_outs(sel: &'static str, mut blocks: impl Iterator<Item = rt::BlockId>) {
+    if !any() || !blocks.any(drops) {
         return;
     }
-    crate::answer::count_kind(STORE_OUTS_CODE);
-    if !STORE_OUT_SAID.swap(true, Ordering::Relaxed) {
-        log::warn!(
-            target: super::TARGET,
-            "{sel}: a render pass stores into a texture over pages whose GPU writes are dropped; \
-             the store is dropped with them, as the 5300M and the UHD 630 drop it, where the M3 \
-             Max's GPU faults it ({STORE_OUTS_CODE}), counted from here"
-        );
-    }
+    counted!(
+        warn, STORE_OUTS_CODE, target: super::TARGET,
+        "{sel}: a render pass stores into a texture over pages whose GPU writes are dropped; \
+         the store is dropped with them, as the 5300M and the UHD 630 drop it, where the M3 \
+         Max's GPU faults it ({STORE_OUTS_CODE}), counted from here"
+    );
 }
-
-/// Whether the process logged its first render pass over a copy whose writes are dropped.
-static STORE_OUT_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Writes into each of `copies`, those a command buffer uses, the bytes the CPU changed in its
 /// pages since they last agreed, or, into a copy of pages whose GPU writes are dropped, the chunks
@@ -1462,16 +1248,15 @@ fn sync_in(copies: &[CopyUse], commit: bool) {
             continue;
         }
         // Uses of Managed buffers with a device copy alone, none of whose ranges was pending.
-        if !u.whole_read && u.reads.is_empty() && u.writes.is_empty() {
+        if u.reads.is_empty() && u.writes.is_empty() {
             continue;
         }
         let at = clock.now_mono();
         // A write needs the pre-submit CPU bytes in the base too. Otherwise merge_back
         // would see those bytes as CPU writes made during the submission.
-        let reads = u.read_ranges();
-        let chunks = reads.chunks(&u.writes, u.copied.len);
+        let chunks = u.reads.chunks(&u.writes, u.copied.len);
         let writes = u.is_written().then_some(&u.writes);
-        let copied_in = u.copied.copy_in_use(chunks, writes, u.copy_in_span());
+        let copied_in = u.copied.copy_in_use(chunks, writes);
         tally.note(&u.copied, copied_in, (&clock, at));
     }
     tally.count(commit);
@@ -1488,20 +1273,7 @@ pub(super) fn before_cpu_write(texture: &super::texture::RtTexture) {
         return;
     };
     let used = Used::default();
-    used.texture_bytes(copied, texture, true, false);
-    sync_in(&used.take(), false);
-}
-
-/// [`before_cpu_write`] of `buffer`'s bytes, before the platform writes them on the CPU through
-/// rt's mapping of its block, where it lies in a copy's: a buffer made with bytes, not no-copy,
-/// that the device placed at its pin in a copy's block (the module's docs, "Written on the CPU
-/// through rt").
-pub(super) fn before_cpu_write_of_buffer(buffer: &RtBuffer) {
-    let Some(copied) = buffer.copied() else {
-        return;
-    };
-    let used = Used::default();
-    used.buffer_whole(copied, buffer);
+    used.texture_bytes(copied, texture, true);
     sync_in(&used.take(), false);
 }
 
@@ -1515,7 +1287,6 @@ impl InFlightDrops {
             .iter()
             .filter(|u| u.is_written() && u.copied.kind == Kind::Drops)
             .map(|u| {
-                let _base = u.copied.base.lock();
                 u.copied.writers_in_flight.fetch_add(1, Ordering::AcqRel);
                 u.copied.gpu_dirty.store(true, Ordering::Release);
                 Arc::clone(&u.copied)
@@ -1528,7 +1299,6 @@ impl InFlightDrops {
 impl Drop for InFlightDrops {
     fn drop(&mut self) {
         for copied in &self.0 {
-            let _base = copied.base.lock();
             copied.gpu_dirty.store(true, Ordering::Release);
             copied.writers_in_flight.fetch_sub(1, Ordering::AcqRel);
         }
@@ -1537,11 +1307,11 @@ impl Drop for InFlightDrops {
 
 /// A Managed buffer at `offset` in `copied`'s block, of which rt keeps a device copy, named
 /// `bytes` of its own changed (`didModifyRange:`): the chunks of the pages they reach are copied in
-/// now ([`Copied::copy_in_use`]), before rt is told, as at a commit that reads them, and counted as a
+/// now ([`Copied::copy_in`]), before rt is told, as at a commit that reads them, and counted as a
 /// commit's copy in is, as no commit. rt copies the bytes named from the copy into its device copy
 /// at the first commit of a command buffer that names the buffer, which syncs them again as they
 /// are pending ([`Pending`]; the module's docs, "Named to a device copy").
-pub(super) fn modified(copied: &Arc<Copied>, offset: u64, bytes: Range<u64>) {
+pub(super) fn modified(copied: &Copied, offset: u64, bytes: Range<u64>) {
     let at = |byte: u64| {
         offset
             .saturating_add(byte)
@@ -1557,7 +1327,7 @@ pub(super) fn modified(copied: &Arc<Copied>, offset: u64, bytes: Range<u64>) {
     let clock = crate::os::OsClock::new();
     let began = clock.now_mono();
     let mut tally = Tally::default();
-    let copied_in = copied.copy_in_use(named.chunks(&Ranges::EMPTY, copied.len), None, &named);
+    let copied_in = copied.copy_in(named.chunks(&Ranges::EMPTY, copied.len));
     tally.note(copied, copied_in, (&clock, began));
     tally.count(false);
     synced(&IN_BYTES, tally.written, &clock, began);
@@ -1568,7 +1338,7 @@ pub(super) fn modified(copied: &Arc<Copied>, offset: u64, bytes: Range<u64>) {
 /// before rt hears of the buffer, as at a name ([`modified`]), since rt fills its device copy with
 /// them from the copy at the next commit of any command buffer, which need not use it (the
 /// module's docs, "Named to a device copy").
-pub(super) fn made(copied: &Arc<Copied>, offset: u64, length: u64) {
+pub(super) fn made(copied: &Copied, offset: u64, length: u64) {
     modified(copied, offset, 0..length);
 }
 
@@ -1670,8 +1440,8 @@ pub(super) fn take_named(copies: &mut [CopyUse]) -> Taken {
     Taken(taken)
 }
 
-/// The completed handler, to run first of a command buffer's, that writes back into the pages
-/// of each of `copies`, those it uses, that a use of it can write the bytes the GPU changed in
+/// The merge, to run first of a command buffer's completed handlers, that writes back into the
+/// pages of each of `copies`, those it uses, that a use of it can write the bytes the GPU changed in
 /// the copy, or writes the whole of one of unchanging pages again from them (the module's docs),
 /// and that holds every one of `copies` until it ran ("Released"); `None` where it uses none.
 /// Where `flights`, its device's, has seen a reset begin or end since `resets`, the count as the
@@ -1680,13 +1450,13 @@ pub(super) fn merging(
     copies: &[CopyUse],
     flights: Arc<super::fault::Flights>,
     resets: u64,
-) -> Option<impl FnOnce(&rt::CommandBuffer) + Send + 'static> {
+) -> Option<impl FnOnce() + Send + 'static> {
     if copies.is_empty() {
         return None;
     }
     let tracked = InFlightDrops::new(copies);
     let copies = copies.to_vec();
-    Some(move |_: &rt::CommandBuffer| {
+    Some(move || {
         merge_back(&copies, flights.resets() != resets);
         drop(tracked);
     })
@@ -1728,7 +1498,7 @@ fn merge_back(copies: &[CopyUse], reset: bool) {
     synced(&BACK_BYTES, tally.written, &clock, began);
     if skipped > 0 {
         crate::answer::count_kind_by(SKIPPED_AT_RESET_CODE, skipped);
-        if !SKIPPED_AT_RESET_SAID.swap(true, Ordering::Relaxed) {
+        if first_time!() {
             log::info!(
                 target: super::TARGET,
                 "a command buffer made before the device's reset completed after it: the GPU's \
@@ -1738,9 +1508,6 @@ fn merge_back(copies: &[CopyUse], reset: bool) {
         }
     }
 }
-
-/// Whether the process logged its first copy left unmerged after a reset ([`merge_back`]).
-static SKIPPED_AT_RESET_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Counts a sync's `written` bytes by `counter`, and its time since `began` on `clock`.
 fn synced(counter: &'static Counter, written: u64, clock: &crate::os::OsClock, began: MonoTime) {
@@ -1848,7 +1615,6 @@ use base::Base;
 
 /// A copy of pages and its base (the module's docs).
 pub struct Copied {
-    large: Option<Box<LargeDrops>>,
     /// The pages' first byte.
     home: NonNull<u8>,
     /// The copy's first byte.
@@ -1858,15 +1624,11 @@ pub struct Copied {
     base: Mutex<Base>,
     /// What it does with the GPU's writes and the CPU's ([`Kind`]).
     kind: Kind,
-    /// The guest's why the pages of a copy of read-only pages that may change are not unchanging,
-    /// as its import was made (`crate::core::platform::values::pages_why`), which it is counted
-    /// by; 0 for any other.
-    why: u8,
     /// The bytes of the pages it copies.
     len: usize,
     /// The copy's memory, rt's Shared block taken for it alone ([`import`]), whose handle keeps
     /// it until the copy goes; `None` in the tests, whose memory is their own.
-    block: Option<(usize, rt::Block)>,
+    block: Option<rt::Block>,
     /// What runs as the copy goes, after it stopped syncing ([`import`]'s `release`).
     release: Mutex<Option<NoCopyDeallocator>>,
     /// For [`Kind::Drops`]: whether a command buffer whose uses can write the copy was committed
@@ -1888,11 +1650,10 @@ impl Drop for Copied {
     /// No longer live, then its release (the module's docs, "Released"); its block goes back to
     /// rt after, with its handle. No sync runs: each holds the copy.
     fn drop(&mut self) {
-        if let Some((device, block)) = &self.block {
-            let key = (*device, block.id);
+        if let Some(block) = &self.block {
             let mut copies = COPIES.lock();
-            let ours = (copies.get(&key)).is_some_and(|e| std::ptr::eq(e.copy.as_ptr(), self));
-            let gone = ours.then(|| copies.remove(&key)).flatten();
+            let ours = (copies.get(&block.id)).is_some_and(|e| std::ptr::eq(e.copy.as_ptr(), self));
+            let gone = ours.then(|| copies.remove(&block.id)).flatten();
             drop(copies);
             if gone.is_some() {
                 LIVE.fetch_sub(1, Ordering::Release);
@@ -1900,10 +1661,6 @@ impl Drop for Copied {
                 let made = self.base.get_mut().made();
                 BASE_BYTES[0].fetch_sub((made * CHUNK).to_u64(), Ordering::AcqRel);
             }
-        }
-        if let (Some(large), Some((device, block))) = (&mut self.large, &self.block) {
-            LARGE_COPIES.lock().remove(&(*device, block.id));
-            super::diag::large_drops_released(*device, block.id, large.stats.get_mut());
         }
         let release = self.release.lock().take();
         if let Some(release) = release {
@@ -1915,7 +1672,7 @@ impl Drop for Copied {
 impl Copied {
     /// The block of rt's that holds the copy; `None` in the tests, whose memory is their own.
     pub(super) fn block(&self) -> Option<&rt::Block> {
-        self.block.as_ref().map(|(_, block)| block)
+        self.block.as_ref()
     }
 
     /// The bytes its base holds, its chunks' ([`BASE_MOST_KIB_CODE`]).
@@ -1939,7 +1696,7 @@ impl Copied {
         home: NonNull<u8>,
         len: usize,
         kind: Kind,
-        (copy, cap, block): (NonNull<u8>, usize, Option<(usize, rt::Block)>),
+        (copy, cap, block): (NonNull<u8>, usize, Option<rt::Block>),
     ) -> Option<Copied> {
         if len == 0 || !len.is_multiple_of(CHUNK) || len > cap {
             return None;
@@ -1956,18 +1713,10 @@ impl Copied {
             copy.as_ptr().add(len).write_bytes(0, cap - len);
         }
         Some(Copied {
-            large: (kind == Kind::Drops && len >= LARGE_DROPS_BYTES).then(|| {
-                Box::new(LargeDrops {
-                    stats: Mutex::default(),
-                    #[cfg(windows)]
-                    worker: Weak::new(),
-                })
-            }),
             home,
             copy,
             base: Mutex::new(base),
             kind,
-            why: 0,
             len,
             block,
             release: Mutex::new(None),
@@ -1986,14 +1735,13 @@ impl Copied {
     /// chunks, or the whole of the pages where a use can write it ([`Self::copy_drops`]); nothing
     /// into one of unchanging pages ("Unchanging pages").
     fn copy_in_use(
-        self: &Arc<Self>,
+        &self,
         chunks: impl Iterator<Item = Range<usize>>,
         writes: Option<&Ranges>,
-        reads: &Ranges,
     ) -> (u64, u64) {
         match self.kind {
             Kind::Merges => {}
-            Kind::Drops => return self.copy_drops(chunks, writes.is_some(), reads),
+            Kind::Drops => return self.copy_drops(chunks, writes.is_some()),
             Kind::Unchanging { .. } => return (0, 0),
         }
         let mut base = self.base.lock();
@@ -2061,9 +1809,8 @@ impl Copied {
     }
 
     /// Syncs a read-only use of `self` over `chunks`.
-    #[cfg(test)]
-    fn copy_in(self: &Arc<Self>, chunks: impl Iterator<Item = Range<usize>>) -> (u64, u64) {
-        self.copy_in_use(chunks, None, &Ranges::EMPTY)
+    fn copy_in(&self, chunks: impl Iterator<Item = Range<usize>>) -> (u64, u64) {
+        self.copy_in_use(chunks, None)
     }
 
     /// Writes the pages into a copy of them whose GPU writes are dropped ("Writes dropped"), for
@@ -2072,84 +1819,40 @@ impl Copied {
     /// (`writers_in_flight`), or where one was committed since the last whole write made with none
     /// in flight (`gpu_dirty`); else each chunk of `chunks` as it is, with no compare. The bytes
     /// written, twice.
-    fn copy_drops(
-        self: &Arc<Self>,
-        chunks: impl Iterator<Item = Range<usize>>,
-        writes: bool,
-        reads: &Ranges,
-    ) -> (u64, u64) {
-        let observed = self.large.as_ref().filter(|_| !writes);
-        let before = observed.map(|_| rt::host_time());
+    fn copy_drops(&self, chunks: impl Iterator<Item = Range<usize>>, writes: bool) -> (u64, u64) {
         let _held = self.base.lock();
-        let locked = observed.map(|_| rt::host_time());
         if writes {
             self.gpu_dirty.store(true, Ordering::Release);
             let len = self.copy_whole_locked();
             return (len, len);
         }
         let dirty = self.gpu_dirty.swap(false, Ordering::AcqRel);
-        let (written, parallel) = if dirty || self.writers_in_flight.load(Ordering::Acquire) > 0 {
+        if dirty || self.writers_in_flight.load(Ordering::Acquire) > 0 {
             let len = self.copy_whole_locked();
             if self.writers_in_flight.load(Ordering::Acquire) > 0 {
                 self.gpu_dirty.store(true, Ordering::Release);
             }
-            (len, false)
-        } else {
-            #[cfg(windows)]
-            let parallel = observed.is_some_and(|large| {
-                reads.whole(self.len)
-                    && large
-                        .worker
-                        .upgrade()
-                        .is_some_and(|worker| worker.try_copy(self))
-            });
-            #[cfg(not(windows))]
-            let parallel = false;
-            if parallel {
-                (self.len.to_u64(), true)
-            } else {
-                let mut written = 0;
-                for run in chunks {
-                    let at = run.start * CHUNK;
-                    let past = (run.end * CHUNK).min(self.len);
-                    if at < past {
-                        self.copy_bytes(at..past);
-                        written += (past - at).to_u64();
-                    }
-                }
-                (written, false)
+            return (len, len);
+        }
+        let mut written = 0_u64;
+        for run in chunks {
+            let (at, past) = (run.start * CHUNK, (run.end * CHUNK).min(self.len));
+            if at >= past {
+                continue;
             }
-        };
-        if let (Some(large), Some(before), Some(locked)) = (observed, before, locked) {
-            let ended = rt::host_time();
-            let mut stats = large.stats.lock();
-            stats.calls += 1;
-            stats.ranges += reads.count();
-            stats.fallback_calls += u64::from(*reads == Ranges::Fallback);
-            stats.read += written;
-            stats.written += written;
-            stats.parallel += u64::from(parallel);
-            stats.lock.note(locked.saturating_sub(before));
-            stats.copy.note(ended.saturating_sub(locked));
+            // SAFETY: the run's bytes lie in the pages, readable until the copy goes, and in the
+            // copy's first `len` bytes, its own (`new`'s contract); a raw copy, as memory others
+            // write at any time is read.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.home.as_ptr().add(at),
+                    self.copy.as_ptr().add(at),
+                    past - at,
+                );
+            }
+            written += (past - at).to_u64();
         }
         (written, written)
-    }
-
-    #[cfg(windows)]
-    fn split(&self) -> usize {
-        (self.len / 2) / CHUNK * CHUNK
-    }
-
-    fn copy_bytes(&self, bytes: Range<usize>) {
-        // SAFETY: callers hold base through completion and pass only in-bounds, disjoint runs.
-        // On the worker its Arc keeps both mappings alive. Guest memory is read by raw copy.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.home.as_ptr().add(bytes.start),
-                self.copy.as_ptr().add(bytes.start),
-                bytes.len(),
-            )
-        };
     }
 
     /// Writes into the pages the bytes of the copy that differ from the base where the pages'
@@ -2223,10 +1926,7 @@ impl Copied {
 /// the buffer where the texture is rt's texture over both planes of a surface (`two_plane`),
 /// whose bytes `over` names plane 0's of, or where it lies over none of them. `None` where it
 /// lies over no buffer that lives, whose use reaches the whole of the copy.
-fn texture_span(
-    over: Option<(u64, u64, &Range<u64>)>,
-    two_plane: bool,
-) -> Option<(u64, Range<u64>)> {
+fn texture_span(over: Option<(u64, u64, &Range<u64>)>, two_plane: bool) -> Option<Span> {
     let (buf_offset, buf_len, range) = over?;
     let span = if two_plane || range.is_empty() {
         0..buf_len
@@ -2348,6 +2048,7 @@ unsafe fn store(to: *mut u8, new: u64, was: u64, other: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answer::counted;
 
     /// `n` chunks of the process's own memory, 8-aligned.
     fn chunks(n: usize) -> Box<[u64]> {
@@ -2377,11 +2078,90 @@ mod tests {
         unsafe { Copied::new(home, len, kind, (copy, cap, None)) }
     }
 
+    /// 96 rows of 15 RGBA8 texels at a pitch of 64 take two chunks. The table
+    /// would overflow counting the rows by their bytes, syncing all 64 chunks.
+    #[test]
+    fn padded_rows_sync_only_their_chunks() -> Result<(), &'static str> {
+        let len = 64 * CHUNK;
+        let mut pages = chunks(len / CHUNK);
+        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
+        // SAFETY: the pages outlive the copy.
+        let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?);
+        let used = Used::default();
+        let rows = || (0..96_u64).map(|row| row * 64..row * 64 + 60);
+        let at = (2 * CHUNK + 32).to_u64();
+        used.add_ranges(&copied, true, at, rows());
+        let uses = used.take();
+        let sync = |u: &CopyUse| {
+            let scanned = copied
+                .copy_in_use(u.reads.chunks(&u.writes, len), Some(&u.writes))
+                .1;
+            let back = copied.merge_back(u.writes.chunks(&Ranges::EMPTY, len)).1;
+            (scanned / CHUNK.to_u64(), back / CHUNK.to_u64())
+        };
+        assert_eq!(sync(&uses[0]), (2, 2));
+
+        // A write straddling a boundary leaves a read-only chunk and an untouched
+        // one between it and the rows. Record the writes in reverse order too.
+        let end = (7 * CHUNK).to_u64();
+        used.add_ranges(&copied, true, 0, std::iter::once(end - 1..end + 1));
+        used.add_ranges(&copied, true, at, rows().rev());
+        used.add_ranges(&copied, false, (4 * CHUNK).to_u64(), std::iter::once(0..1));
+        let uses = used.take();
+        assert_eq!(sync(&uses[0]), (5, 4));
+        assert_eq!(
+            uses[0]
+                .writes
+                .chunks(&Ranges::EMPTY, len)
+                .collect::<Vec<_>>(),
+            [2..4, 6..8]
+        );
+        Ok(())
+    }
+
+    /// A refused commit puts a Managed buffer's ranges back alongside a newer
+    /// name. Keep both at the buffer's offset, with no second rounding.
+    #[test]
+    fn pending_chunks_survive_a_refused_commit() -> Result<(), &'static str> {
+        let mut pages = chunks(8);
+        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
+        // SAFETY: the pages outlive the copy.
+        let copied = Arc::new(unsafe { copy_of(home, 8 * CHUNK, Kind::Merges) }.ok_or("copy")?);
+        let pending = Arc::new(Pending::new(
+            &copied,
+            (2 * CHUNK + 32).to_u64(),
+            (5 * CHUNK).to_u64(),
+        ));
+        for i in 0..=MAX_RANGES.to_u64() {
+            pending.name(2 * i..2 * i + 1);
+        }
+        let used = Used::default();
+        used.note_named(&copied, &pending);
+        let mut uses = used.take();
+        let taken = take_named(&mut uses);
+        let at = (3 * CHUNK - 32).to_u64();
+        pending.name(at - 1..at + 1);
+        taken.give_back();
+        used.note_named(&copied, &pending);
+        let mut retry = used.take();
+        drop(take_named(&mut retry));
+        assert_eq!(
+            retry[0]
+                .reads
+                .chunks(&Ranges::EMPTY, 8 * CHUNK)
+                .collect::<Vec<_>>(),
+            [2..3, 4..6]
+        );
+        assert!(pending.take().is_empty());
+        Ok(())
+    }
+
     #[test]
     fn blit_ranges_coalesce_clamp_and_fall_back_independently() -> Result<(), &'static str> {
-        let mut pages = chunks(3);
+        let count = 2 * MAX_RANGES + 1;
+        let mut pages = chunks(count);
         let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
-        let len = 3 * CHUNK;
+        let len = count * CHUNK;
         // SAFETY: the pages outlive the copy.
         let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?);
         let used = Used::default();
@@ -2402,17 +2182,21 @@ mod tests {
                 .reads
                 .chunks(&uses[0].writes, len)
                 .collect::<Vec<_>>(),
-            [0..1, 2..3],
+            [0..1, count - 1..count],
         );
+        // With one whole untouched chunk between writes, the last one exceeds the limit.
         used.add_ranges(
             &copied,
             true,
             0,
-            (0..=MAX_RANGES.to_u64()).map(|n| 2 * n..2 * n + 1),
+            (0..=MAX_RANGES.to_u64()).map(|n| {
+                let at = 2 * n * CHUNK.to_u64();
+                at..at + 1
+            }),
         );
         used.add_ranges(&copied, false, 0, std::iter::once(2..3));
         let uses = used.take();
-        assert_eq!(uses[0].writes, Ranges::Fallback);
+        assert_eq!(uses[0].writes, Ranges::All);
         assert_eq!(
             uses[0].reads,
             Ranges::Known(std::iter::once(2..3).collect())
@@ -2432,7 +2216,7 @@ mod tests {
             used.add(Some(&copied), shader_writes);
             let uses = used.take();
             assert_eq!(uses.len(), 1);
-            assert_eq!(uses[0].read_ranges(), &Ranges::All);
+            assert_eq!(uses[0].reads, Ranges::All);
             let expected = if shader_writes {
                 Ranges::All
             } else {
@@ -2513,11 +2297,7 @@ mod tests {
             let uses = used.take();
             for (ranges, chunks) in [(&Ranges::All, len / CHUNK), (&uses[0].writes, reached)] {
                 let gone_through = |(_, bytes): (u64, u64)| bytes / CHUNK.to_u64();
-                let written = copied.copy_in_use(
-                    ranges.chunks(&Ranges::EMPTY, len),
-                    Some(ranges),
-                    &Ranges::EMPTY,
-                );
+                let written = copied.copy_in_use(ranges.chunks(&Ranges::EMPTY, len), Some(ranges));
                 let copy_in = gone_through(written);
                 let back = gone_through(copied.merge_back(ranges.chunks(&Ranges::EMPTY, len)));
                 assert_eq!((copy_in, back), (chunks.to_u64(), chunks.to_u64()));
@@ -2539,16 +2319,12 @@ mod tests {
         // SAFETY: the pages are the test's own, written below only through `home`.
         unsafe { home.as_ptr().write_bytes(0x11, len) };
         // SAFETY: the pages live until the test's end, past the copy.
-        let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.expect("a copy"));
+        let copied = unsafe { copy_of(home, len, Kind::Merges) }.expect("a copy");
         assert_eq!(bytes(copied.copy, len), vec![0x11; len]);
         // SAFETY: the copy's memory holds `TAIL` bytes past the pages'.
         let tail = bytes(unsafe { copied.copy.add(len) }, TAIL);
         assert_eq!(tail, vec![0; TAIL], "zeros past the pages' bytes");
-        let (written, _) = copied.copy_in_use(
-            std::iter::once(0..len / CHUNK),
-            Some(&Ranges::All),
-            &Ranges::EMPTY,
-        );
+        let (written, _) = copied.copy_in_use(std::iter::once(0..len / CHUNK), Some(&Ranges::All));
         assert_eq!(written, 0, "a commit whose use can write it");
         assert_eq!(copied.merge_back(std::iter::once(0..len / CHUNK)).0, 0);
 
@@ -2610,15 +2386,9 @@ mod tests {
         let mut pages = chunks(1);
         let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("the pages")?;
         // SAFETY: the pages live until the test's end, past the copy.
-        let copied = Arc::new(unsafe { copy_of(home, CHUNK, Kind::Merges) }.ok_or("a copy")?);
+        let copied = unsafe { copy_of(home, CHUNK, Kind::Merges) }.ok_or("a copy")?;
         let all = || std::iter::once(0..1);
-        assert_eq!(
-            copied
-                .copy_in_use(all(), Some(&Ranges::All), &Ranges::EMPTY)
-                .0,
-            0,
-            "a base"
-        );
+        assert_eq!(copied.copy_in_use(all(), Some(&Ranges::All)).0, 0, "a base");
         assert_eq!(copied.merge_back(all()).0, 0, "nothing to merge back");
         // The GPU writes the chunk's last byte, then its first.
         for at in [CHUNK - 1, 0] {
@@ -2644,13 +2414,6 @@ mod tests {
             (0, 0)
         );
         Ok(())
-    }
-
-    /// The count of `code` in the degradation counts' line.
-    fn counted(code: &str) -> u64 {
-        (crate::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
     }
 
     /// A completion that comes after a reset of the device begun or ended since its command
@@ -2960,7 +2723,7 @@ mod tests {
     /// use can write it writes the whole of the pages into it, which puts back every byte the GPU
     /// changed, a byte both sides changed among them, and takes the CPU's, and so does the next
     /// sync after it; a completion leaves it as it is, a use that can write it among its uses.
-    /// Each commit is counted, with the bytes it went through, by kind and by the guest's why.
+    /// Each commit is counted, with the bytes it went through, by kind.
     #[test]
     fn a_dropping_copy_takes_its_pages_whole_at_each_commit_and_never_writes_them() {
         let mut pages = chunks(2);
@@ -2969,10 +2732,9 @@ mod tests {
         // SAFETY: the pages are the test's own, written below only through `home`.
         unsafe { home.as_ptr().write_bytes(0x11, len) };
         // SAFETY: the pages live until the test's end, past the copy.
-        let mut copied = unsafe { copy_of(home, len, Kind::Drops) }.expect("a copy");
+        let copied = unsafe { copy_of(home, len, Kind::Drops) }.expect("a copy");
         assert!(copied.kind.drops());
         assert_eq!(copied.base.lock().chunks(), 0, "no base");
-        copied.why = 5;
         let copied = Arc::new(copied);
 
         // The GPU writes a word in the first chunk and a byte in the second, which the CPU also
@@ -3004,8 +2766,7 @@ mod tests {
         assert_eq!(bytes(home, len), cpu, "the pages hold only the CPU's bytes");
 
         let codes = [COMMITS_CODES[1], BYTES_CODES[1]];
-        let whys = [WHY_COMMITS_CODES[5], WHY_BYTES_CODES[5]];
-        let (counts, why_counts) = (codes.map(counted), whys.map(counted));
+        let counts = codes.map(counted);
         copy_in(&uses);
         assert_eq!(
             bytes(copied.copy, len),
@@ -3017,8 +2778,6 @@ mod tests {
             codes.map(counted),
             [counts[0] + 1, counts[1] + len.to_u64()]
         );
-        let why_now = [why_counts[0] + 1, why_counts[1] + len.to_u64()];
-        assert_eq!(whys.map(counted), why_now, "by the guest's why");
         assert_eq!(
             copied.copy_in(std::iter::once(0..len / CHUNK)).0,
             len.to_u64(),
@@ -3226,18 +2985,12 @@ mod tests {
         used.add_ranges(&copied, false, 0, [0..chunk, 2 * chunk..end]);
         let uses = used.take();
         let rest = uses[0].reads.chunks(&uses[0].writes, len);
-        assert_eq!(
-            copied.copy_drops(rest, false, &Ranges::EMPTY),
-            (3 * chunk, 3 * chunk)
-        );
+        assert_eq!(copied.copy_drops(rest, false), (3 * chunk, 3 * chunk));
         assert_eq!(bytes(copied.copy, len), vec![0x22; len], "the rest");
 
         // A read of a chunk that did not change writes it all the same, with no compare.
         let again = std::iter::once(1..2);
-        assert_eq!(
-            copied.copy_drops(again, false, &Ranges::EMPTY),
-            (chunk, chunk)
-        );
+        assert_eq!(copied.copy_drops(again, false), (chunk, chunk));
     }
 
     /// A copy whose writes are dropped is written whole, whatever a read reaches, while a command
@@ -3255,11 +3008,7 @@ mod tests {
         // SAFETY: the pages live until the test's end, past the copy.
         let copied = Arc::new(unsafe { copy_of(home, len, Kind::Drops) }.expect("a copy"));
         let (chunk, whole) = (CHUNK.to_u64(), len.to_u64());
-        assert_eq!(
-            copied.copy_drops(first(), false, &Ranges::EMPTY).0,
-            chunk,
-            "the chunk read"
-        );
+        assert_eq!(copied.copy_drops(first(), false).0, chunk, "the chunk read");
 
         // A command buffer that can write it, committed: whole at its commit and at each read
         // while it is in flight.
@@ -3269,12 +3018,12 @@ mod tests {
         let in_flight = InFlightDrops::new(&uses);
         assert_eq!(copied.writers_in_flight.load(Ordering::Acquire), 1);
         assert_eq!(
-            copied.copy_drops(first(), true, &Ranges::EMPTY).0,
+            copied.copy_drops(first(), true).0,
             whole,
             "whole at its commit"
         );
         assert_eq!(
-            copied.copy_drops(first(), false, &Ranges::EMPTY).0,
+            copied.copy_drops(first(), false).0,
             whole,
             "whole while in flight"
         );
@@ -3285,563 +3034,17 @@ mod tests {
         assert_eq!(copied.writers_in_flight.load(Ordering::Acquire), 0);
 
         // The first read after it is whole, the GPU's byte put back; the next, its chunk alone.
-        assert_eq!(
-            copied.copy_drops(first(), false, &Ranges::EMPTY).0,
-            whole,
-            "whole after it"
-        );
+        assert_eq!(copied.copy_drops(first(), false).0, whole, "whole after it");
         assert_eq!(
             bytes(copied.copy, len),
             vec![0x11; len],
             "the GPU's byte put back"
         );
         assert_eq!(
-            copied.copy_drops(first(), false, &Ranges::EMPTY).0,
+            copied.copy_drops(first(), false).0,
             chunk,
             "the chunk read alone again"
         );
-    }
-    #[test]
-    fn copy_timing_percentile_bucket_edges() {
-        let mut timing = CopyTiming::default();
-        assert_eq!(timing.percentile_ns(0), 0);
-        for ns in [0, 1, 1000, 1001, 2000, 4001] {
-            timing.note(ns);
-        }
-        assert_eq!(timing.buckets[..4], [3, 2, 0, 1]);
-        assert_eq!(timing.percentile_ns(3), 1000);
-        assert_eq!(timing.percentile_ns(4), 2000);
-        assert_eq!(timing.percentile_ns(6), 4001);
-        let overflow = (1000_u64 << 31) + 1;
-        timing.note(overflow);
-        assert_eq!(timing.buckets[31], 1);
-        assert_eq!(timing.percentile_ns(6), 8000);
-        assert_eq!(timing.percentile_ns(7), overflow);
-    }
-
-    #[cfg(windows)]
-    mod large {
-        use super::*;
-        const FRAME: usize = 3840 * 2160 * 4;
-
-        // The release owns both allocations until the last Arc (including the worker's) goes.
-        fn frame(worker: &Arc<CopyWorker>) -> Arc<Copied> {
-            let mut pages = chunks(FRAME / CHUNK);
-            for (i, word) in pages.iter_mut().enumerate() {
-                *word = i.to_u64().wrapping_mul(0x517cc1b727220a95);
-            }
-            let mut dest = chunks(FRAME / CHUNK);
-            let home = NonNull::new(pages.as_mut_ptr().cast()).unwrap();
-            let to = NonNull::new(dest.as_mut_ptr().cast()).unwrap();
-            // SAFETY: separate allocations, FRAME bytes each, both owned by release below.
-            let mut copied =
-                unsafe { Copied::new(home, FRAME, Kind::Drops, (to, FRAME, None)) }.unwrap();
-            *copied.release.get_mut() = Some(Box::new(move || drop((pages, dest))));
-            copied.large.as_mut().unwrap().worker = Arc::downgrade(worker);
-            Arc::new(copied)
-        }
-
-        fn stats(copied: &Copied) -> DropsStats {
-            copied.large.as_ref().unwrap().stats.lock().clone()
-        }
-
-        fn read(copied: &Arc<Copied>, reads: Ranges) {
-            copy_in(&[CopyUse {
-                copied: Arc::clone(copied),
-                reads,
-                whole_read: false,
-                writes: Ranges::EMPTY,
-                writes_live: true,
-                named: Vec::new(),
-            }]);
-        }
-
-        fn check_bytes(copied: &Copied) {
-            // SAFETY: the worker completed before this check, and tests only mutate between syncs.
-            let (source, target) = unsafe {
-                (
-                    std::slice::from_raw_parts(copied.home.as_ptr(), copied.len),
-                    std::slice::from_raw_parts(copied.copy.as_ptr(), copied.len),
-                )
-            };
-            assert!(
-                target == source,
-                "first differing byte: {:?}",
-                target.iter().zip(source).position(|(a, b)| a != b)
-            );
-        }
-
-        #[test]
-        fn frame_static_pixels_pages_and_full_replacement() {
-            let worker = Arc::new(CopyWorker(Mutex::new(WorkerState::Idle)));
-            let copied = frame(&worker);
-            read(&copied, Ranges::All);
-            check_bytes(&copied);
-            let split = copied.split();
-            for size in [4, CHUNK] {
-                for start in [0, split - size, split, FRAME / 2, FRAME - size] {
-                    // SAFETY: this range lies in the test's source, with no copy in flight.
-                    unsafe {
-                        copied
-                            .home
-                            .as_ptr()
-                            .add(start)
-                            .write_bytes((start / size + size) as u8, size)
-                    };
-                    read(&copied, Ranges::All);
-                    check_bytes(&copied);
-                }
-            }
-            // SAFETY: the test exclusively owns the whole source between submissions.
-            unsafe { copied.home.as_ptr().write_bytes(0xab, FRAME) };
-            let mut whole = Ranges::EMPTY;
-            whole.add(0..FRAME);
-            read(&copied, whole);
-            check_bytes(&copied);
-            let stats = stats(&copied);
-            assert_eq!((stats.calls, stats.ranges, stats.parallel), (12, 12, 12));
-            assert_eq!(
-                (stats.read, stats.written),
-                (12 * FRAME.to_u64(), 12 * FRAME.to_u64())
-            );
-            worker.close();
-        }
-
-        #[test]
-        fn partial_blits_in_flight_writer_and_first_read_after_write() {
-            let worker = Arc::new(CopyWorker(Mutex::new(WorkerState::Idle)));
-            let copied = frame(&worker);
-            // SAFETY: test-owned source, before submitting.
-            unsafe { copied.home.as_ptr().write_bytes(0xaf, FRAME) };
-            let mut local = Ranges::EMPTY;
-            local.add(0..4);
-            // Two logical ranges in the first copied page.
-            local.add(8..12);
-            local.add(FRAME - 4..FRAME);
-            read(&copied, local.clone());
-            let s = stats(&copied);
-            assert_eq!((s.ranges, s.read, s.parallel), (3, 2 * CHUNK.to_u64(), 0));
-            // SAFETY: no work in flight, read the localized copy and its untouched interior.
-            unsafe {
-                assert_eq!(
-                    std::slice::from_raw_parts(copied.copy.as_ptr(), CHUNK),
-                    &[0xaf; CHUNK]
-                );
-                assert_eq!(copied.copy.as_ptr().add(CHUNK).read(), 0);
-                assert_eq!(
-                    std::slice::from_raw_parts(copied.copy.as_ptr().add(FRAME - CHUNK), CHUNK),
-                    &[0xaf; CHUNK]
-                );
-            }
-            let mut near = Ranges::EMPTY;
-            near.add(4..FRAME - 4);
-            read(&copied, near);
-            assert_eq!(stats(&copied).parallel, 0);
-            check_bytes(&copied);
-            let used = Used::default();
-            used.add(Some(&copied), true);
-            let uses = used.take();
-            let flight = InFlightDrops::new(&uses);
-            copy_in(&uses);
-            assert_eq!(stats(&copied).calls, 2);
-            read(&copied, Ranges::All);
-            assert_eq!(stats(&copied).parallel, 0);
-            // SAFETY: simulate the GPU write before completing this writer.
-            unsafe { copied.copy.as_ptr().add(FRAME / 2).write(0) };
-            drop(flight);
-            read(&copied, local);
-            check_bytes(&copied);
-            let s = stats(&copied);
-            assert_eq!((s.calls, s.ranges, s.parallel), (4, 8, 0));
-            assert_eq!(s.written, (2 * CHUNK + 3 * FRAME).to_u64());
-            read(&copied, Ranges::All);
-            assert_eq!(stats(&copied).parallel, 1);
-            worker.close();
-        }
-
-        #[test]
-        fn disable_switch_only_accepts_one() {
-            for value in [None, Some(""), Some("0"), Some("true"), Some("1")] {
-                assert_eq!(
-                    parallel_disabled(value.map(std::ffi::OsStr::new)),
-                    value == Some("1")
-                );
-            }
-            let disabled = CopyWorker(Mutex::new(WorkerState::Disabled));
-            disabled.close();
-            disabled.resume();
-            assert!(matches!(*disabled.0.lock(), WorkerState::Disabled));
-        }
-
-        #[test]
-        fn strided_blit_overflow_and_unknown_layout_refresh_serially() {
-            let worker = Arc::new(CopyWorker(Mutex::new(WorkerState::Idle)));
-            let copied = frame(&worker);
-            let used = Used::default();
-            let desc = rt::TextureDescriptor::new(
-                rt::TextureType::Type2D,
-                rt::PixelFormat::R8Unorm,
-                256,
-                17,
-            );
-            let rows = || {
-                crate::rt_platform::blit::buffer_image_ranges(
-                    &desc,
-                    [256, 17, 1],
-                    rt::BufferLayout {
-                        offset: 0,
-                        bytes_per_row: 512,
-                        bytes_per_image: 8704,
-                    },
-                    rt::BlitOption::None,
-                )
-                .unwrap()
-            };
-            for (i, (whole_before, whole_after, unknown)) in [
-                (false, false, false),
-                (true, false, false),
-                (false, true, false),
-                (true, false, true),
-                (false, true, true),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                // SAFETY: this test owns the pages and the preceding copy has finished.
-                unsafe { copied.home.as_ptr().write_bytes(i as u8 + 1, copied.len) };
-                if whole_before {
-                    used.add(Some(&copied), false);
-                }
-                if unknown {
-                    used.unknown_blit(&copied, false);
-                } else {
-                    used.add_ranges(&copied, false, 0, rows());
-                }
-                if whole_after {
-                    used.add(Some(&copied), false);
-                }
-                copy_in(&used.take());
-                check_bytes(&copied);
-            }
-            let s = stats(&copied);
-            assert_eq!(
-                (s.calls, s.ranges, s.fallback_calls, s.parallel),
-                (5, 0, 5, 0)
-            );
-            assert_eq!(
-                (s.read, s.written),
-                (5 * FRAME.to_u64(), 5 * FRAME.to_u64())
-            );
-            used.add(Some(&copied), false);
-            used.add_ranges(&copied, false, 0, rows().take(1));
-            copy_in(&used.take());
-            assert_eq!(stats(&copied).parallel, 1);
-            worker.close();
-        }
-
-        #[test]
-        fn writer_registration_waits_for_the_readers_base_lock() {
-            use std::sync::mpsc;
-            use std::time::Duration;
-            let worker = Arc::new(CopyWorker(Mutex::new(WorkerState::Idle)));
-            let copied = frame(&worker);
-            let used = Used::default();
-            used.add(Some(&copied), true);
-            let uses = used.take();
-            std::thread::scope(|scope| {
-                let locked = copied.base.lock();
-                let (starting, started) = mpsc::channel();
-                let (registered, flight) = mpsc::channel();
-                scope.spawn(move || {
-                    starting.send(()).unwrap();
-                    registered.send(InFlightDrops::new(&uses)).unwrap();
-                });
-                started.recv().unwrap();
-                assert!(matches!(
-                    flight.recv_timeout(Duration::from_millis(50)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ));
-                assert_eq!(copied.writers_in_flight.load(Ordering::Acquire), 0);
-                assert!(!copied.gpu_dirty.load(Ordering::Acquire));
-                assert!(worker.try_copy(&copied));
-                drop(locked);
-                let writer = flight.recv_timeout(Duration::from_secs(5)).unwrap();
-                read(&copied, Ranges::All);
-                drop(writer);
-                read(&copied, Ranges::All);
-                assert_eq!(stats(&copied).parallel, 0);
-                read(&copied, Ranges::All);
-                assert_eq!(stats(&copied).parallel, 1);
-            });
-            check_bytes(&copied);
-            worker.close();
-        }
-
-        #[test]
-        fn imported_frame_uses_device_switch_and_live_snapshot() {
-            let device = RtPlatform::new().system_default_device().expect("host GPU");
-            let mut pages = chunks(FRAME / CHUNK);
-            let home = NonNull::new(pages.as_mut_ptr().cast()).unwrap();
-            let (released, release) = std::sync::mpsc::channel();
-            // SAFETY: release holds the source until the block is no longer synced.
-            let copied = unsafe {
-                import_owned(
-                    &device,
-                    (home, FRAME.to_u64()),
-                    Kind::Drops,
-                    Box::new(move || {
-                        drop(pages);
-                        released.send(()).unwrap();
-                    }),
-                )
-            }
-            .unwrap();
-            let weak = Arc::downgrade(&copied);
-            // SAFETY: the test owns the source and no work is in flight.
-            unsafe { copied.home.as_ptr().write_bytes(0x9d, copied.len) };
-            read(&copied, Ranges::All);
-            check_bytes(&copied);
-            let (_, id, stats) = large_drops_stats()
-                .into_iter()
-                .find(|(id, block, _)| {
-                    *id == device.device_id && *block == copied.block().unwrap().id
-                })
-                .unwrap();
-            let disabled = std::env::var_os("REIMS_VGPU_COPIED_PARALLEL_DISABLE").as_deref()
-                == Some(std::ffi::OsStr::new("1"));
-            assert_eq!(stats.parallel, u64::from(!disabled));
-            assert_eq!(
-                (stats.calls, stats.ranges, stats.read, stats.written),
-                (1, 1, FRAME.to_u64(), FRAME.to_u64())
-            );
-            assert_eq!(id, copied.block().unwrap().id);
-            use crate::core::platform::device::GpuDevice as _;
-            let worker = copied.large.as_ref().unwrap().worker.upgrade().unwrap();
-            let old_thread = match &*worker.0.lock() {
-                WorkerState::Running { thread, .. } => Some(thread.thread().id()),
-                WorkerState::Disabled => None,
-                _ => panic!("unexpected worker state before reset"),
-            };
-            device.reset_begins();
-            assert!(matches!(
-                *worker.0.lock(),
-                WorkerState::Closed | WorkerState::Disabled
-            ));
-            read(&copied, Ranges::All);
-            assert_eq!(self::stats(&copied).parallel, u64::from(!disabled));
-            device.reset_ends();
-            assert!(matches!(
-                *worker.0.lock(),
-                WorkerState::Idle | WorkerState::Disabled
-            ));
-            read(&copied, Ranges::All);
-            check_bytes(&copied);
-            assert_eq!(self::stats(&copied).parallel, 2 * u64::from(!disabled));
-            if let Some(id) = old_thread {
-                assert!(
-                    matches!(&*worker.0.lock(), WorkerState::Running { thread, .. } if thread.thread().id() != id)
-                );
-            }
-            drop(copied);
-            release
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
-            assert!(weak.upgrade().is_none());
-        }
-
-        #[test]
-        fn copied_reset_skips_old_merge_while_joining_an_accepted_job() {
-            use crate::core::platform::command::CommandQueue as _;
-            use crate::core::platform::device::GpuDevice as _;
-            use std::sync::mpsc;
-            use std::time::Duration;
-            let device = RtPlatform::new().system_default_device().unwrap();
-            let queue = device.new_command_queue().unwrap();
-            let command = queue
-                .command_buffer(crate::core::raise::OnFault::Return)
-                .unwrap()
-                .unwrap();
-            let flights = device.loss().flights();
-            let mut pages = chunks(1);
-            let home = NonNull::new(pages.as_mut_ptr().cast()).unwrap();
-            // SAFETY: pages lives through completion, and the test alone touches the two mappings.
-            let writable = unsafe {
-                import_owned(
-                    &device,
-                    (home, CHUNK.to_u64()),
-                    Kind::Merges,
-                    Box::new(|| {}),
-                )
-            }
-            .unwrap();
-            let used = Used::default();
-            used.add(Some(&writable), true);
-            let callback = merging(&used.take(), flights.clone(), flights.resets()).unwrap();
-            // SAFETY: simulate the old GPU write before its completion handler runs.
-            unsafe {
-                writable.copy.as_ptr().write_bytes(0xa4, CHUNK);
-            }
-            let worker = &device.copy_worker;
-            let frame = frame(worker);
-            let (jobs, next) = mpsc::channel::<Arc<Copied>>();
-            let (accepted, started) = mpsc::channel();
-            let (closing, joined) = mpsc::channel();
-            let (resume, paused) = mpsc::channel();
-            let (finished, done) = mpsc::channel();
-            let thread = std::thread::Builder::new()
-                .name("copy-reset-test".into())
-                .spawn(move || {
-                    let job = next.recv().unwrap();
-                    accepted.send(()).unwrap();
-                    assert!(next.recv().is_err()); // close has dropped the sender and must join us.
-                    closing.send(()).unwrap();
-                    paused.recv().unwrap();
-                    job.copy_bytes(job.split()..job.len);
-                    finished.send(()).unwrap();
-                })
-                .unwrap();
-            jobs.send(frame).unwrap();
-            *worker.0.lock() = WorkerState::Running { jobs, done, thread };
-            started.recv().unwrap();
-            std::thread::scope(|scope| {
-                scope.spawn(|| device.reset_begins());
-                joined.recv_timeout(Duration::from_secs(5)).unwrap();
-                let before = counted(SKIPPED_AT_RESET_CODE);
-                callback(command.rt());
-                resume.send(()).unwrap();
-                assert!(counted(SKIPPED_AT_RESET_CODE) > before);
-                assert!(pages.iter().all(|word| *word == 0));
-            });
-            device.reset_ends();
-        }
-
-        #[test]
-        fn disconnected_worker_retries_the_whole_copy_serially() {
-            for accepted in [false, true] {
-                let (jobs, next) = std::sync::mpsc::channel::<Arc<Copied>>();
-                let (finished, done) = std::sync::mpsc::channel();
-                let next = accepted.then_some(next);
-                let thread = std::thread::Builder::new()
-                    .name("copy-disconnect-test".into())
-                    .spawn(move || {
-                        if let Some(next) = next {
-                            drop(next.recv().unwrap());
-                        }
-                        drop(finished);
-                    })
-                    .unwrap();
-                let worker = Arc::new(CopyWorker(Mutex::new(WorkerState::Running {
-                    jobs,
-                    done,
-                    thread,
-                })));
-                let copied = frame(&worker);
-                read(&copied, Ranges::All);
-                check_bytes(&copied);
-                assert_eq!(stats(&copied).parallel, 0);
-                assert!(matches!(*worker.0.lock(), WorkerState::Closed));
-            }
-        }
-
-        #[test]
-        fn busy_worker_falls_back_and_close_joins_accepted_job() {
-            let worker = Arc::new(CopyWorker(Mutex::new(WorkerState::Idle)));
-            let first = frame(&worker);
-            let second = frame(&worker);
-            // SAFETY: these independent sources are modified before either job starts.
-            unsafe {
-                first.home.as_ptr().write_bytes(1, FRAME);
-                second.home.as_ptr().write_bytes(2, FRAME);
-            }
-            std::thread::scope(|scope| {
-                let (reserved, competing) = std::sync::mpsc::channel();
-                let (fallback_done, resume) = std::sync::mpsc::channel();
-                let (first, worker) = (&first, &worker);
-                scope.spawn(move || {
-                    let _base = first.base.lock();
-                    let mut slot = worker.0.try_lock().unwrap();
-                    reserved.send(()).unwrap();
-                    resume.recv().unwrap();
-                    assert!(slot.copy_locked(first));
-                });
-                competing.recv().unwrap();
-                read(&second, Ranges::All);
-                assert_eq!(stats(&second).parallel, 0);
-                check_bytes(&second);
-                fallback_done.send(()).unwrap();
-                worker.close();
-            });
-            check_bytes(&first);
-            assert!(matches!(*worker.0.lock(), WorkerState::Closed));
-            read(&first, Ranges::All);
-            assert_eq!(stats(&first).parallel, 0);
-            check_bytes(&first);
-        }
-
-        #[test]
-        #[ignore = "31.64 MiB host memcpy A/B benchmark"]
-        fn frame_copy_benchmark() {
-            let serial = Arc::new(CopyWorker(Mutex::new(WorkerState::Closed)));
-            let dual = Arc::new(CopyWorker(Mutex::new(WorkerState::Idle)));
-            let mut copied = frame(&serial);
-            let mut times = [Vec::new(), Vec::new()];
-            for round in 0..5 {
-                for mode in [round % 2, 1 - round % 2] {
-                    let worker = [&serial, &dual][mode];
-                    Arc::get_mut(&mut copied)
-                        .unwrap()
-                        .large
-                        .as_mut()
-                        .unwrap()
-                        .worker = Arc::downgrade(worker);
-                    // Warm both modes on the same physical addresses and exclude lazy thread startup.
-                    read(&copied, Ranges::All);
-                    let before = stats(&copied);
-                    let mut total = before.copy.total_ns;
-                    for i in 0..100 {
-                        // SAFETY: touch a different pixel between completed submissions.
-                        unsafe {
-                            copied
-                                .home
-                                .as_ptr()
-                                .add(((round * 100 + i) * 7919 % (FRAME / 4)) * 4)
-                                .write_bytes((i + 1) as u8, 4)
-                        };
-                        read(&copied, Ranges::All);
-                        let after = stats(&copied).copy.total_ns;
-                        times[mode].push(after - total);
-                        total = after;
-                    }
-                    assert_eq!(
-                        stats(&copied).parallel - before.parallel,
-                        100 * mode.to_u64()
-                    );
-                    check_bytes(&copied);
-                }
-            }
-            let mut p95 = [0; 2];
-            for (mode, samples) in times.iter_mut().enumerate() {
-                samples.sort_unstable();
-                let median = samples[249];
-                p95[mode] = samples[474];
-                println!(
-                    "{} bytes={} rounds=5 samples={} p50={:.6} ms p95={:.6} ms p50_GB/s={:.3} p95_GB/s={:.3}",
-                    ["serial", "parallel"][mode],
-                    FRAME,
-                    samples.len(),
-                    median as f64 / 1e6,
-                    p95[mode] as f64 / 1e6,
-                    FRAME as f64 / median as f64,
-                    FRAME as f64 / p95[mode] as f64
-                );
-            }
-            println!(
-                "p95 speedup={:.3}x latency_reduction={:.2}%",
-                p95[0] as f64 / p95[1] as f64,
-                100.0 * (1.0 - p95[1] as f64 / p95[0] as f64)
-            );
-            dual.close();
-        }
     }
 
     /// A buffer's use, and a texture's over a buffer, sync only the chunks of their own bytes in
@@ -3933,7 +3136,7 @@ mod tests {
         let used = Used::default();
         used.add_span(&copied, true, texture_span(None, false));
         let uses = used.take();
-        assert_eq!(uses[0].read_ranges(), &Ranges::All);
+        assert_eq!(uses[0].reads, Ranges::All);
         assert_eq!(uses[0].writes, Ranges::All);
     }
 
@@ -3974,16 +3177,11 @@ mod tests {
         assert_eq!(counted(bytes_code), before + whole, "whole at its commit");
 
         let in_flight = InFlightDrops::new(&uses);
-        let reads = Ranges::Known(std::iter::once(2 * CHUNK..3 * CHUNK).collect());
-        let third = || {
-            copied
-                .copy_drops(reads.chunks(&Ranges::EMPTY, len), false, &reads)
-                .0
-        };
-        assert_eq!(third(), whole, "in flight");
+        let third = || std::iter::once(2..3);
+        assert_eq!(copied.copy_drops(third(), false).0, whole, "in flight");
         drop(in_flight);
-        assert_eq!(third(), whole, "after");
-        assert_eq!(third(), chunk, "its chunk");
+        assert_eq!(copied.copy_drops(third(), false).0, whole, "after");
+        assert_eq!(copied.copy_drops(third(), false).0, chunk, "its chunk");
     }
 
     /// A use that writes a buffer's bytes of a copy of unchanging pages, and reaches no other
@@ -4109,7 +3307,7 @@ mod tests {
         assert!(!writes(&uses[..1]));
         assert!(writes(&uses[1..]));
         let c1_chunks: usize = uses[0]
-            .read_ranges()
+            .reads
             .chunks(&uses[0].writes, len)
             .map(|r| r.len())
             .sum();
@@ -4146,10 +3344,10 @@ mod tests {
             .iter()
             .find(|u| Arc::ptr_eq(&u.copied, &c2))
             .expect("c2");
-        assert_eq!(u1.read_ranges(), &Ranges::All);
+        assert_eq!(u1.reads, Ranges::All);
         assert_eq!(u1.writes, Ranges::Known(std::iter::once(0..64).collect()));
         assert!(u1.is_written());
-        assert_eq!(u2.read_ranges(), &Ranges::All);
+        assert_eq!(u2.reads, Ranges::All);
         assert!(!u2.is_written());
     }
 }
