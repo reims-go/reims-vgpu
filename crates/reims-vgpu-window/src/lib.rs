@@ -56,6 +56,8 @@ mod close;
 pub mod config;
 #[cfg(target_os = "linux")]
 pub mod direct;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod drop;
 pub mod env;
 pub mod game;
 pub mod geometry;

@@ -212,8 +212,15 @@ fn ole_drag(files: &[PathBuf], window: Arc<Window>) -> (HRESULT, DROPEFFECT) {
     let source: IDropSource = DragSource { window }.into();
     let mut effect = DROPEFFECT_NONE;
     RUNNING.set(true);
+    // SDL queues events until DoDragDrop returns. Suppress self-drops at the source.
+    if crate::drop::enabled() {
+        crate::sdl::gate_drop_events(false);
+    }
     // SAFETY: both objects live for the call, and `effect` is its out parameter.
     let answer = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
+    if crate::drop::enabled() {
+        crate::sdl::gate_drop_events(true);
+    }
     RUNNING.set(false);
     (answer, effect)
 }

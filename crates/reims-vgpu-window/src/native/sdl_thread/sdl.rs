@@ -818,6 +818,9 @@ pub(crate) fn drag_point(shell: &Shell, client: (f64, f64)) -> (f64, f64, bool) 
 /// Registers the window's own live host-drag target where the OS has one (Windows' OLE, Linux
 /// X11's XDND), after its SDL window is open and laid out.
 pub(crate) fn drag_in_install(shell: &Shell) {
+    if crate::drop::enabled() {
+        return;
+    }
     #[cfg(target_os = "windows")]
     // SAFETY: the window is SDL's, on this thread.
     super::super::windows::drop_target_install(shell.sdl, shell.window.id());
@@ -834,6 +837,9 @@ pub(crate) fn drag_in_install(shell: &Shell) {
 
 /// Revokes the window's own live host-drag target before the window goes.
 pub(crate) fn drag_in_remove(shell: &Shell) {
+    if crate::drop::enabled() {
+        return;
+    }
     #[cfg(target_os = "windows")]
     // SAFETY: the window is SDL's, still alive, on this thread.
     super::super::windows::drop_target_remove(shell.sdl);

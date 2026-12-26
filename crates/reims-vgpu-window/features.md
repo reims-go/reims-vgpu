@@ -1258,6 +1258,11 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: surface::an_expose_of_a_shown_window_asks_a_draw`,
   `manual` (X11 with no compositing manager: cover part of the window with
   another during a boot's still screen and uncover it)
+- With a valid REIMS_GO_DROP_URL and bearer token, SDL collects a single
+  file or text batch per window, including URLs as text. The launcher gets
+  one JSON message with the display port and normalized image position.
+  The live native target stays off while this bridge is active.
+  `manual` (drop files, text and a URL into each display and check one delivery)
 - Files dragged from the host's file manager onto a window on a Windows host
   or an X server, for a launcher that names an endpoint: the window is a live
   drop target of its own, on Windows OLE's (`IDropTarget`, which reads

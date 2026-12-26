@@ -377,8 +377,8 @@ fn start_video_through(choice: Choice) -> bool {
         told::none(&format!("{NO_VIDEO}{error}"));
         return false;
     }
-    // SDL's own file drops stay off; live host drags use the window's own target.
-    crate::sdl::gate_drop_events();
+    crate::drop::install_host_drop_forwarder();
+    crate::sdl::gate_drop_events(crate::drop::enabled());
     // A modal loop of Windows' over a window lifts what its input holds as it starts.
     #[cfg(target_os = "windows")]
     super::super::windows::hook_messages();

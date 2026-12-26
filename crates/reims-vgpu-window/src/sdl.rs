@@ -35,11 +35,8 @@ pub(crate) fn sdl_error() -> String {
         .into_owned()
 }
 
-/// Turns SDL's own file-drop events off: a window that accepts host files reports
-/// live drags through its own target (`crate::host_drag`), and no window takes
-/// SDL's gathered drops. Called on the thread SDL's video runs on, once it has
-/// started.
-pub(crate) fn gate_drop_events() {
+/// Select SDL's gathered drops for Reims-Go or the native live target for other hosts.
+pub(crate) fn gate_drop_events(enabled: bool) {
     use sdl3_sys::everything::{
         SDL_EVENT_DROP_BEGIN, SDL_EVENT_DROP_COMPLETE, SDL_EVENT_DROP_FILE,
         SDL_EVENT_DROP_POSITION, SDL_EVENT_DROP_TEXT, SDL_SetEventEnabled,
@@ -54,7 +51,7 @@ pub(crate) fn gate_drop_events() {
             SDL_EVENT_DROP_POSITION,
             SDL_EVENT_DROP_TEXT,
         ] {
-            SDL_SetEventEnabled(kind.0, false);
+            SDL_SetEventEnabled(kind.0, enabled);
         }
     }
 }
