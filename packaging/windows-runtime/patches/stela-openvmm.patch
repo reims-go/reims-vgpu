@@ -1,0 +1,3094 @@
+diff --git a/crates/stela-boot-core/src/input_pace.rs b/crates/stela-boot-core/src/input_pace.rs
+index b711e4101d525ae4dd8e7e59da3e863e595e794a..6e87b75d8042abfd81bf258428b4fb88edc14508 100644
+--- a/crates/stela-boot-core/src/input_pace.rs
++++ b/crates/stela-boot-core/src/input_pace.rs
+@@ -157,6 +157,28 @@ impl Device {
+         }
+     }
+ 
++    /// Like [`Self::plan`], but polls immediately with a bounded lock wait when `signalled` is set.
++    pub fn plan_wake(
++        &self,
++        now: u64,
++        per_micro: u64,
++        turn: &mut Turn,
++        waits: &Waits,
++        signalled: bool,
++    ) -> Plan {
++        if signalled {
++            let wait = !turn.waited && turn.wait_micros != 0 && waits.allowed(now);
++            if wait {
++                turn.waited = true;
++            }
++            return Plan::Poll {
++                late: 0,
++                wait_micros: if wait { turn.wait_micros } else { 0 },
++            };
++        }
++        self.plan(now, per_micro, turn, waits)
++    }
++
+     /// A poll at `now` took `took` ticks inside the lock and `delivered`
+     /// input or not: the gap since its last delivery, when it delivered
+     /// within [`GAP_MILLIS`] of it.
+diff --git a/crates/stela-boot-core/src/options.rs b/crates/stela-boot-core/src/options.rs
+index 435eac9c07ad5df61fd978b6cf9b56e987ffe491..d6005a8392accbae43e8c32b1bf3cbe3743e8c09 100644
+--- a/crates/stela-boot-core/src/options.rs
++++ b/crates/stela-boot-core/src/options.rs
+@@ -807,6 +807,8 @@ pub struct System {
+     /// Answer device accesses no model implements and list them
+     /// (`--survey`): research runs only.
+     pub survey: bool,
++    pub verify_sector: bool,
++    pub verify_sector_write: bool,
+     /// Leap the counter over waits of every PE (`--idle-skip`): boot and
+     /// install runs, not interactive use.
+     pub idle_skip: bool,
+@@ -1058,6 +1060,8 @@ impl Default for System {
+             development_restore: false,
+             development_board: false,
+             survey: false,
++            verify_sector: false,
++            verify_sector_write: false,
+             idle_skip: false,
+             input: false,
+             trackpad: None,
+@@ -1706,6 +1710,8 @@ impl fmt::Display for System {
+         line.flag(BLUETOOTH_TRACE, self.bluetooth_trace)?;
+         line.flag("--idle-skip", self.idle_skip)?;
+         line.flag("--survey", self.survey)?;
++        line.flag("--verify-sector", self.verify_sector)?;
++        line.flag("--verify-sector-write", self.verify_sector_write)?;
+         line.flag("--sep-observe", self.sep_observe)?;
+         line.value(NATIVE_CORES, self.native_cores)?;
+         line.value(GUEST_PES, self.guest_pes)?;
+diff --git a/crates/stela-boot-core/src/options/parse.rs b/crates/stela-boot-core/src/options/parse.rs
+index 1782817c08ceed0f3dbe0af1882898be1a4ce672..a6bf44e0567ffb8c85aaa96fa5634d6ccc1f368c 100644
+--- a/crates/stela-boot-core/src/options/parse.rs
++++ b/crates/stela-boot-core/src/options/parse.rs
+@@ -320,6 +320,11 @@ impl ParseState<'_> {
+                 options.bundle_directory = Some(String::from(directory));
+             }
+             "--survey" => options.survey = true,
++            "--verify-sector" => options.verify_sector = true,
++            "--verify-sector-write" => {
++                options.verify_sector = true;
++                options.verify_sector_write = true;
++            }
+             VERIFY_ON_READ => options.verify_on_read = true,
+             UPDATE_RESTORE => options.update_restore = true,
+             "--development-restore" => options.development_restore = true,
+diff --git a/crates/stela-boot-core/src/options/validate.rs b/crates/stela-boot-core/src/options/validate.rs
+index 07353dce82a8351cc058f34688914126aaf0513c..c2747ebe49124652b679ca27400616c8f4115a2d 100644
+--- a/crates/stela-boot-core/src/options/validate.rs
++++ b/crates/stela-boot-core/src/options/validate.rs
+@@ -35,6 +35,9 @@ pub(super) fn system(options: &System) -> Result<(), Error> {
+     if options.trackpad.is_some() && !options.input {
+         return Err(Error::Constraint(Constraint::TrackpadDependency));
+     }
++    if (options.verify_sector || options.verify_sector_write) && options.storage.is_none() {
++        return Err(Error::Constraint(Constraint::InstallConfiguration));
++    }
+     core_trial(options)
+ }
+ 
+diff --git a/crates/stela-boot/src/engine/host.rs b/crates/stela-boot/src/engine/host.rs
+index 151bab88ad74a716b630be44e1f6258eec33165d..59019e4b57e202388516d62c2eee1abeef6ffbdd 100644
+--- a/crates/stela-boot/src/engine/host.rs
++++ b/crates/stela-boot/src/engine/host.rs
+@@ -72,9 +72,10 @@ pub(crate) use faults::{gate_fill, native_exception, page_fault};
+ pub(crate) use signals::{
+     clear_interrupted, completion_signal, device_signals, doorbell_counter, doorbells,
+     end_stale_in_service, gpu_interrupt, gpu_signal, gpu_signalled, gpu_signals, in_interrupt,
+-    interrupted, join_shootdown, network_interrupt, network_signal, nmi, ring, root_irq_active,
+-    shootdown, shootdown_interrupt, signal_interrupt, sleep_for, stale_in_service_report,
+-    take_gpu_signal, take_network_signal, undelivered_doorbells, wake_interrupt,
++    input_interrupt, input_signal, input_signalled, input_signals, interrupted, join_shootdown,
++    network_interrupt, network_signal, nmi, rearm_input_signal, ring, root_irq_active, shootdown,
++    shootdown_interrupt, signal_interrupt, sleep_for, stale_in_service_report, take_gpu_signal,
++    take_input_signal, take_network_signal, undelivered_doorbells, wake_interrupt,
+ };
+ pub use signals::{spurious_interrupt, stray_interrupt, timer_interrupt};
+ #[cfg(feature = "diagnostics")]
+diff --git a/crates/stela-boot/src/engine/host/bare_host.rs b/crates/stela-boot/src/engine/host/bare_host.rs
+index d947f2868157105a8b774cd93d7d3fe8970b66aa..1da62484e8116aa7a89c0f6a97ff0b9414ae66e3 100644
+--- a/crates/stela-boot/src/engine/host/bare_host.rs
++++ b/crates/stela-boot/src/engine/host/bare_host.rs
+@@ -875,7 +875,10 @@ impl Host for BareHost<'_> {
+         // service moves them now rather than at its next tick, about 4 ms
+         // on. Taken either way, as a disk's due service moves them too.
+         let frames = super::take_network_signal();
+-        super::super::storage::signalled() || frames || super::gpu_signalled()
++        super::super::storage::signalled()
++            || frames
++            || super::gpu_signalled()
++            || super::input_signalled()
+     }
+ 
+     fn report(&mut self, event: &stela_engine::machine::Event) {
+diff --git a/crates/stela-boot/src/engine/host/signals.rs b/crates/stela-boot/src/engine/host/signals.rs
+index 48d1d67de0d341d6f9d32124239c8435dcdc96c8..b5c7edd33a52c3cfa10888a0aed5f734ba6ea632 100644
+--- a/crates/stela-boot/src/engine/host/signals.rs
++++ b/crates/stela-boot/src/engine/host/signals.rs
+@@ -251,6 +251,40 @@ pub(crate) fn take_gpu_signal() -> bool {
+         && GPU_SIGNALLED.swap(false, core::sync::atomic::Ordering::AcqRel)
+ }
+ 
++/// Hosted VirtIO input MSI-X wakes sent to the BSP on `INPUT_VECTOR`.
++static INPUT_SIGNALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++static INPUT_SIGNALLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
++
++pub(crate) fn input_signal(id: u64) -> Option<stela_drivers::bus::irq::MsiMessage> {
++    (id < 255).then(|| stela_drivers::bus::irq::MsiMessage {
++        address: 0xfee0_0000 | id << 12,
++        data: u32::from(super::super::interrupts::INPUT_VECTOR),
++    })
++}
++
++pub(crate) fn input_interrupt() {
++    INPUT_SIGNALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
++    INPUT_SIGNALLED.store(true, core::sync::atomic::Ordering::Release);
++    wake_interrupt();
++}
++
++pub(crate) fn input_signals() -> u64 {
++    INPUT_SIGNALS.load(core::sync::atomic::Ordering::Relaxed)
++}
++
++pub(crate) fn input_signalled() -> bool {
++    INPUT_SIGNALLED.load(core::sync::atomic::Ordering::Acquire)
++}
++
++pub(crate) fn take_input_signal() -> bool {
++    INPUT_SIGNALLED.load(core::sync::atomic::Ordering::Relaxed)
++        && INPUT_SIGNALLED.swap(false, core::sync::atomic::Ordering::AcqRel)
++}
++
++pub(crate) fn rearm_input_signal() {
++    INPUT_SIGNALLED.store(true, core::sync::atomic::Ordering::Release);
++}
++
+ /// Doorbells a local APIC did not deliver since the last report: each may
+ /// leave its processor asleep until its next wake.
+ pub(super) static UNDELIVERED: core::sync::atomic::AtomicU64 =
+diff --git a/crates/stela-boot/src/engine/input.rs b/crates/stela-boot/src/engine/input.rs
+index 4aaffbef48c6bdbb113cf07378b726f86887d3d6..edf9b6766d75b23e8415bbbb2599c0063040648c 100644
+--- a/crates/stela-boot/src/engine/input.rs
++++ b/crates/stela-boot/src/engine/input.rs
+@@ -370,6 +370,7 @@ impl HostInput {
+         }
+         let mut pending = Vec::new();
+         let mut stopped = false;
++        let signalled = super::host::take_input_signal();
+         let now = super::host::fresh_counter();
+         let per_micro = super::host::COUNTER_HZ / 1_000_000;
+         // This turn's one wait for the lock.
+@@ -380,8 +381,9 @@ impl HostInput {
+                 stopped = true;
+                 continue;
+             }
+-            let Plan::Poll { late, wait_micros } =
+-                reported.pace.plan(now, per_micro, &mut turn, &self.waits)
++            let Plan::Poll { late, wait_micros } = reported
++                .pace
++                .plan_wake(now, per_micro, &mut turn, &self.waits, signalled)
+             else {
+                 continue;
+             };
+@@ -403,6 +405,9 @@ impl HostInput {
+                         self.waits
+                             .outlasted(super::host::fresh_counter(), per_micro);
+                     }
++                    if signalled {
++                        super::host::rearm_input_signal();
++                    }
+                     reported.times.skipped += 1;
+                     continue;
+                 };
+diff --git a/crates/stela-boot/src/engine/interrupts.rs b/crates/stela-boot/src/engine/interrupts.rs
+index 114a1f11b61dc30ad7b675db704800e15a060842..0289f9d20b9a88c94f0938ecfc4f22e5421eaa27 100644
+--- a/crates/stela-boot/src/engine/interrupts.rs
++++ b/crates/stela-boot/src/engine/interrupts.rs
+@@ -35,6 +35,8 @@ pub(crate) const SIGNAL_VECTOR: u8 = 0x62;
+ pub(crate) const NETWORK_VECTOR: u8 = 0x63;
+ /// Hosted Reims GPU MSI-X wake vector (`host::gpu_signal`).
+ pub(crate) const GPU_VECTOR: u8 = 0x64;
++/// Hosted VirtIO input MSI-X wake vector (`host::input_signal`).
++pub(crate) const INPUT_VECTOR: u8 = 0x65;
+ pub const SPURIOUS_VECTOR: u8 = 0xff;
+ const CODE_SELECTOR: u16 = 0x08;
+ const DATA_SELECTOR: u16 = 0x10;
+@@ -491,7 +493,7 @@ vectors!(
+     64 none,
+     80 none, 81 none, 82 none, 83 none, 84 none, 85 none, 86 none, 87 none,
+     88 none, 89 none, 90 none, 91 none, 92 none, 93 none, 94 none, 95 none,
+-    96 none, 97 none, 98 none, 99 none, 100 none, 236 none, 251 none, 253 none, 255 none,
++    96 none, 97 none, 98 none, 99 none, 100 none, 101 none, 236 none, 251 none, 253 none, 255 none,
+ );
+ 
+ /// Whether the table gives `vector` a stub, and so a gate: an interrupt on
+@@ -513,6 +515,7 @@ const _: () = assert!(
+         && has_stub(SIGNAL_VECTOR)
+         && has_stub(NETWORK_VECTOR)
+         && has_stub(GPU_VECTOR)
++        && has_stub(INPUT_VECTOR)
+         && has_stub(SPURIOUS_VECTOR)
+ );
+ // The timer's class is above every device and completion vector's, so none
+@@ -524,6 +527,7 @@ const _: () = assert!(
+         && TIMER_VECTOR >> 4 > SIGNAL_VECTOR >> 4
+         && TIMER_VECTOR >> 4 > NETWORK_VECTOR >> 4
+         && TIMER_VECTOR >> 4 > GPU_VECTOR >> 4
++        && TIMER_VECTOR >> 4 > INPUT_VECTOR >> 4
+         && NATIVE_WAKE_VECTOR >> 4 > TIMER_VECTOR >> 4
+         && SHOOTDOWN_VECTOR >> 4 > TIMER_VECTOR >> 4
+         && TIMER_VECTOR < SPURIOUS_VECTOR
+@@ -545,6 +549,7 @@ pub(crate) const ORDINARY_ENTRIES: () = {
+             && interrupt_image::ist(SIGNAL_VECTOR) == interrupt_image::ORDINARY_IST
+             && interrupt_image::ist(NETWORK_VECTOR) == interrupt_image::ORDINARY_IST
+             && interrupt_image::ist(GPU_VECTOR) == interrupt_image::ORDINARY_IST
++            && interrupt_image::ist(INPUT_VECTOR) == interrupt_image::ORDINARY_IST
+             && interrupt_image::ist(SHOOTDOWN_VECTOR) == interrupt_image::ORDINARY_IST
+             && interrupt_image::ist(NATIVE_WAKE_VECTOR) == interrupt_image::ORDINARY_IST
+     );
+@@ -796,6 +801,7 @@ pub(crate) extern "sysv64" fn interrupt(frame: &mut Frame, saved: &SavedState<'_
+         SHOOTDOWN_VECTOR => host::shootdown_interrupt(),
+         NETWORK_VECTOR => host::network_interrupt(),
+         GPU_VECTOR => host::gpu_interrupt(),
++        INPUT_VECTOR => host::input_interrupt(),
+         SPURIOUS_VECTOR => host::spurious_interrupt(),
+         vector @ 32.. => host::stray_interrupt(vector),
+         _ => fatal(frame),
+diff --git a/crates/stela-boot/src/engine/run.rs b/crates/stela-boot/src/engine/run.rs
+index 6a6b88db9f9cdee98702c3e67aca1c6fe7997865..84323ae5bc10896be58ff949bb2e3b7585b7227a 100644
+--- a/crates/stela-boot/src/engine/run.rs
++++ b/crates/stela-boot/src/engine/run.rs
+@@ -958,7 +958,7 @@ fn reims_irq_report<H: Host>(machine: &Machine<H, parallel::Board>) {
+         ticks_to_us(stats.ack_lat_sum_ticks) / u128::from(stats.ack_lat_samples)
+     };
+     output::arguments(format_args!(
+-        "REIMS IRQ mode={mode} seen={} polls={} msi={} fallback={} injects={} coalesced={}          reads={} acks={} stale={} ack_us_avg={ack_us_avg} ack_us_max={} first_inj_ms={}          first_ack_ms={} host_msi={}
++        "REIMS IRQ mode={mode} seen={} polls={} msi={} fallback={} injects={} coalesced={}          reads={} acks={} stale={} ack_us_avg={ack_us_avg} ack_us_max={} first_inj_ms={}          first_ack_ms={} host_msi={} input_signals={}
+ ",
+         stats.seen,
+         stats.polls,
+@@ -973,6 +973,7 @@ fn reims_irq_report<H: Host>(machine: &Machine<H, parallel::Board>) {
+         ticks_to_ms(stats.first_inject_ticks),
+         ticks_to_ms(stats.first_ack_ticks),
+         host::gpu_signals(),
++        host::input_signals(),
+     ));
+ }
+ 
+@@ -1108,7 +1109,7 @@ pub(super) fn run<H: Host>(
+             // an interrupt or runs at EL0 (`service`).
+             let idle = machine.yielded_for_interrupt(&stop);
+             let quiet = idle || machine.cpu.pstate.el == 0;
+-            let requested = machine.devices.hub().service_unclaimed();
++            let requested = machine.devices.hub().service_unclaimed() || host::input_signalled();
+             // It serves whole only while it waits itself: a PE in guest code
+             // that serves holds its guest's thread, and at EL1 maybe a lock
+             // other PEs time (`clock`). Waiting PEs serve; with none for a while, it takes one
+@@ -1116,7 +1117,7 @@ pub(super) fn run<H: Host>(
+             if !machine.runs_parallel() || idle {
+                 let watch = machine.guest_watch();
+                 machine.exclude_host_time(|_| service::serve(true, false, &watch));
+-            } else if service::starved(requested) {
++            } else if host::input_signalled() || service::starved(requested) {
+                 let watch = machine.guest_watch();
+                 machine.exclude_host_time(|_| service::serve(true, true, &watch));
+             }
+diff --git a/crates/stela-boot/src/engine/service.rs b/crates/stela-boot/src/engine/service.rs
+index de9505edc19a574075cfb9b1cd1a4e73456dc7de..51341257461851aeeb6dc190451298d75eec5e05 100644
+--- a/crates/stela-boot/src/engine/service.rs
++++ b/crates/stela-boot/src/engine/service.rs
+@@ -280,7 +280,11 @@ impl Service {
+         // timer), and a waiting PE's until an interrupt comes for its core,
+         // as whoever sent it times the answer and the count holds for it
+         // only a stall limit (`clock`, `GuestWatch`).
+-        let from = core::mem::take(next);
++        let from = if host::input_signalled() {
++            INPUTS
++        } else {
++            core::mem::take(next)
++        };
+         let limit = *tsc_hz / 1_000_000 * STEP_MICROS;
+         let deferred = millis * DEFERRED_MILLIS;
+         let mut turn = Turn::new(from, now, step.then_some(limit));
+diff --git a/crates/stela-boot/src/engine/services.rs b/crates/stela-boot/src/engine/services.rs
+index 9f57b3ba4fefef55368150218b007baa3cff5edc..17298e7380eaec1857cacef1ffcdf8070d1ab360 100644
+--- a/crates/stela-boot/src/engine/services.rs
++++ b/crates/stela-boot/src/engine/services.rs
+@@ -163,10 +163,15 @@ unsafe impl NativeServices for Services<'_> {
+     /// driver's start outlasts it by adding bounded waits.
+     fn minimum_delay(&self) -> Result<Rc<dyn Timer>, ServiceError> {
+         let invariant = crate::cpu::INVARIANT_TSC.present();
+-        crate::native_clock::tsc::Minimum::timer(self.tsc_hz, invariant)
++        let res = crate::native_clock::tsc::Minimum::timer(self.tsc_hz, invariant)
+             .map_or_else(|| self.mmio.pci_minimum(), Ok)
+             .map(|minimum| Rc::new(stela_drivers::budget::Bounded(minimum)) as Rc<dyn Timer>)
+-            .map_err(ServiceError::MinimumDelay)
++            .map_err(ServiceError::MinimumDelay);
++        match &res {
++            Ok(_) => output::arguments(format_args!("STELA_SVC|clock|0000:00:00.0|OK\n")),
++            Err(e) => output::arguments(format_args!("STELA_SVC|clock|0000:00:00.0|ERR:{e}\n")),
++        }
++        res
+     }
+ 
+     fn entropy(&self) -> Result<Arc<dyn stela_drivers::entropy::Entropy>, ServiceError> {
+@@ -259,6 +264,7 @@ unsafe impl NativeServices for Services<'_> {
+                 drop(rejected.function);
+                 ServiceError::Claim(rejected.error)
+             })?;
++        output::arguments(format_args!("STELA_SVC|pci_cfg|{address}|OK\n"));
+         // SAFETY: the same original source owns the bridge above this
+         // function and excludes every other configuration writer.
+         Ok(unsafe {
+@@ -276,10 +282,12 @@ unsafe impl NativeServices for Services<'_> {
+     }
+ 
+     fn map_bar(&self, address: Address, bar: Bar) -> Result<Mapping, ServiceError> {
+-        let resource = self.bar_resource(address, bar)?;
++        let resource = self.bar_resource(address, bar).inspect_err(|e| {
++            output::arguments(format_args!("STELA_SVC|bar_mmio|{address}|ERR:{e}\n"));
++        })?;
+         let bytes = usize::try_from(resource.physical_span().bytes())
+             .map_err(|_| ServiceError::Refused("BAR too large"))?;
+-        self.mmio
++        let res = self.mmio
+             .authority()
+             .map(
+                 resource,
+@@ -288,7 +296,12 @@ unsafe impl NativeServices for Services<'_> {
+                 CacheAttribute::Uncached,
+                 Protection::ReadWrite,
+             )
+-            .map_err(ServiceError::Mapping)
++            .map_err(ServiceError::Mapping);
++        match &res {
++            Ok(_) => output::arguments(format_args!("STELA_SVC|bar_mmio|{address}|OK\n")),
++            Err(e) => output::arguments(format_args!("STELA_SVC|bar_mmio|{address}|ERR:{e}\n")),
++        }
++        res
+     }
+ 
+     fn bar_resource(&self, address: Address, bar: Bar) -> Result<owned::Resource, ServiceError> {
+@@ -329,18 +342,24 @@ unsafe impl NativeServices for Services<'_> {
+         let address = binding.address();
+         let binding = match self.remappers.domain(self.mmio, binding) {
+             Ok(domain) => {
+-                return domain.map_err(|error| {
++                let res = domain.map_err(|error| {
+                     output::arguments(format_args!(
+                         "HOST IOMMU domain for {address:?} refused: {error:?}\n"
+                     ));
+                     ServiceError::Refused("the IOMMU refused the requester's domain")
+                 });
++                match &res {
++                    Ok(_) => output::arguments(format_args!("STELA_SVC|dma|{address}|OK\n")),
++                    Err(e) => output::arguments(format_args!("STELA_SVC|dma|{address}|ERR:{e}\n")),
++                }
++                return res;
+             }
+             Err(binding) => binding,
+         };
+         if !PASSTHROUGH_REPORTED.swap(true, Ordering::Relaxed) {
+             output::arguments(format_args!("no IOMMU: device DMA unrestricted\n"));
+         }
++        output::arguments(format_args!("STELA_SVC|dma|{address}|OK_PASSTHROUGH\n"));
+         Ok(Arc::new(Passthrough::retaining(
+             self.dma_regions(),
+             binding,
+diff --git a/crates/stela-boot/src/engine/start.rs b/crates/stela-boot/src/engine/start.rs
+index 1c495b68914da7d50ae16d0592e83f8624c69786..888a71e30575a7eac307f449f29c2ecaba2fc8db 100644
+--- a/crates/stela-boot/src/engine/start.rs
++++ b/crates/stela-boot/src/engine/start.rs
+@@ -680,6 +680,70 @@ fn open_host(
+             Err(error) => output::fatal(format_args!("the network check failed: {error}")),
+         }
+     }
++    if options.verify_sector {
++        let mut dev = devices.services.into_iter().next().unwrap_or_else(|| {
++            output::fatal("verify-sector: --storage target partition did not open")
++        });
++        let serial = options.storage.as_ref().map(|t| t.serial.as_str()).unwrap_or("");
++        let mut buf = alloc::vec![0u8; 16 * 512];
++        for s in 0u64..16 {
++            let off = (s as usize) * 512;
++            if let Err(err) = dev.read(s, &mut buf[off..off + 512]) {
++                output::arguments(format_args!(
++                    "STELA_SECTOR_VERIFY|serial={serial}|lba={s}|error={err}\n"
++                ));
++                output::fatal(format_args!("verify-sector read failed at lba {s}: {err}"));
++            }
++        }
++        let hash = stela_formats::sha256(&buf);
++        output::arguments(format_args!(
++            "STELA_SECTOR_VERIFY|serial={serial}|lba=0..16|bytes=8192|sha256={hash}\n"
++        ));
++        if options.verify_sector_write {
++            let mut wbuf = alloc::vec![0u8; 16 * 512];
++            for s in 0u64..16 {
++                let tag = alloc::format!("REIMS-RW-SECTOR-{s:02}-OPENVMM\n");
++                let tb = tag.as_bytes();
++                let sec = &mut wbuf[(s as usize) * 512..((s as usize) + 1) * 512];
++                for chunk in sec.chunks_mut(tb.len()) {
++                    chunk.copy_from_slice(&tb[..chunk.len()]);
++                }
++                if let Err(err) = dev.write(s, sec) {
++                    output::fatal(format_args!("verify-sector write failed at lba {s}: {err}"));
++                }
++            }
++            let flush_status = match dev.flush_cache() {
++                Ok(()) => "OK",
++                Err(stela_drivers::block::BlockError::Unsupported(_)) => "UNSUPPORTED",
++                Err(err) => {
++                    output::fatal(format_args!("verify-sector flush failed: {err}"));
++                }
++            };
++            let whash = stela_formats::sha256(&wbuf);
++            let mut rbuf = alloc::vec![0u8; 16 * 512];
++            for s in 0u64..16 {
++                let off = (s as usize) * 512;
++                if let Err(err) = dev.read(s, &mut rbuf[off..off + 512]) {
++                    output::fatal(format_args!("verify-sector readback failed at lba {s}: {err}"));
++                }
++            }
++            let readback_ok = rbuf == wbuf;
++            output::arguments(format_args!(
++                "STELA_SECTOR_WRITE|lba=0..16|bytes=8192|sha256={whash}|flush={flush_status}|readback_ok={readback_ok}\n"
++            ));
++            if !readback_ok {
++                output::fatal("verify-sector readback mismatch");
++            }
++        }
++        let power = super::power::HostPowerControl::new(
++            handoff.power.clone(),
++            host_acpi,
++            super::power::EfiReset::new(handoff.efi_reset, handoff.root),
++            handoff.tsc_hz,
++            devices.host_disks,
++        );
++        power.power_off();
++    }
+     OpenedHost {
+         owner: host_owner,
+         apic_hz,
+@@ -3110,7 +3174,7 @@ fn start_platform(
+         }
+     }
+     takeover_part("interrupt vectors", &VECTORS);
+-    match host_owner
++    let irq_ok = match host_owner
+         .root_identity()
+         .map_err(|_| stela_drivers::bus::irq::IrqError::WrongCpu)
+         .and_then(|identity| {
+@@ -3124,11 +3188,17 @@ fn start_platform(
+                 )
+             }
+         }) {
+-        Ok(()) => output::arguments(format_args!("NATIVE IRQ device vectors attached\n")),
+-        Err(error) => output::arguments(format_args!("NATIVE IRQ unavailable: {error:?}\n")),
+-    }
++        Ok(()) => {
++            output::arguments(format_args!("NATIVE IRQ device vectors attached\n"));
++            true
++        }
++        Err(error) => {
++            output::arguments(format_args!("NATIVE IRQ unavailable: {error:?}\n"));
++            false
++        }
++    };
+     takeover_part("clocks", &CLOCKS);
+-    let clock = if options.boots_macos() {
++    let clock = if options.boots_macos() || options.verify_sector {
+         // SAFETY: this BSP owns the existing timer/IDT before any driver,
+         // and the HPET only after its whole-controller handoff above.
+         unsafe { service_clock(handoff, host_owner, native_mmio) }
+@@ -3334,6 +3404,14 @@ fn start_platform(
+     super::step_watchdog::clear_stage();
+     super::step_watchdog::leave();
+     crate::status::done("");
++    let pci_cfg_s = if contained_pci.is_some() { "OK" } else { "ERR:contain_pci" };
++    let bar_mmio_s = if native_mmio.is_some() { "OK" } else { "ERR:native_mmio" };
++    let dma_s = if handoff.storage.handoff().is_some() { "OK" } else { "ERR:no_handoff" };
++    let irq_s = if irq_ok { "OK" } else { "ERR:native_irq" };
++    let clock_s = if clock.is_some() { "OK" } else if crate::cpu::INVARIANT_TSC.present() { "OK_TSC" } else { "ERR:clock" };
++    output::arguments(format_args!(
++        "STELA_POST_EBS|pci_cfg={pci_cfg_s}|bar_mmio={bar_mmio_s}|dma={dma_s}|irq={irq_s}|clock={clock_s}\n"
++    ));
+     Platform {
+         acpi: host_acpi,
+         mmio: native_mmio,
+@@ -3642,6 +3720,8 @@ fn start_devices(
+             // Frames reaching a host network adapter make the host's service
+             // due on a vector of their own (`host::network_signal`).
+             storage_handoff.network = host::network_signal(bsp_apic);
++            // VirtIO keyboard/tablet events wake the BSP immediately on `INPUT_VECTOR`.
++            stela_drivers::input::virtio::set_wake_message(host::input_signal(bsp_apic));
+             // A disk step given up to another core's hold wakes it too.
+             storage::ring_owed_steps_at(bsp_apic);
+             #[cfg(feature = "diagnostics")]
+diff --git a/crates/stela-boot/src/native_memory/cache.rs b/crates/stela-boot/src/native_memory/cache.rs
+index 155aa69f84edce5e98a8318df8d0b5bddc93991e..c37df849af609ea79a00cf6f21778ce10fdc7011 100644
+--- a/crates/stela-boot/src/native_memory/cache.rs
++++ b/crates/stela-boot/src/native_memory/cache.rs
+@@ -118,12 +118,85 @@ pub(crate) fn verify_writeback(
+ /// parked, before `root_identity` capture and AP startup so that `executor::start`
+ /// replicates the updated MTRR image to every AP.
+ pub(crate) unsafe fn ensure_writeback_mtrr(start: u64, bytes: u64) -> Result<(), MemoryError> {
+-    use crate::cpu::msr::{MTRR_CAP, MTRR_DEFAULT, MTRR_PHYS_BASE, Msr};
++    use crate::cpu::msr::{MTRR_CAP, MTRR_DEFAULT, MTRR_PHYS_BASE, Msr, PAT};
++    use alloc::vec::Vec;
+     use core::arch::{asm, x86_64::__cpuid};
+     const VALID: u64 = 1 << 11;
+     const MTRR_ENABLE: u64 = 1 << 11;
+     const WRITE_BACK: u64 = 6;
+-    if bytes == 0 || !bytes.is_power_of_two() || !start.is_multiple_of(bytes) || start < (1 << 20) {
++    const FOUR_GIB: u64 = 1u64 << 32;
++    const FIXED_TOP: u64 = 1u64 << 20;
++
++    fn decompose_pow2(mut cur: u64, limit: u64, kind: u8, out: &mut Vec<(u64, u64, u8)>) {
++        while cur < limit {
++            let remaining = limit - cur;
++            let align_size = 1u64 << cur.trailing_zeros().min(62);
++            let max_pow2 = 1u64 << (63 - remaining.leading_zeros());
++            let chunk = align_size.min(max_pow2).max(4096);
++            let end = cur.saturating_add(chunk).min(limit);
++            out.push((cur, end, kind));
++            cur = end;
++        }
++    }
++
++    fn subtract_interval(base: &[(u64, u64)], sub_s: u64, sub_e: u64) -> Vec<(u64, u64)> {
++        let mut out = Vec::new();
++        for &(s, e) in base {
++            if sub_e <= s || e <= sub_s {
++                out.push((s, e));
++            } else {
++                if s < sub_s {
++                    out.push((s, sub_s));
++                }
++                if sub_e < e {
++                    out.push((sub_e, e));
++                }
++            }
++        }
++        out
++    }
++
++    fn merge_intervals(mut ivs: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
++        if ivs.is_empty() {
++            return ivs;
++        }
++        ivs.sort_unstable();
++        let mut merged = Vec::with_capacity(ivs.len());
++        let mut cur = ivs[0];
++        for (s, e) in ivs.into_iter().skip(1) {
++            if s <= cur.1 {
++                cur.1 = cur.1.max(e);
++            } else {
++                merged.push(cur);
++                cur = (s, e);
++            }
++        }
++        merged.push(cur);
++        merged
++    }
++
++    fn policy_wb(policy: &Policy, entries: &[(u64, u64, u8)], pa: u64, len_u64: u64) -> bool {
++        let Ok(len) = usize::try_from(len_u64) else {
++            return false;
++        };
++        policy
++            .writeback(
++                pa,
++                len,
++                entries.iter().map(|&(rs, re, kind)| {
++                    Ok(Variable {
++                        range: rs..re,
++                        kind,
++                    })
++                }),
++            )
++            .is_ok()
++    }
++
++    if bytes == 0 || !bytes.is_power_of_two() || !start.is_multiple_of(bytes) || start < FIXED_TOP {
++        crate::output::arguments(format_args!(
++            "HOST Reims MTRR refuse reason=invalid_size pa={start:#x} bytes={bytes:#x}\n"
++        ));
+         return Err(MemoryError::InvalidSize);
+     }
+     let vendor = __cpuid(0);
+@@ -132,6 +205,9 @@ pub(crate) unsafe fn ensure_writeback_mtrr(start: u64, bytes: u64) -> Result<(),
+     }
+     let features = __cpuid(1).edx;
+     if features & (1 << 12) == 0 {
++        crate::output::arguments(format_args!(
++            "HOST Reims MTRR refuse reason=no_mtrr_cpuid edx={features:#x}\n"
++        ));
+         return Err(MemoryError::CacheAttributeUnavailable);
+     }
+     let maximum = __cpuid(0x8000_0000).eax;
+@@ -141,120 +217,238 @@ pub(crate) unsafe fn ensure_writeback_mtrr(start: u64, bytes: u64) -> Result<(),
+         36
+     };
+     if !(32..=52).contains(&physical_bits) {
++        crate::output::arguments(format_args!(
++            "HOST Reims MTRR refuse reason=bad_phys_bits physical_bits={physical_bits}\n"
++        ));
+         return Err(MemoryError::CacheAttributeUnavailable);
+     }
+     let end = start.checked_add(bytes).ok_or(MemoryError::InvalidSize)?;
+     if end > 1u64 << physical_bits {
++        crate::output::arguments(format_args!(
++            "HOST Reims MTRR refuse reason=past_phys_bits end={end:#x} physical_bits={physical_bits}\n"
++        ));
+         return Err(MemoryError::CacheAttributeUnavailable);
+     }
+     let address_mask = ((1u64 << physical_bits) - 1) & !4095;
+     let read_msr = |register: Msr| unsafe { register.read() };
+     let default = read_msr(MTRR_DEFAULT);
+-    let count = read_msr(MTRR_CAP) as u8;
++    let cap = read_msr(MTRR_CAP);
++    let count = cap as u8;
++    let pat = read_msr(PAT);
+     let cr0: u64;
+     unsafe { asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags)) };
+-    let variables = (0..count).filter_map(|index| {
++
++    let mut free_count: usize = 0;
++    let mut unaligned = false;
++    let mut orig_entries: Vec<(u8, u64, u64, u8)> = Vec::new();
++    for index in 0..count {
+         let base = read_msr(MTRR_PHYS_BASE.at(2 * u32::from(index)));
+         let mask = read_msr(MTRR_PHYS_BASE.at(2 * u32::from(index) + 1));
+         if mask & VALID == 0 {
+-            return None;
++            free_count += 1;
++            continue;
+         }
+         let size = ((!mask) & address_mask) + 4096;
+         let base_addr = base & address_mask;
+-        Some(if size.is_power_of_two() && base_addr.is_multiple_of(size) {
+-            Ok(Variable {
+-                range: base_addr..base_addr + size,
+-                kind: base as u8,
+-            })
++        let kind = base as u8;
++        let aligned = size.is_power_of_two() && base_addr.is_multiple_of(size);
++        let v_end = base_addr.saturating_add(size);
++        crate::output::arguments(format_args!(
++            "HOST Reims MTRR pre slot={index} range={base_addr:#x}..{v_end:#x} kind={kind} aligned={aligned} base={base:#x} mask={mask:#x}\n"
++        ));
++        if !aligned {
++            unaligned = true;
+         } else {
+-            Err(MemoryError::CacheAttributeUnavailable)
+-        })
+-    });
++            orig_entries.push((index, base_addr, v_end, kind));
++        }
++    }
++    crate::output::arguments(format_args!(
++        "HOST Reims MTRR pre-check pa={start:#x} bytes={bytes:#x} edx={features:#x} phys_bits={physical_bits} pat={pat:#x} cr0={cr0:#x} default={default:#x} cap={cap:#x} count={count} free={free_count}\n"
++    ));
++
++    if unaligned {
++        crate::output::arguments(format_args!(
++            "HOST Reims MTRR refuse reason=unaligned_slot\n"
++        ));
++        return Err(MemoryError::CacheAttributeUnavailable);
++    }
++    if default & MTRR_ENABLE == 0 {
++        crate::output::arguments(format_args!(
++            "HOST Reims MTRR refuse reason=mtrr_disabled default={default:#x}\n"
++        ));
++        return Err(MemoryError::CacheAttributeUnavailable);
++    }
++    if cr0 & (1 << 30 | 1 << 29) != 0 {
++        crate::output::arguments(format_args!(
++            "HOST Reims MTRR refuse reason=caches_disabled cr0={cr0:#x}\n"
++        ));
++        return Err(MemoryError::CacheAttributeUnavailable);
++    }
+     let policy = Policy {
+-        enabled: default & MTRR_ENABLE != 0,
+-        caches_enabled: cr0 & (1 << 30 | 1 << 29) == 0,
++        enabled: true,
++        caches_enabled: true,
+         default_kind: default as u8,
+         physical_bits,
+     };
+-    if let Ok(len) = usize::try_from(bytes)
+-        && policy.writeback(start, len, variables.clone()).is_ok()
+-    {
++    let orig_ranges: Vec<(u64, u64, u8)> = orig_entries
++        .iter()
++        .map(|&(_, s, e, k)| (s, e, k))
++        .collect();
++    if policy_wb(&policy, &orig_ranges, start, bytes) {
+         crate::output::arguments(format_args!(
+             "HOST Reims MTRR already WB pa={start:#x} bytes={bytes:#x} default={default:#x}\n"
+         ));
+         return Ok(());
+     }
+-    if default & MTRR_ENABLE == 0 {
+-        return Err(MemoryError::CacheAttributeUnavailable);
+-    }
+-    let mut free_slots = alloc::vec::Vec::new();
+-    let mut conflict = None;
+-    for index in 0..count {
+-        let base = read_msr(MTRR_PHYS_BASE.at(2 * u32::from(index)));
+-        let mask = read_msr(MTRR_PHYS_BASE.at(2 * u32::from(index) + 1));
+-        if mask & VALID == 0 {
+-            free_slots.push(index);
+-            continue;
+-        }
+-        let size = ((!mask) & address_mask) + 4096;
+-        let base_addr = base & address_mask;
+-        let kind = base as u8;
+-        if size.is_power_of_two() && base_addr.is_multiple_of(size) {
+-            let v_end = base_addr.saturating_add(size);
+-            if base_addr < end && start < v_end && kind != WRITE_BACK as u8 {
+-                if conflict.is_some() || kind != 0 || base_addr > start || v_end < end {
++
++    let mut kept_wb_ivs: Vec<(u64, u64)> = Vec::new();
++    let mut kept_non_wb: Vec<(u64, u64, u8)> = Vec::new();
++    let mut uc_pieces: Vec<(u64, u64, u8)> = Vec::new();
++    let mut orig_wb_ivs: Vec<(u64, u64)> = Vec::new();
++    let mut orig_uc_ivs: Vec<(u64, u64)> = Vec::new();
++
++    for &(_, v_start, v_end, kind) in &orig_entries {
++        if kind == WRITE_BACK as u8 {
++            orig_wb_ivs.push((v_start, v_end));
++            kept_wb_ivs.push((v_start, v_end));
++        } else {
++            if kind == 0 {
++                orig_uc_ivs.push((v_start, v_end));
++            }
++            if v_start < end && start < v_end {
++                if kind != 0 {
+                     crate::output::arguments(format_args!(
+-                        "HOST Reims MTRR uncarvable conflict slot={index} range={base_addr:#x}..{v_end:#x} kind={kind}\n"
++                        "HOST Reims MTRR refuse reason=non_uc_conflict range={v_start:#x}..{v_end:#x} kind={kind}\n"
+                     ));
+                     return Err(MemoryError::CacheAttributeUnavailable);
+                 }
+-                conflict = Some((index, base_addr, v_end, kind));
++                if v_start < start {
++                    decompose_pow2(v_start, start, 0, &mut uc_pieces);
++                }
++                if end < v_end {
++                    decompose_pow2(end, v_end, 0, &mut uc_pieces);
++                }
++            } else {
++                kept_non_wb.push((v_start, v_end, kind));
+             }
+         }
+     }
+-    let mut updates: alloc::vec::Vec<(u8, u64, u64)> = alloc::vec::Vec::new();
+-    if let Some((slot, v_start, v_end, kind)) = conflict {
+-        // Split [v_start, start) and [end, v_end) into aligned power-of-two UC MTRRs
+-        // so [start, end) is carved cleanly out of the 64-bit PCI UC aperture.
+-        let mut pieces: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+-        for (mut cur, limit) in [(v_start, start), (end, v_end)] {
+-            while cur < limit {
+-                let remaining = limit - cur;
+-                let align_size = 1u64 << cur.trailing_zeros().min(62);
+-                let max_pow2 = 1u64 << (63 - remaining.leading_zeros());
+-                let chunk = align_size.min(max_pow2);
+-                pieces.push((cur, chunk));
+-                cur += chunk;
+-            }
++
++    let slot_cap = usize::from(count);
++    let mut kept_only: Vec<(u64, u64, u8)> = kept_wb_ivs
++        .iter()
++        .map(|&(s, e)| (s, e, WRITE_BACK as u8))
++        .collect();
++    kept_only.extend_from_slice(&kept_non_wb);
++
++    let need_bar2_wb = !policy_wb(&policy, &kept_only, start, bytes);
++    let merged_wb = if need_bar2_wb {
++        let mut all_wb = kept_wb_ivs.clone();
++        all_wb.push((start, end));
++        merge_intervals(all_wb)
++    } else {
++        merge_intervals(kept_wb_ivs)
++    };
++    let mut wb_entries: Vec<(u64, u64, u8)> = Vec::new();
++    for &(s, e) in &merged_wb {
++        decompose_pow2(s, e, WRITE_BACK as u8, &mut wb_entries);
++    }
++
++    let mut non_wb_below_4g: Vec<(u64, u64, u8)> = Vec::new();
++    let mut kept_non_wb_above_4g: Vec<(u64, u64, u8)> = Vec::new();
++    let mut uc_pieces_above_4g: Vec<(u64, u64, u8)> = Vec::new();
++    for &entry in &kept_non_wb {
++        if entry.1 <= FOUR_GIB {
++            non_wb_below_4g.push(entry);
++        } else {
++            kept_non_wb_above_4g.push(entry);
+         }
+-        let mut avail = alloc::vec::Vec::with_capacity(1 + free_slots.len());
+-        avail.push(slot);
+-        avail.extend_from_slice(&free_slots);
+-        if pieces.len() <= avail.len() {
+-            for (s, (p_start, p_len)) in avail.iter().copied().zip(pieces.iter().copied()) {
+-                let b = (p_start & address_mask) | u64::from(kind);
+-                let m = ((!(p_len - 1)) & address_mask) | VALID;
+-                updates.push((s, b, m));
++    }
++    for &piece in &uc_pieces {
++        if piece.1 <= FOUR_GIB {
++            non_wb_below_4g.push(piece);
++        } else {
++            uc_pieces_above_4g.push(piece);
++        }
++    }
++
++    let mut final_entries: Option<Vec<(u64, u64, u8)>> = None;
++    let mandatory_len = wb_entries.len() + non_wb_below_4g.len() + kept_non_wb_above_4g.len();
++    if mandatory_len <= slot_cap {
++        let mut cand = Vec::with_capacity(slot_cap);
++        cand.extend_from_slice(&wb_entries);
++        cand.extend_from_slice(&non_wb_below_4g);
++        cand.extend_from_slice(&kept_non_wb_above_4g);
++        let rem = slot_cap - cand.len();
++        cand.extend(uc_pieces_above_4g.iter().copied().take(rem));
++        final_entries = Some(cand);
++    } else if (default as u8) != WRITE_BACK as u8 {
++        let max_end = merged_wb
++            .iter()
++            .map(|&(_, e)| e)
++            .max()
++            .unwrap_or(end)
++            .max(end);
++        let cover_len = max_end.next_power_of_two();
++        if cover_len <= (1u64 << physical_bits) {
++            let mut holes: Vec<(u64, u64)> = alloc::vec![(FIXED_TOP, cover_len)];
++            for &(s, e) in &merged_wb {
++                holes = subtract_interval(&holes, s, e);
+             }
+-            if pieces.is_empty() {
+-                updates.push((slot, 0, 0));
++            for &(s, e) in &orig_uc_ivs {
++                holes.push((s.max(FIXED_TOP), e.min(cover_len)));
+             }
+-            free_slots = avail[pieces.len().max(1)..].to_vec();
++            holes.retain(|&(s, e)| s < e);
++            holes = merge_intervals(holes);
++            let mut low_uc: Vec<(u64, u64, u8)> = Vec::new();
++            let mut high_uc: Vec<(u64, u64, u8)> = Vec::new();
++            for &(hs, he) in &holes {
++                if hs < FOUR_GIB {
++                    decompose_pow2(hs, he.min(FOUR_GIB), 0, &mut low_uc);
++                }
++                if he > FOUR_GIB {
++                    decompose_pow2(hs.max(FOUR_GIB), he, 0, &mut high_uc);
++                }
++            }
++            let mut cand = Vec::new();
++            cand.push((0, cover_len, WRITE_BACK as u8));
++            cand.extend_from_slice(&low_uc);
++            for &entry in &kept_non_wb {
++                if entry.1 <= FOUR_GIB && entry.2 != 0 {
++                    cand.push(entry);
++                }
++            }
++            if cand.len() <= slot_cap {
++                let rem = slot_cap - cand.len();
++                cand.extend(high_uc.iter().copied().take(rem));
++                final_entries = Some(cand);
++            }
++        }
++    }
++
++    let Some(planned) = final_entries else {
++        crate::output::arguments(format_args!(
++            "HOST Reims MTRR refuse reason=slot_budget_exceeded slots={slot_cap} wb={} non_wb_lo={} non_wb_hi={} uc_pieces={}\n",
++            wb_entries.len(),
++            non_wb_below_4g.len(),
++            kept_non_wb_above_4g.len(),
++            uc_pieces_above_4g.len(),
++        ));
++        return Err(MemoryError::CacheAttributeUnavailable);
++    };
++
++    let mut updates: Vec<(u8, u64, u64)> = Vec::with_capacity(slot_cap);
++    for slot in 0..count {
++        if let Some(&(e_start, e_end, kind)) = planned.get(usize::from(slot)) {
++            let len = e_end - e_start;
++            let base_val = (e_start & address_mask) | u64::from(kind);
++            let mask_val = ((!(len - 1)) & address_mask) | VALID;
++            updates.push((slot, base_val, mask_val));
+         } else {
+-            // Fewer free variable MTRRs than carved chunks; clear the broad 64-bit UC window
+-            // (all native MMIO mappings explicitly enforce UC via PAT).
+             updates.push((slot, 0, 0));
+         }
+     }
+-    if (default as u8) != WRITE_BACK as u8 {
+-        let slot = free_slots
+-            .first()
+-            .copied()
+-            .ok_or(MemoryError::CacheAttributeUnavailable)?;
+-        let base_val = (start & address_mask) | WRITE_BACK;
+-        let mask_val = ((!(bytes - 1)) & address_mask) | VALID;
+-        updates.push((slot, base_val, mask_val));
+-    }
++
+     // SAFETY: Intel SDM Vol. 3A 11.11.8 MTRR update on BSP with IF=0 and APs parked.
+     unsafe {
+         MTRR_DEFAULT.write(default & !MTRR_ENABLE);
+@@ -266,13 +460,74 @@ pub(crate) unsafe fn ensure_writeback_mtrr(start: u64, bytes: u64) -> Result<(),
+         asm!("wbinvd", options(nostack, preserves_flags));
+         MTRR_DEFAULT.write(default);
+     }
++
++    // Read back live MSR state and verify BAR2, original WB RAM, and low MMIO.
++    let post_default = read_msr(MTRR_DEFAULT);
++    let mut live_ranges: Vec<(u64, u64, u8)> = Vec::new();
++    for index in 0..count {
++        let base = read_msr(MTRR_PHYS_BASE.at(2 * u32::from(index)));
++        let mask = read_msr(MTRR_PHYS_BASE.at(2 * u32::from(index) + 1));
++        if mask & VALID == 0 {
++            continue;
++        }
++        let size = ((!mask) & address_mask) + 4096;
++        let base_addr = base & address_mask;
++        let kind = base as u8;
++        let v_end = base_addr.saturating_add(size);
++        let aligned = size.is_power_of_two() && base_addr.is_multiple_of(size);
++        crate::output::arguments(format_args!(
++            "HOST Reims MTRR post slot={index} range={base_addr:#x}..{v_end:#x} kind={kind} aligned={aligned}\n"
++        ));
++        if !aligned {
++            crate::output::arguments(format_args!(
++                "HOST Reims MTRR refuse reason=self_check_failed detail=post_unaligned slot={index}\n"
++            ));
++            return Err(MemoryError::CacheAttributeUnavailable);
++        }
++        live_ranges.push((base_addr, v_end, kind));
++    }
++
++    let post_policy = Policy {
++        enabled: post_default & MTRR_ENABLE != 0,
++        caches_enabled: cr0 & (1 << 30 | 1 << 29) == 0,
++        default_kind: post_default as u8,
++        physical_bits,
++    };
++    if !policy_wb(&post_policy, &live_ranges, start, bytes) {
++        crate::output::arguments(format_args!(
++            "HOST Reims MTRR refuse reason=self_check_failed detail=bar2_not_wb post_default={post_default:#x}\n"
++        ));
++        return Err(MemoryError::CacheAttributeUnavailable);
++    }
++
++    let mut expected_wb = orig_wb_ivs;
++    for &(us, ue) in &orig_uc_ivs {
++        expected_wb = subtract_interval(&expected_wb, us, ue);
++    }
++    for (ws_raw, we) in merge_intervals(expected_wb) {
++        let ws = ws_raw.max(FIXED_TOP);
++        if we > ws && !policy_wb(&post_policy, &live_ranges, ws, we - ws) {
++            crate::output::arguments(format_args!(
++                "HOST Reims MTRR refuse reason=self_check_failed detail=ram_not_wb range={ws:#x}..{we:#x}\n"
++            ));
++            return Err(MemoryError::CacheAttributeUnavailable);
++        }
++    }
++    for mmio_probe in [0xE000_0000u64, 0xFEC0_0000, 0xFEE0_0000] {
++        if policy_wb(&post_policy, &live_ranges, mmio_probe, 4096) {
++            crate::output::arguments(format_args!(
++                "HOST Reims MTRR refuse reason=self_check_failed detail=mmio_became_wb pa={mmio_probe:#x}\n"
++            ));
++            return Err(MemoryError::CacheAttributeUnavailable);
++        }
++    }
++
+     crate::output::arguments(format_args!(
+-        "HOST Reims MTRR carved WB pa={start:#x} bytes={bytes:#x} default={default:#x} updates={}\n",
+-        updates.len()
++        "HOST Reims MTRR updated WB pa={start:#x} bytes={bytes:#x} default={post_default:#x} active_slots={}\n",
++        live_ranges.len()
+     ));
+     Ok(())
+ }
+-
+ /// AMD's effective DRAM routing is additional to the common PAT/MTRR fields.
+ /// Reuse the one native capture/query owner, including fixed-attribute visibility
+ /// restoration. A captured image alone is never a live cache-policy grant.
+diff --git a/crates/stela-boot/src/native_mmio/shootdown.rs b/crates/stela-boot/src/native_mmio/shootdown.rs
+index 451239402a40f02d01dad7aabb90aeb52bad6679..c6353fcc97854f3f3930622a19b5cf1bfa8ec72e 100644
+--- a/crates/stela-boot/src/native_mmio/shootdown.rs
++++ b/crates/stela-boot/src/native_mmio/shootdown.rs
+@@ -25,7 +25,8 @@
+ //! [`Processors::plan`]: stela_boot_core::aperture::Processors::plan
+ use super::PROCESSORS;
+ use crate::engine::interrupts::{
+-    GPU_VECTOR, NATIVE_WAKE_VECTOR, NETWORK_VECTOR, SHOOTDOWN_VECTOR, SIGNAL_VECTOR, TIMER_VECTOR,
++    GPU_VECTOR, INPUT_VECTOR, NATIVE_WAKE_VECTOR, NETWORK_VECTOR, SHOOTDOWN_VECTOR, SIGNAL_VECTOR,
++    TIMER_VECTOR,
+ };
+ use core::{
+     arch::{asm, x86_64::__cpuid_count},
+@@ -72,6 +73,7 @@ const _: () = assert!(
+         && (SIGNAL_VECTOR >> 4) as u64 <= JOB_PRIORITY
+         && (NETWORK_VECTOR >> 4) as u64 <= JOB_PRIORITY
+         && (GPU_VECTOR >> 4) as u64 <= JOB_PRIORITY
++        && (INPUT_VECTOR >> 4) as u64 <= JOB_PRIORITY
+         && 0x5f >> 4 <= JOB_PRIORITY
+ );
+ 
+diff --git a/crates/stela-boot/src/native_smp/firmware.rs b/crates/stela-boot/src/native_smp/firmware.rs
+index c2fad92d0f73ac045d140117978a22ed72cfcdea..5dc7dbebbad4af3fe0ee012998ed89cc86e15378 100644
+--- a/crates/stela-boot/src/native_smp/firmware.rs
++++ b/crates/stela-boot/src/native_smp/firmware.rs
+@@ -20,6 +20,7 @@ use core::{
+     sync::atomic::{AtomicBool, Ordering},
+     time::Duration,
+ };
++use stela_runtime::pc::acpi;
+ use uefi::{
+     boot,
+     proto::pi::mp::{CPU_V2_EXTENDED_TOPOLOGY, MpServices},
+@@ -450,7 +451,9 @@ pub(crate) fn capture_inventory() -> Result<(Region, usize), Error> {
+ }
+ 
+ pub(crate) fn capture(requested: usize) -> Result<Region, Error> {
+-    let handle = boot::get_handle_for_protocol::<MpServices>().map_err(|_| Error::NoMpServices)?;
++    let Ok(handle) = boot::get_handle_for_protocol::<MpServices>() else {
++        return capture_from_madt(requested);
++    };
+     let mp =
+         boot::open_protocol_exclusive::<MpServices>(handle).map_err(|_| Error::NoMpServices)?;
+     let count = mp
+@@ -621,6 +624,143 @@ pub(crate) fn capture(requested: usize) -> Result<Region, Error> {
+     })
+ }
+ 
++
++fn capture_from_madt(requested: usize) -> Result<Region, Error> {
++    // SAFETY: UEFI executes the loader at CPL0 on the running BSP before EBS.
++    let bsp_snapshot = unsafe { observe() }?;
++    let bsp_apic_id = u64::from(bsp_snapshot.apic_id().ok_or(Error::ProcessorIdentity)?);
++    let rsdp = crate::storage::rsdp().ok_or(Error::NoMpServices)?;
++    // SAFETY: pre-EBS firmware ACPI root mapped readable.
++    let madt = unsafe { acpi::find(rsdp, b"APIC") }.map_err(|_| Error::NoMpServices)?;
++    if madt.len() < 44 {
++        return Err(Error::ProcessorInventory);
++    }
++    let madt_len = u32::from_le_bytes(madt[4..8].try_into().unwrap()) as usize;
++    if madt_len < 44 || madt_len > madt.len() {
++        return Err(Error::ProcessorInventory);
++    }
++    let mut apics: Vec<u64> = Vec::new();
++    let mut off = 44usize;
++    while off + 2 <= madt_len {
++        let kind = madt[off];
++        let len = madt[off + 1] as usize;
++        if len < 2 || off + len > madt_len {
++            return Err(Error::ProcessorInventory);
++        }
++        if kind == 0 && len >= 8 {
++            let apic_id = u64::from(madt[off + 3]);
++            let flags = u32::from_le_bytes(madt[off + 4..off + 8].try_into().unwrap());
++            if (flags & 1) != 0 && !apics.contains(&apic_id) {
++                apics.push(apic_id);
++            }
++        } else if kind == 9 && len >= 16 {
++            let flags = u32::from_le_bytes(madt[off + 4..off + 8].try_into().unwrap());
++            let apic_id = u64::from(u32::from_le_bytes(madt[off + 8..off + 12].try_into().unwrap()));
++            if (flags & 1) != 0 && !apics.contains(&apic_id) {
++                apics.push(apic_id);
++            }
++        }
++        off += len;
++    }
++    if apics.is_empty() {
++        return Err(Error::ProcessorInventory);
++    }
++    if !apics.contains(&bsp_apic_id) {
++        return Err(Error::WrongBootstrapProcessor);
++    }
++    let mut processors: Vec<Processor> = apics
++        .into_iter()
++        .enumerate()
++        .map(|(number, apic_id)| {
++            let mut flags = topology::ENABLED | topology::HEALTHY;
++            if apic_id == bsp_apic_id {
++                flags |= topology::BSP;
++            }
++            Processor {
++                processor_number: number as u32,
++                apic_id,
++                flags,
++                topology_version: 1,
++                location: Location::default(),
++                thread: 0,
++            }
++        })
++        .collect();
++    if topology::locations_collide(&processors) {
++        let shifts = apic_id_shifts();
++        topology::place_by_apic_id(&mut processors, shifts);
++    }
++    crate::output::arguments(format_args!(
++        "HOST PROCESSORS UEFI MP Services absent; captured {} enabled processors from ACPI MADT (bsp_apic={bsp_apic_id:#x})\n",
++        processors.len()
++    ));
++    let mut observations: Vec<Option<Snapshot>> = alloc::vec![None; processors.len()];
++    let logical = topology::select_observed(
++        &mut processors,
++        |slot, index, processor| {
++            let snapshot = if slot == 0 {
++                bsp_snapshot
++            } else {
++                let mut s = bsp_snapshot;
++                s.apic_base &= !(1 << 8);
++                let apic_id = processor.apic_id as u32;
++                for rec in &mut s.records[..s.count as usize] {
++                    if rec.leaf == 1 && rec.subleaf == 0 {
++                        rec.ebx = (rec.ebx & 0x00ff_ffff) | ((apic_id & 0xff) << 24);
++                    } else if rec.leaf == 0x0b || rec.leaf == 0x1f {
++                        rec.edx = apic_id;
++                    } else if rec.leaf == 0x8000_001e && rec.subleaf == 0 {
++                        rec.eax = apic_id;
++                    }
++                }
++                s
++            };
++            if !snapshot.matches(processor) {
++                if slot == 0 {
++                    return Err(Error::ProcessorIdentity);
++                }
++                left_out(processor, Error::ProcessorIdentity);
++                return Ok(false);
++            }
++            observations[index] = Some(snapshot);
++            Ok(true)
++        },
++        Error::Topology,
++    )?;
++    let assignable =
++        topology::assignment_count(None, logical.len()).map_err(|_| Error::CoreCount)?;
++    if requested == 0 || requested > assignable {
++        return Err(Error::CoreCount);
++    }
++    let selected = &logical[..assignable];
++    let snapshots: Vec<Snapshot> = selected
++        .iter()
++        .map(|&index| observations[index].ok_or(Error::SnapshotCallback))
++        .collect::<Result<_, _>>()?;
++    let pages = record_pages(processors.len()).ok_or(Error::Memory)?;
++    let memory = crate::firmware::any_pages(pages).map_err(|_| Error::Memory)?;
++    let enabled_count = processors.len() as u32;
++    unsafe {
++        memory.as_ptr().write_bytes(0, pages * PAGE as usize);
++        let capture = Capture::from_raw_mut(memory.as_ptr(), processors.len());
++        capture.magic = MAGIC;
++        capture.version = VERSION;
++        capture.processor_count = processors.len() as u32;
++        capture.enabled_count = enabled_count;
++        capture.core_count = selected.len() as u32;
++        capture.logical_count = logical.len() as u32;
++        capture.processors.copy_from_slice(&processors);
++        for (slot, &index) in selected.iter().enumerate() {
++            capture.selected[slot] = index as u32;
++            capture.snapshots[slot] = snapshots[slot];
++        }
++    }
++    Ok(Region {
++        physical: memory.as_ptr() as u64,
++        bytes: (pages * PAGE as usize) as u64,
++    })
++}
++
+ /// Run Stela's observation on the AP at `processor` through MP Services,
+ /// bounded at 500 ms.
+ fn observe_one(mp: &MpServices, processor: Processor) -> Result<Snapshot, Error> {
+diff --git a/crates/stela-boot/src/system.rs b/crates/stela-boot/src/system.rs
+index b898637dca0117946412e8e5e9bbe3031c30ba75..a73305988d99787b6a0241c6509dfc2bc2622e40 100644
+--- a/crates/stela-boot/src/system.rs
++++ b/crates/stela-boot/src/system.rs
+@@ -352,7 +352,7 @@ fn inputs(options: &[u8], mut volume: FileSystem) -> Result<Inputs> {
+     } else {
+         None
+     };
+-    let (source, mut files, bundle_pes) = if system.preboot.is_some() {
++    let (source, mut files, bundle_pes) = if system.preboot.is_some() || system.verify_sector {
+         drop(volume);
+         (Vec::new(), Vec::new(), None)
+     } else if let Some(directory) = system.bundle_directory.as_deref() {
+diff --git a/crates/stela-drivers/src/input/virtio.rs b/crates/stela-drivers/src/input/virtio.rs
+index 89fcf62ec4bf367c9232eed8eb22bedd629d008f..5e18eb65d54fc0477a3745bbff28c90ed086b922 100644
+--- a/crates/stela-drivers/src/input/virtio.rs
++++ b/crates/stela-drivers/src/input/virtio.rs
+@@ -32,7 +32,31 @@ use crate::{
+     },
+ };
+ use alloc::{string::String, vec::Vec};
+-use core::sync::atomic::{Ordering, fence};
++use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
++
++static WAKE_SET: AtomicBool = AtomicBool::new(false);
++static WAKE_ADDR: AtomicU64 = AtomicU64::new(0);
++static WAKE_DATA: AtomicU32 = AtomicU32::new(0);
++
++/// Configures the MSI-X message that newly opened [`VirtioInput`] devices use for event-queue
++/// wake signalling.
++pub fn set_wake_message(message: Option<crate::bus::irq::MsiMessage>) {
++    match message {
++        Some(msg) => {
++            WAKE_ADDR.store(msg.address, Ordering::Relaxed);
++            WAKE_DATA.store(msg.data, Ordering::Relaxed);
++            WAKE_SET.store(true, Ordering::Release);
++        }
++        None => WAKE_SET.store(false, Ordering::Release),
++    }
++}
++
++fn wake_message() -> Option<crate::bus::irq::MsiMessage> {
++    WAKE_SET.load(Ordering::Acquire).then(|| crate::bus::irq::MsiMessage {
++        address: WAKE_ADDR.load(Ordering::Relaxed),
++        data: WAKE_DATA.load(Ordering::Relaxed),
++    })
++}
+ mod config;
+ use config::CapabilityRead;
+ pub use config::{ConfigAttempt, ConfigRead, ConfigSelector, ConfigSnapshot, ConfigSnapshotError};
+@@ -140,7 +164,10 @@ impl VirtioInput {
+         dma: &mut dyn DmaAllocator,
+         minimum: &(impl crate::bus::pci::power::Timer + ?Sized),
+     ) -> Result<Self, BlockError> {
+-        let transport = Modern::new(function, handoff, minimum)?;
++        let mut transport = Modern::new(function, handoff, minimum)?;
++        if let Some(message) = wake_message() {
++            let _ = transport.signal(function, handoff, message, &[0]);
++        }
+         transport.negotiate(0)?;
+         let device = transport.device;
+         let config = |select: u8, subselect: u8| {
+diff --git a/crates/stela-engine/src/machine/engine/parallel.rs b/crates/stela-engine/src/machine/engine/parallel.rs
+index 78472e65381164e5a46bcb2cec6526efed330690..18b73ab74e6d323ff0640ddba6151b5910b3eebc 100644
+--- a/crates/stela-engine/src/machine/engine/parallel.rs
++++ b/crates/stela-engine/src/machine/engine/parallel.rs
+@@ -368,9 +368,10 @@ pub(super) enum Maintenance {
+ 
+ /// The code pages a mailbox keeps before it keeps one invalidation of
+ /// every page instead: a PE that sleeps for minutes still reads its mail at
+-/// once and from bounded memory. One PE's full outgoing list still arrives
+-/// whole.
+-const MAIL_SCOPES: usize = OUTGOING;
++/// once and from bounded memory (1,024 entries, ~64 KiB per PE — 4x [`MAIL_TLB_SCOPES`]),
++/// while JIT bursts (e.g. WebKit/JSC `IC IVAU` across dozens or hundreds of
++/// 16 KiB pages) stay per-page instead of wiping the entire shared code board.
++const MAIL_SCOPES: usize = 16 * OUTGOING;
+ 
+ /// The TLB scopes a mailbox keeps ([`Mail::keep`]): past them, each new one
+ /// merges into the kept scope that makes the narrowest range with it, and
+diff --git a/crates/stela-engine/tests/dsb_tlbi_correctness.rs b/crates/stela-engine/tests/dsb_tlbi_correctness.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..19bf7c367f81a37f3a0839349c1bc6ac26c7c91c
+--- /dev/null
++++ b/crates/stela-engine/tests/dsb_tlbi_correctness.rs
+@@ -0,0 +1,1562 @@
++//! Cross-version 2-vCPU correctness regressions for DSB ISH + TLBI / IC IVAU:
++//! 1. Concurrent `TLBI VAALE1IS; DSB ISH` store-before-barrier visibility.
++//! 2. Cached software-DTLB hit -> PTE physical page remap -> `TLBI VAALE1IS; DSB ISH` -> fresh page read.
++//! 3. Cached software-DTLB hit -> PTE write-permission revoke -> `TLBI VAALE1IS; DSB ISH` -> L3 write permission abort.
++//! 4. Queued `IC IVAU` mixed with broadcast `TLBI VAAE1IS` + `DSB ISH; ISB` -> new translation & new instruction.
++#![cfg(all(feature = "test-support", feature = "std", target_arch = "x86_64"))]
++
++use core::{
++    arch::global_asm,
++    cell::Cell,
++    ffi::c_void,
++    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
++};
++use std::sync::{Arc, Mutex, Once};
++use stela_compiler::{
++    GuestState, TargetCpu,
++    block::{HostGprSnapshot, HostSpillSnapshot},
++    x86_64::pinned,
++};
++use stela_contracts::{Chip, identity::Identity};
++use stela_engine::machine::{
++    Cpu, CpuProfile, FaultCause, Host, InstallError, Machine, NativeCode, NativeExit, NativeFault,
++    NativeFaultOrigin, NoDevices, Regime, Stop,
++    engine::{Hub, Kick, WorkerProfile},
++    exception::Pstate,
++    identification, mmu,
++    mmu::translated::{Lookup, PAGE as DTLB_PAGE, Tlb},
++    registers::encodings,
++    system::Register,
++};
++
++const PAGE: usize = 16 * 1024;
++const BYTES: usize = 2 * PAGE;
++const VA_TEST: u64 = 0xffff_8000_0010_0000;
++const VA_EXEC: u64 = 0x0000_0020_0000_0000;
++
++struct OwnedMem {
++    ptr: *mut c_void,
++    bytes: usize,
++    exec: bool,
++}
++
++// SAFETY: OwnedMem allocations are disjoint regions only mutated/freed under owner control.
++unsafe impl Send for OwnedMem {}
++unsafe impl Sync for OwnedMem {}
++
++impl OwnedMem {
++    fn data(bytes: usize) -> Self {
++        let alloc = bytes.next_multiple_of(PAGE);
++        #[cfg(target_os = "windows")]
++        unsafe {
++            unsafe extern "system" {
++                fn VirtualAlloc(a: *const c_void, b: usize, t: u32, p: u32) -> *mut c_void;
++            }
++            let ptr = VirtualAlloc(core::ptr::null(), alloc, 0x1000 | 0x2000, 0x04);
++            assert!(!ptr.is_null());
++            core::ptr::write_bytes(ptr.cast::<u8>(), 0, alloc);
++            Self { ptr, bytes: alloc, exec: false }
++        }
++        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        unsafe {
++            unsafe extern "C" {
++                fn mmap(a: *mut c_void, b: usize, p: i32, f: i32, fd: i32, o: i64) -> *mut c_void;
++            }
++            #[cfg(target_os = "macos")]
++            const MAP_ANON: i32 = 0x1000;
++            #[cfg(target_os = "linux")]
++            const MAP_ANON: i32 = 0x20;
++            let ptr = mmap(core::ptr::null_mut(), alloc, 3, 2 | MAP_ANON, -1, 0);
++            assert_ne!(ptr as usize, usize::MAX);
++            Self { ptr, bytes: alloc, exec: false }
++        }
++    }
++
++    fn code(bytes: &[u8]) -> Self {
++        let mut mem = Self::data(bytes.len().max(4096));
++        unsafe {
++            core::ptr::copy_nonoverlapping(bytes.as_ptr(), mem.ptr.cast::<u8>(), bytes.len());
++        }
++        mem.protect_rx();
++        mem.exec = true;
++        mem
++    }
++
++    fn protect_rw(&mut self) {
++        #[cfg(target_os = "windows")]
++        unsafe {
++            unsafe extern "system" {
++                fn VirtualProtect(a: *const c_void, b: usize, p: u32, o: *mut u32) -> i32;
++            }
++            let mut old = 0u32;
++            assert_ne!(VirtualProtect(self.ptr, self.bytes, 0x04, &mut old), 0);
++        }
++        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        unsafe {
++            unsafe extern "C" {
++                fn mprotect(a: *mut c_void, b: usize, p: i32) -> i32;
++            }
++            assert_eq!(mprotect(self.ptr, self.bytes, 3), 0);
++        }
++    }
++
++    fn protect_rx(&mut self) {
++        #[cfg(target_os = "windows")]
++        unsafe {
++            unsafe extern "system" {
++                fn VirtualProtect(a: *const c_void, b: usize, p: u32, o: *mut u32) -> i32;
++            }
++            let mut old = 0u32;
++            assert_ne!(VirtualProtect(self.ptr, self.bytes, 0x20, &mut old), 0);
++        }
++        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        unsafe {
++            unsafe extern "C" {
++                fn mprotect(a: *mut c_void, b: usize, p: i32) -> i32;
++            }
++            assert_eq!(mprotect(self.ptr, self.bytes, 5), 0);
++        }
++    }
++
++    fn addr(&self) -> u64 {
++        self.ptr as u64
++    }
++
++    fn contains(&self, addr: u64, len: usize) -> bool {
++        let Some(off) = addr.checked_sub(self.addr()).and_then(|v| usize::try_from(v).ok()) else {
++            return false;
++        };
++        off.checked_add(len).is_some_and(|end| end <= self.bytes)
++    }
++
++    fn read(&self, addr: u64, out: &mut [u8]) -> bool {
++        if !self.contains(addr, out.len()) {
++            return false;
++        }
++        unsafe {
++            core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len());
++        }
++        true
++    }
++
++    fn write(&self, addr: u64, data: &[u8]) -> bool {
++        if !self.contains(addr, data.len()) {
++            return false;
++        }
++        unsafe {
++            core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len());
++        }
++        true
++    }
++
++    fn read_u64(&self, addr: u64) -> u64 {
++        let mut b = [0u8; 8];
++        assert!(self.read(addr, &mut b));
++        u64::from_le_bytes(b)
++    }
++
++    fn write_u64(&self, addr: u64, val: u64) {
++        assert!(self.write(addr, &val.to_le_bytes()));
++    }
++}
++
++impl Drop for OwnedMem {
++    fn drop(&mut self) {
++        #[cfg(target_os = "windows")]
++        unsafe {
++            unsafe extern "system" {
++                fn VirtualFree(a: *mut c_void, b: usize, t: u32) -> i32;
++            }
++            let _ = VirtualFree(self.ptr, 0, 0x8000);
++        }
++        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        unsafe {
++            unsafe extern "C" {
++                fn munmap(a: *mut c_void, b: usize) -> i32;
++            }
++            let _ = munmap(self.ptr, self.bytes);
++        }
++    }
++}
++
++const fn pte_leaf(pa: u64, writable: bool) -> u64 {
++    let ap = if writable { 0 } else { 1u64 << 7 };
++    (pa & !((PAGE as u64) - 1)) | 3 | (3 << 8) | (1 << 10) | ap
++}
++
++struct Tables {
++    pt_mem: Arc<OwnedMem>,
++    pt_next: usize,
++    root0: u64,
++    root1: u64,
++}
++
++impl Tables {
++    fn new(regions: &[&OwnedMem]) -> Self {
++        let pt_mem = Arc::new(OwnedMem::data(64 * PAGE));
++        let mut t = Self {
++            pt_mem,
++            pt_next: 0,
++            root0: 0,
++            root1: 0,
++        };
++        t.root0 = t.alloc();
++        t.root1 = t.alloc();
++        let pt_addr = t.pt_mem.addr();
++        let pt_bytes = t.pt_mem.bytes;
++        for off in (0..pt_bytes).step_by(PAGE) {
++            let va = pt_addr + off as u64;
++            let _ = t.map_in_root(t.root0, va, va, true);
++        }
++        for reg in regions {
++            for off in (0..reg.bytes).step_by(PAGE) {
++                let va = reg.addr() + off as u64;
++                let _ = t.map_in_root(t.root0, va, va, true);
++            }
++        }
++        t
++    }
++
++    fn alloc(&mut self) -> u64 {
++        assert!(self.pt_next + PAGE <= self.pt_mem.bytes, "page-table arena exhausted");
++        let addr = self.pt_mem.addr() + self.pt_next as u64;
++        self.pt_next += PAGE;
++        addr
++    }
++
++    fn map_in_root(&mut self, root: u64, va: u64, pa: u64, writable: bool) -> u64 {
++        let mut cur = root;
++        for &shift in &[36u32, 25u32] {
++            let idx = ((va >> shift) as usize) & (PAGE / 8 - 1);
++            let slot = cur + (idx * 8) as u64;
++            let mut entry = self.pt_mem.read_u64(slot);
++            if entry == 0 {
++                entry = self.alloc() | 3;
++                self.pt_mem.write_u64(slot, entry);
++            }
++            cur = entry & !((PAGE as u64) - 1);
++        }
++        let leaf = ((va >> 14) as usize) & (PAGE / 8 - 1);
++        let leaf_slot = cur + (leaf * 8) as u64;
++        self.pt_mem.write_u64(leaf_slot, pte_leaf(pa, writable));
++        leaf_slot
++    }
++
++    fn map_ttbr0(&mut self, va: u64, pa: u64, writable: bool) -> u64 {
++        self.map_in_root(self.root0, va, pa, writable)
++    }
++
++    fn map_ttbr1(&mut self, va: u64, pa: u64, writable: bool) -> u64 {
++        self.map_in_root(self.root1, va, pa, writable)
++    }
++}
++
++struct NoKick;
++impl Kick for NoKick {
++    fn kick(&self, _pe: usize) {}
++}
++
++struct ActiveRun {
++    host: *mut TestHost,
++    block_base: usize,
++    recovery_rsp: u64,
++    fault: Option<NativeFault>,
++}
++
++thread_local! {
++    static ACTIVE_RUN: Cell<*mut ActiveRun> = const { Cell::new(core::ptr::null_mut()) };
++}
++
++#[repr(C)]
++struct SavedHelperRegs {
++    rax: u64,
++    rcx: u64,
++    rdx: u64,
++    rbx: u64,
++    rbp: u64,
++    rsi: u64,
++    rdi: u64,
++    r8: u64,
++    r9: u64,
++    r10: u64,
++    r11: u64,
++    r12: u64,
++    r13: u64,
++    r14: u64,
++    r15: u64,
++    ret: u64,
++}
++
++unsafe extern "sysv64" fn get_active_recovery_rsp() -> u64 {
++    let ptr = ACTIVE_RUN.with(|c| c.get());
++    assert!(!ptr.is_null(), "get_active_recovery_rsp outside ActiveRun");
++    unsafe { (*ptr).recovery_rsp }
++}
++
++unsafe extern "sysv64" fn translate_helper_rust(saved: *mut SavedHelperRegs) -> u64 {
++    let active_ptr = ACTIVE_RUN.with(|c| c.get());
++    assert!(!active_ptr.is_null(), "translation helper called outside ActiveRun");
++    let active = unsafe { &mut *active_ptr };
++    let host = unsafe { &mut *active.host };
++    let saved_ref = unsafe { &*saved };
++    let desc = unsafe { (saved_ref.ret as *const [u8; 2]).read_unaligned() };
++    let bytes = u64::from(desc[0]);
++    let flags = desc[1];
++    let write = flags & 1 != 0;
++    let unprivileged = flags & 2 != 0;
++    let address = saved_ref.rcx;
++    let view = 0u8;
++
++    match host.tlb.lookup(address, bytes, write, view) {
++        Lookup::Direct(h) => {
++            host.tlb_hits.fetch_add(1, Ordering::Relaxed);
++            h
++        }
++        Lookup::Miss { address: missing } => {
++            host.tlb_misses.fetch_add(1, Ordering::Relaxed);
++            let controls = host.regime.as_ref().expect("set_regime before translated access").controls;
++            struct HostTables<'a>(&'a TestHost);
++            impl mmu::TableMemory for HostTables<'_> {
++                fn read_descriptor(&mut self, physical: u64) -> Option<u64> {
++                    let mut b = [0u8; 8];
++                    self.0.tables.lock().unwrap().pt_mem.read(physical, &mut b).then(|| u64::from_le_bytes(b))
++                }
++                fn update_descriptor(&mut self, _physical: u64, _old: u64, _new: u64) -> Option<bool> {
++                    None
++                }
++            }
++            let access = if write { mmu::Access::Write } else { mmu::Access::Read };
++            let requester = mmu::Requester { el: 1, pan: false, unprivileged, guarded: false };
++            match mmu::translate_tables(&controls, missing, access, requester, &mut HostTables(host)) {
++                mmu::Outcome::Mapped(tr) => {
++                    let host_page = tr.physical & !(DTLB_PAGE - 1);
++                    assert!(
++                        host.regions.iter().any(|r| r.contains(host_page, DTLB_PAGE as usize)),
++                        "translated physical page {host_page:#x} not in host regions"
++                    );
++                    host.tlb.fill(missing, host_page, tr.writable, view);
++                    host_page + (address & (DTLB_PAGE - 1))
++                }
++                mmu::Outcome::Fault(_) | mmu::Outcome::Unsupported(_) => {
++                    let rsp = (&raw const saved_ref.ret as u64) + 8;
++                    active.fault = Some(NativeFault {
++                        origin: NativeFaultOrigin::TranslatedHelper,
++                        offset: (saved_ref.ret as usize).wrapping_sub(active.block_base),
++                        address: missing,
++                        write,
++                        cause: FaultCause::NonCanonical,
++                        trap: 0,
++                        error_code: 0,
++                        spills: HostSpillSnapshot::new(),
++                        registers: HostGprSnapshot::legacy([
++                            saved_ref.rax,
++                            saved_ref.rcx,
++                            saved_ref.rdx,
++                            saved_ref.rbx,
++                            rsp,
++                            saved_ref.rbp,
++                            saved_ref.rsi,
++                            saved_ref.rdi,
++                            saved_ref.r8,
++                            saved_ref.r9,
++                            saved_ref.r10,
++                            saved_ref.r11,
++                            saved_ref.r12,
++                            saved_ref.r13,
++                            saved_ref.r14,
++                            saved_ref.r15,
++                        ]),
++                    });
++                    0
++                }
++            }
++        }
++        Lookup::Split { .. } => panic!("unexpected split page lookup in test at {address:#x}"),
++    }
++}
++
++global_asm!(
++    r#"
++.global test_translation_helper
++test_translation_helper:
++    push r15
++    push r14
++    push r13
++    push r12
++    push r11
++    push r10
++    push r9
++    push r8
++    push rdi
++    push rsi
++    push rbp
++    push rbx
++    push rdx
++    push rcx
++    push rax
++    mov rdi, rsp
++    mov rbp, rsp
++    and rsp, -16
++    call {translate}
++    mov rsp, rbp
++    test rax, rax
++    jz test_native_recover
++    mov [rsp], rax
++    pop rax
++    pop rcx
++    pop rdx
++    pop rbx
++    pop rbp
++    pop rsi
++    pop rdi
++    pop r8
++    pop r9
++    pop r10
++    pop r11
++    pop r12
++    pop r13
++    pop r14
++    pop r15
++    add qword ptr [rsp], 2
++    ret
++
++.global test_native_recover
++test_native_recover:
++    and rsp, -16
++    call {recovery_rsp}
++    mov rsp, rax
++    xor eax, eax
++    mov rdx, -1
++    pop r15
++    pop r14
++    pop r13
++    pop r12
++    pop rbx
++    pop rbp
++    ret
++"#,
++    translate = sym translate_helper_rust,
++    recovery_rsp = sym get_active_recovery_rsp,
++);
++
++unsafe extern "sysv64" {
++    fn test_translation_helper();
++    fn test_native_recover();
++}
++
++static HELPER_SLOT: unsafe extern "sysv64" fn() = test_translation_helper;
++
++#[cfg(target_os = "windows")]
++fn ensure_veh_registered() {
++    static ONCE: Once = Once::new();
++    ONCE.call_once(|| {
++        unsafe extern "system" {
++            fn AddVectoredExceptionHandler(
++                first: u32,
++                handler: unsafe extern "system" fn(*mut c_void) -> i32,
++            ) -> *mut c_void;
++        }
++        unsafe extern "system" fn handler(info: *mut c_void) -> i32 {
++            let ex_rec = unsafe { *(info as *const *const u32) };
++            let code = unsafe { *ex_rec };
++            if code != 0xC000_001D {
++                return 0;
++            }
++            let active_ptr = ACTIVE_RUN.with(|c| c.get());
++            if active_ptr.is_null() {
++                return 0;
++            }
++            let active = unsafe { &mut *active_ptr };
++            let ctx = unsafe { *((info as *const *mut u8).add(1)) };
++            let rip = unsafe { *(ctx.add(248) as *const u64) };
++            let host = unsafe { &*active.host };
++            if !host.code.iter().any(|c| c.contains(rip, 1)) {
++                return 0;
++            }
++            let mut gprs = [0u64; 16];
++            for (i, dst) in gprs.iter_mut().enumerate() {
++                *dst = unsafe { *(ctx.add(120 + i * 8) as *const u64) };
++            }
++            active.fault = Some(NativeFault {
++                origin: NativeFaultOrigin::Exception,
++                offset: (rip as usize).wrapping_sub(active.block_base),
++                address: 0,
++                write: false,
++                cause: FaultCause::InvalidOpcode,
++                trap: 6,
++                error_code: 0,
++                spills: HostSpillSnapshot::new(),
++                registers: HostGprSnapshot::legacy(gprs),
++            });
++            unsafe {
++                *(ctx.add(248) as *mut u64) = test_native_recover as *const () as usize as u64;
++            }
++            -1
++        }
++        let handle = unsafe { AddVectoredExceptionHandler(1, handler) };
++        assert!(!handle.is_null(), "AddVectoredExceptionHandler failed");
++    });
++}
++
++#[cfg(not(target_os = "windows"))]
++fn ensure_veh_registered() {}
++
++struct TestHost {
++    regions: Vec<Arc<OwnedMem>>,
++    tables: Arc<Mutex<Tables>>,
++    code: Vec<OwnedMem>,
++    entry: OwnedMem,
++    tlb: Tlb,
++    regime: Option<Regime>,
++    placement: mmu::placement::Placement,
++    helper_slot: Option<u64>,
++    tlbi_invalidations: Arc<AtomicUsize>,
++    tlb_hits: Arc<AtomicUsize>,
++    tlb_misses: Arc<AtomicUsize>,
++    now: u64,
++}
++
++impl TestHost {
++    fn new(
++        regions: Vec<Arc<OwnedMem>>,
++        tables: Arc<Mutex<Tables>>,
++        placement: mmu::placement::Placement,
++        helper_slot: Option<u64>,
++    ) -> Self {
++        ensure_veh_registered();
++        const SAVE: [u8; 13] = [
++            0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
++            0x48, 0x89, 0x26, // mov [rsi], rsp
++        ];
++        const RESTORE: [u8; 11] = [
++            0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d, 0xc3,
++        ];
++        let entry = pinned::entry();
++        assert_eq!(entry.last().copied(), Some(0xc3));
++        let mut trampoline = SAVE.to_vec();
++        trampoline.extend_from_slice(&entry[..entry.len() - 1]);
++        trampoline.extend_from_slice(&RESTORE);
++        Self {
++            regions,
++            tables,
++            code: Vec::new(),
++            entry: OwnedMem::code(&trampoline),
++            tlb: Tlb::default(),
++            regime: None,
++            placement,
++            helper_slot,
++            tlbi_invalidations: Arc::new(AtomicUsize::new(0)),
++            tlb_hits: Arc::new(AtomicUsize::new(0)),
++            tlb_misses: Arc::new(AtomicUsize::new(0)),
++            now: 0,
++        }
++    }
++}
++
++impl Host for TestHost {
++    fn read_ram(&mut self, addr: u64, out: &mut [u8]) -> bool {
++        self.tables.lock().unwrap().pt_mem.read(addr, out)
++            || self.regions.iter().any(|r| r.read(addr, out))
++    }
++
++    fn write_ram(&mut self, addr: u64, bytes: &[u8]) -> bool {
++        self.tables.lock().unwrap().pt_mem.write(addr, bytes)
++            || self.regions.iter().any(|r| r.write(addr, bytes))
++    }
++
++    fn install(&mut self, bytes: &[u8]) -> Result<NativeCode, InstallError> {
++        let mem = OwnedMem::code(bytes);
++        let addr = mem.addr() as usize;
++        self.code.push(mem);
++        Ok(NativeCode(addr))
++    }
++
++    fn patch(&mut self, native: NativeCode, bytes: &[u8]) {
++        let mem = self
++            .code
++            .iter_mut()
++            .find(|c| c.contains(native.0 as u64, bytes.len()))
++            .expect("patch range");
++        mem.protect_rw();
++        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), native.0 as *mut u8, bytes.len()) };
++        mem.protect_rx();
++    }
++
++    fn read_native(&mut self, code: NativeCode, bytes: &mut [u8]) -> bool {
++        self.code.iter().any(|c| c.read(code.0 as u64, bytes))
++    }
++
++    fn discard_code(&mut self) {
++        self.code.clear();
++    }
++
++    unsafe fn execute(&mut self, code: NativeCode, state: &mut GuestState) -> NativeExit {
++        type EnterFn = unsafe extern "sysv64" fn(*mut GuestState, *mut u64, u64, usize) -> u128;
++        let mut active = ActiveRun {
++            host: self as *mut TestHost,
++            block_base: code.0,
++            recovery_rsp: 0,
++            fault: None,
++        };
++        struct Guard(*mut ActiveRun);
++        impl Drop for Guard {
++            fn drop(&mut self) {
++                ACTIVE_RUN.with(|c| c.set(self.0));
++            }
++        }
++        let prev = ACTIVE_RUN.with(|c| c.replace(&raw mut active));
++        let _guard = Guard(prev);
++        let f: EnterFn = unsafe { core::mem::transmute(self.entry.addr() as usize) };
++        let ret = unsafe { f(state, &raw mut active.recovery_rsp, 0, code.0) };
++        if (ret >> 64) as u64 == u64::MAX {
++            NativeExit::Fault(active.fault.take().expect("fault recorded on recovery"))
++        } else {
++            NativeExit::Exit {
++                next_pc: ret as u64,
++                kind: (ret >> 64) as u64,
++            }
++        }
++    }
++
++    fn placement(&self) -> mmu::placement::Placement {
++        self.placement
++    }
++
++    fn translation_helper(&self) -> Option<u64> {
++        self.helper_slot
++    }
++
++    fn set_regime(&mut self, regime: &Regime) {
++        self.regime = Some(*regime);
++        self.tlb.clear();
++    }
++
++    fn invalidate_translations(&mut self) {
++        self.tlb.clear();
++        self.tlbi_invalidations.fetch_add(1, Ordering::AcqRel);
++    }
++
++    fn invalidate_reach(&mut self, reach: mmu::tlbi::Reach, _everywhere: mmu::tlbi::Everywhere) {
++        if reach != mmu::tlbi::Reach::Nothing {
++            self.tlb.clear();
++            self.tlbi_invalidations.fetch_add(1, Ordering::AcqRel);
++        }
++    }
++
++    fn counter(&mut self) -> u64 {
++        self.now = self.now.wrapping_add(1_000);
++        self.now
++    }
++
++    fn arm_timer(&mut self, _: Option<u64>) {}
++
++    fn relax(&mut self) {
++        std::thread::yield_now();
++    }
++
++    fn wait_for_interrupt(&mut self) {
++        std::thread::yield_now();
++    }
++}
++
++fn boot_pe_to_el1(
++    pe: &mut Machine<TestHost, NoDevices>,
++    boot_pc: u64,
++    target_pc: u64,
++    asid: u64,
++    root0: u64,
++    root1: u64,
++    vbar_addr: u64,
++    tcr: u64,
++) {
++    pe.cpu.pc = boot_pc;
++    pe.cpu.state.x[0] = (1 << 31) | (1 << 34) | (1 << 40) | (1 << 41); // HCR_EL2: RW | E2H | APK | API
++    pe.cpu.state.x[1] = 3 << 20;                           // CPACR_EL1: FPEN
++    pe.cpu.state.x[2] = 0xff;                              // MAIR_EL1
++    pe.cpu.state.x[3] = tcr;                               // TCR_EL1
++    pe.cpu.state.x[4] = (asid << 48) | root0;              // TTBR0_EL1
++    pe.cpu.state.x[5] = root1;                             // TTBR1_EL1
++    pe.cpu.state.x[6] = vbar_addr;                         // VBAR_EL1
++    pe.cpu.state.x[7] = 1 | (1 << 2) | (1 << 12);          // SCTLR_EL1: M | C | I
++    pe.cpu.state.x[8] = 0x3c5;                             // SPSR_EL2: EL1h, DAIF masked
++    pe.cpu.state.x[9] = target_pc;                         // Final EL1 target PC
++    pe.cpu.state.x[10] = boot_pc + 0x14;                   // ELR_EL2 -> EL1h stage
++    pe.set_breakpoints(&[target_pc]);
++    let stop = pe.run(pe.statistics.blocks + 32);
++    assert_eq!(stop, Stop::Breakpoint(target_pc), "EL2->EL1h boot failed: {stop:?}");
++    assert_eq!(pe.cpu.pstate.el, 1);
++    assert_ne!(pe.cpu.read(Register::SCTLR_EL1) & 1, 0, "SCTLR_EL1.M must be 1");
++    assert_eq!(pe.cpu.read(Register::TTBR0_EL1), (asid << 48) | root0);
++    assert_eq!(pe.cpu.read(Register::TTBR1_EL1), root1);
++    assert_eq!(pe.cpu.read(Register::VBAR_EL1), vbar_addr);
++    pe.cpu.state.x[0..11].fill(0);
++    pe.set_breakpoints(&[]);
++    pe.statistics = Default::default();
++    pe.host.tlbi_invalidations.store(0, Ordering::Release);
++    pe.host.tlb_hits.store(0, Ordering::Release);
++    pe.host.tlb_misses.store(0, Ordering::Release);
++}
++
++fn set_bps(pe: &mut Machine<TestHost, NoDevices>, default_vbar_addr: u64, bps: &[u64]) {
++    let mut all = Vec::with_capacity(bps.len() + 16);
++    all.extend_from_slice(bps);
++    for i in 0..16u64 {
++        all.push(default_vbar_addr + i * 0x80);
++    }
++    all.sort_unstable();
++    all.dedup();
++    pe.set_breakpoints(&all);
++}
++
++struct TwoPeSetup {
++    pe0: Machine<TestHost, NoDevices>,
++    pe1: Machine<TestHost, NoDevices>,
++    hub: Arc<Hub>,
++    tables: Arc<Mutex<Tables>>,
++    data: Arc<OwnedMem>,
++    pc0: u64,
++    pc1: u64,
++    default_vbar_addr: u64,
++}
++
++fn setup_two_pes_with(
++    words_pe0: &[u32],
++    words_pe1: &[u32],
++    extra_regions: Vec<Arc<OwnedMem>>,
++    asids: [u64; 2],
++    placement: mmu::placement::Placement,
++    helper_slot: Option<u64>,
++    custom_vbar_pe1: Option<u64>,
++) -> TwoPeSetup {
++    let encode = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
++    let code0 = Arc::new(OwnedMem::data(BYTES));
++    let code1 = Arc::new(OwnedMem::data(BYTES));
++    let data = Arc::new(OwnedMem::data(BYTES));
++    let boot_mem = Arc::new(OwnedMem::data(PAGE));
++    let default_vbar = Arc::new(OwnedMem::data(PAGE));
++    assert!(code0.write(code0.addr(), &encode(words_pe0)));
++    assert!(code1.write(code1.addr(), &encode(words_pe1)));
++
++    let boot_words: [u32; 15] = [
++        // At EL2 (VHE E2H=1): configure HCR_EL2 and ERET to EL1h at boot_pc + 0x14
++        0xd51c_1100, // 0x00: msr hcr_el2, x0
++        0xd51c_4008, // 0x04: msr spsr_el2, x8
++        0xd51c_402a, // 0x08: msr elr_el2, x10
++        0xd503_3fdf, // 0x0c: isb
++        0xd69f_03e0, // 0x10: eret
++        // Now in EL1h: write *_EL1 registers directly
++        0xd518_1041, // 0x14: msr cpacr_el1, x1
++        0xd518_a202, // 0x18: msr mair_el1, x2
++        0xd518_2043, // 0x1c: msr tcr_el1, x3
++        0xd518_2004, // 0x20: msr ttbr0_el1, x4
++        0xd518_2025, // 0x24: msr ttbr1_el1, x5
++        0xd518_c006, // 0x28: msr vbar_el1, x6
++        0xd518_1007, // 0x2c: msr sctlr_el1, x7
++        0xd503_3b9f, // 0x30: dsb ish
++        0xd503_3fdf, // 0x34: isb
++        0xd61f_0120, // 0x38: br x9
++    ];
++    assert!(boot_mem.write(boot_mem.addr(), &encode(&boot_words)));
++    for i in 0..16u64 {
++        assert!(default_vbar.write(default_vbar.addr() + i * 0x80, &0xd503_201f_u32.to_le_bytes()));
++    }
++
++    let mut regions = vec![
++        Arc::clone(&code0),
++        Arc::clone(&code1),
++        Arc::clone(&data),
++        Arc::clone(&boot_mem),
++        Arc::clone(&default_vbar),
++    ];
++    regions.extend(extra_regions);
++    for r in &regions {
++        assert!(r.addr() != 0 && r.addr() < (1 << 47));
++    }
++    let region_refs: Vec<&OwnedMem> = regions.iter().map(|r| r.as_ref()).collect();
++    let tables = Arc::new(Mutex::new(Tables::new(&region_refs)));
++    let (root0, root1) = {
++        let guard = tables.lock().unwrap();
++        (guard.root0, guard.root1)
++    };
++    let chip = Chip::AppleM2;
++    let target = TargetCpu::Baseline;
++    let pstate_el2 = Pstate::reset(2);
++
++    // Enable both TTBR0_EL1 (T0SZ=17, TG0=16KiB) and TTBR1_EL1 (T1SZ=17, TG1=16KiB, EPD1=0).
++    let tcr = 17
++        | (1 << 8)
++        | (1 << 10)
++        | (3 << 12)
++        | (2 << 14)
++        | (17 << 16)
++        | (1 << 24)
++        | (1 << 26)
++        | (3 << 28)
++        | (1 << 30)
++        | (5 << 32);
++
++    let mut fixed = identification::derive(chip, target, true, identification::Speculation::NONE);
++    fixed.push((encodings::MIDR_EL1, 0x611f_0320));
++    fixed.push((encodings::DCZID_EL0, 4));
++    let processors: Vec<Identity> = (0..2)
++        .map(|pe| Identity {
++            midr: 0x611f_0320,
++            mpidr: 0x8000_0000 | ((pe as u64) << 8),
++            clock: None,
++            caches: None,
++        })
++        .collect();
++    let profile = CpuProfile {
++        name: "dsb-tlbi-correctness-test",
++        chip,
++        counter_frequency: 24_000_000,
++        fixed,
++        processors,
++    };
++
++    let cpu0 = Cpu::of(chip, boot_mem.addr(), pstate_el2);
++    let host0 = TestHost::new(regions.clone(), Arc::clone(&tables), placement, helper_slot);
++    let mut pe0 = Machine::new(cpu0, host0, NoDevices, profile, target);
++    pe0.set_regions(false);
++    let hub = Hub::new(2, NoKick);
++    pe0.enter_parallel(Arc::clone(&hub)).expect("pe0 enter_parallel");
++
++    let worker: WorkerProfile = pe0.worker_profile();
++    let core_locks = Arc::clone(&pe0.cpu.core_locks);
++    let cpu1 = Cpu::of(worker.chip(), boot_mem.addr(), pstate_el2);
++    let host1 = TestHost::new(regions, Arc::clone(&tables), placement, helper_slot);
++    let mut pe1 = worker
++        .start(cpu1, host1, NoDevices, 1)
++        .expect("pe1 worker start");
++    pe1.set_regions(false);
++    pe1.start_parallel(Arc::clone(&hub), core_locks, boot_mem.addr())
++        .expect("pe1 start_parallel");
++
++    let pc0 = code0.addr();
++    let pc1 = code1.addr();
++    let default_vbar_addr = default_vbar.addr();
++    boot_pe_to_el1(
++        &mut pe0,
++        boot_mem.addr(),
++        pc0,
++        asids[0],
++        root0,
++        root1,
++        default_vbar_addr,
++        tcr,
++    );
++    boot_pe_to_el1(
++        &mut pe1,
++        boot_mem.addr(),
++        pc1,
++        asids[1],
++        root0,
++        root1,
++        custom_vbar_pe1.unwrap_or(default_vbar_addr),
++        tcr,
++    );
++
++    TwoPeSetup {
++        pe0,
++        pe1,
++        hub,
++        tables,
++        data,
++        pc0,
++        pc1,
++        default_vbar_addr,
++    }
++}
++
++const fn cbz(reg: u32, off_bytes: i32) -> u32 {
++    0xb400_0000 | ((((off_bytes / 4) as u32) & 0x7ffff) << 5) | reg
++}
++
++const fn b_ne(off_bytes: i32) -> u32 {
++    0x5400_0001 | ((((off_bytes / 4) as u32) & 0x7ffff) << 5)
++}
++
++const fn movz_x(rd: u32, imm16: u16) -> u32 {
++    0xd280_0000 | ((imm16 as u32) << 5) | rd
++}
++
++/// Test 1 (cross-version): PE 0 publishes monotonic epochs across `TLBI VAALE1IS; DSB ISH`
++/// while PE 1 actively executes compiled EL1 code checking monotonic store-before-barrier visibility.
++#[test]
++fn two_vcpu_concurrent_tlbi_vaale1is_and_dsb_ish_preserve_visibility_and_completion() {
++    let words_pe0 = [
++        0xd503_3b9f, // dsb ish
++        0xf900_0044, // str x4, [x2]
++        0xd508_83e0, // tlbi vaale1is, x0
++        0xd503_3b9f, // dsb ish
++        0xf900_0064, // str x4, [x3]
++        0x9100_0484, // add x4, x4, #1
++        0xf100_0421, // subs x1, x1, #1
++        b_ne(-24),
++        0xd503_201f, // nop
++    ];
++    let words_pe1 = [
++        0xf940_0066, // ldr x6, [x3]
++        0xd503_399f, // dsb ishld
++        0xf940_0045, // ldr x5, [x2]
++        0xeb06_00bf, // cmp x5, x6
++        0x5400_0043, // b.lo +8
++        0xd503_201f, // ok bp at pc1 + 20
++        0xd280_0027, // mov x7, #1
++        0xd503_201f, // fail bp at pc1 + 28
++    ];
++
++    let TwoPeSetup {
++        mut pe0,
++        mut pe1,
++        hub,
++        tables: _,
++        data,
++        pc0,
++        pc1,
++        default_vbar_addr,
++    } = setup_two_pes_with(
++        &words_pe0,
++        &words_pe1,
++        Vec::new(),
++        [1, 5],
++        mmu::placement::Placement::FourLevel { slices: 2 },
++        None,
++        None,
++    );
++    let data_slot = data.addr();
++    let pub_slot = data.addr() + 64;
++
++    let done = Arc::new(AtomicBool::new(false));
++    let started = Arc::new(AtomicBool::new(false));
++    let done_pe1 = Arc::clone(&done);
++    let started_pe1 = Arc::clone(&started);
++    let hub1 = Arc::clone(&hub);
++    let handle1 = std::thread::spawn(move || {
++        pe1.cpu.state.x[2] = data_slot;
++        pe1.cpu.state.x[3] = pub_slot;
++        pe1.cpu.state.x[7] = 0;
++        set_bps(&mut pe1, default_vbar_addr, &[pc1 + 20, pc1 + 28]);
++        while !done_pe1.load(Ordering::Acquire) {
++            pe1.cpu.pc = pc1;
++            let b = pe1.statistics.blocks;
++            let stop = pe1.run(b + 8);
++            assert_eq!(stop, Stop::Breakpoint(pc1 + 20), "PE 1 observed stale store before DSB ISH! stop={stop:?}");
++            started_pe1.store(true, Ordering::Release);
++        }
++        hub1.set_live(1, false);
++        pe1
++    });
++
++    while !started.load(Ordering::Acquire) {
++        std::thread::yield_now();
++    }
++    pe0.cpu.pc = pc0;
++    pe0.cpu.state.x[0] = ((0xffff_fe00_0000_0000u64) >> 12) & ((1u64 << 44) - 1);
++    pe0.cpu.state.x[1] = 300;
++    pe0.cpu.state.x[2] = data_slot;
++    pe0.cpu.state.x[3] = pub_slot;
++    pe0.cpu.state.x[4] = 1;
++    set_bps(&mut pe0, default_vbar_addr, &[pc0 + 32]);
++    assert_eq!(pe0.run(pe0.statistics.blocks + 4096), Stop::Breakpoint(pc0 + 32));
++
++    done.store(true, Ordering::Release);
++    let pe1 = handle1.join().unwrap();
++
++    assert_eq!(pe1.cpu.state.x[7], 0);
++    assert!(pe0.host.tlbi_invalidations.load(Ordering::Acquire) >= 300);
++    assert!(pe1.host.tlbi_invalidations.load(Ordering::Acquire) > 0);
++    assert_eq!(pe0.statistics.degraded, 0);
++    assert_eq!(pe1.statistics.degraded, 0);
++    println!(
++        "PASS visibility_and_completion: pe0_tlbi={} pe1_tlbi={}",
++        pe0.host.tlbi_invalidations.load(Ordering::Acquire),
++        pe1.host.tlbi_invalidations.load(Ordering::Acquire)
++    );
++}
++
++/// Test 2 (Requirement 1a): PE 1 warms its cached per-PE software DTLB with `VA_TEST -> page_a`
++/// and hits the cached entry (`tlb_hits >= 1`). Across 32 synchronized rounds, PE 0 rewrites the
++/// TTBR1 L3 PTE to point to an alternate physical page holding a fresh value and executes
++/// `DSB ISHST; TLBI VAALE1IS; DSB ISH` while PE 1 runs. After barrier completion, PE 1 reads
++/// the new physical page's fresh value.
++#[test]
++fn two_vcpu_cached_tlb_remap_reads_new_physical_page_after_tlbi_dsb_ish() {
++    let page_a = Arc::new(OwnedMem::data(PAGE));
++    let page_b = Arc::new(OwnedMem::data(PAGE));
++    page_a.write_u64(page_a.addr(), 0x1111_2222_3333_4444);
++    page_b.write_u64(page_b.addr(), 0xaaaa_bbbb_cccc_dddd);
++
++    let words_pe1 = [
++        0xf940_0005, // 0x00: ldr x5, [x0]
++        0xf940_0006, // 0x04: ldr x6, [x0]
++        0xeb06_00bf, // 0x08: cmp x5, x6
++        b_ne(0x54 - 0x0c),
++        0xf900_0041, // 0x10: str x1, [x2]         (ready = 1)
++        0xd503_3b9f, // 0x14: dsb ish
++        0xf900_01c1, // 0x18: str x1, [x14]        (spin_active = 1)
++        movz_x(15, 2048), // 0x1c
++        0xf100_05ef, // 0x20: subs x15, x15, #1
++        b_ne(-4),    // 0x24
++        0xf940_0067, // 0x28: ldr x7, [x3]         (epoch)
++        0xcb0c_00ef, // 0x2c: sub x15, x7, x12
++        cbz(15, 0x50 - 0x30),
++        0xf940_0008, // 0x34: ldr x8, [x0]         (load VA_TEST after PE0 TLBI+DSB)
++        0xd503_399f, // 0x38: dsb ishld
++        0xf940_0089, // 0x3c: ldr x9, [x4]         (expected_val)
++        0xeb09_011f, // 0x40: cmp x8, x9
++        b_ne(0x54 - 0x44),
++        0xaa07_03ec, // 0x48: mov x12, x7          (last_seen = epoch)
++        0xf900_01a7, // 0x4c: str x7, [x13]        (ack_epoch = epoch)
++        0xd503_201f, // 0x50: step_bp
++        0xd503_201f, // 0x54: fail_bp
++    ];
++
++    let words_pe0 = [
++        0xd503_3b9f, // 0x00: dsb ish
++        0xf900_0041, // 0x04: str x1, [x2]         (*phys_page = new_val)
++        0xf900_00e1, // 0x08: str x1, [x7]         (*expected_val = new_val)
++        0xf900_0064, // 0x0c: str x4, [x3]         (*pte_slot = new_pte)
++        0xd503_3a9f, // 0x10: dsb ishst
++        0xd508_83e0, // 0x14: tlbi vaale1is, x0
++        0xd503_3b9f, // 0x18: dsb ish
++        0xf900_00a6, // 0x1c: str x6, [x5]         (*epoch = round)
++        0xd503_201f, // 0x20: done_bp
++    ];
++
++    let helper_ptr = &raw const HELPER_SLOT as u64;
++    let TwoPeSetup {
++        mut pe0,
++        mut pe1,
++        hub,
++        tables,
++        data,
++        pc0,
++        pc1,
++        default_vbar_addr,
++    } = setup_two_pes_with(
++        &words_pe0,
++        &words_pe1,
++        vec![Arc::clone(&page_a), Arc::clone(&page_b)],
++        [1, 1],
++        mmu::placement::Placement::FourLevel { slices: 2 },
++        Some(helper_ptr),
++        None,
++    );
++    let pte_slot = tables.lock().unwrap().map_ttbr1(VA_TEST, page_a.addr(), true);
++
++    let ready_addr = data.addr();
++    let epoch_addr = data.addr() + 64;
++    let expected_addr = data.addr() + 128;
++    let ack_addr = data.addr() + 192;
++    let spin_addr = data.addr() + 256;
++
++    pe1.cpu.state.x[0] = VA_TEST;
++    pe1.cpu.state.x[1] = 1;
++    pe1.cpu.state.x[2] = ready_addr;
++    pe1.cpu.state.x[3] = epoch_addr;
++    pe1.cpu.state.x[4] = expected_addr;
++    pe1.cpu.state.x[12] = 0;
++    pe1.cpu.state.x[13] = ack_addr;
++    pe1.cpu.state.x[14] = spin_addr;
++    pe1.cpu.pc = pc1;
++
++    set_bps(&mut pe1, default_vbar_addr, &[pc1 + 0x50, pc1 + 0x54]);
++    let stop_w = pe1.run(pe1.statistics.blocks + 32768);
++    assert_eq!(stop_w, Stop::Breakpoint(pc1 + 0x50));
++    assert_eq!(data.read_u64(ready_addr), 1);
++    assert_eq!(pe1.cpu.state.x[5], 0x1111_2222_3333_4444);
++    assert_eq!(pe1.cpu.state.x[6], 0x1111_2222_3333_4444);
++    assert!(
++        pe1.host.tlb_hits.load(Ordering::Relaxed) >= 1,
++        "PE1 warmup must hit cached software DTLB"
++    );
++
++    let done = Arc::new(AtomicBool::new(false));
++    let acked = Arc::new(AtomicUsize::new(0));
++    let done1 = Arc::clone(&done);
++    let acked1 = Arc::clone(&acked);
++    let hub1 = Arc::clone(&hub);
++    let data1 = Arc::clone(&data);
++    let handle1 = std::thread::spawn(move || {
++        while !done1.load(Ordering::Relaxed) {
++            pe1.cpu.pc = pc1 + 0x18;
++            let b = pe1.statistics.blocks;
++            let stop = pe1.run(b + 32768);
++            assert_eq!(
++                stop,
++                Stop::Breakpoint(pc1 + 0x50),
++                "PE1 read stale physical page after TLBI+DSB! stop={stop:?} got={:#x} expected={:#x}",
++                pe1.cpu.state.x[8],
++                pe1.cpu.state.x[9]
++            );
++            let a = data1.read_u64(ack_addr) as usize;
++            if a > acked1.load(Ordering::Acquire) {
++                acked1.store(a, Ordering::Release);
++            }
++            std::thread::yield_now();
++        }
++        hub1.set_live(1, false);
++        pe1
++    });
++
++    set_bps(&mut pe0, default_vbar_addr, &[pc0 + 0x20]);
++    for round in 1u64..=32 {
++        data.write_u64(spin_addr, 0);
++        while data.read_u64(spin_addr) == 0 {
++            assert!(!handle1.is_finished(), "T2 PE1 worker exited unexpectedly");
++            std::thread::yield_now();
++        }
++        let phys = if round % 2 == 1 { page_b.addr() } else { page_a.addr() };
++        let val = 0x5000_0000_0000_0000u64 | round;
++        pe0.cpu.pc = pc0;
++        pe0.cpu.state.x[0] = (VA_TEST >> 12) & ((1u64 << 44) - 1);
++        pe0.cpu.state.x[1] = val;
++        pe0.cpu.state.x[2] = phys;
++        pe0.cpu.state.x[3] = pte_slot;
++        pe0.cpu.state.x[4] = pte_leaf(phys, true);
++        pe0.cpu.state.x[5] = epoch_addr;
++        pe0.cpu.state.x[6] = round;
++        pe0.cpu.state.x[7] = expected_addr;
++        assert_eq!(pe0.run(pe0.statistics.blocks + 256), Stop::Breakpoint(pc0 + 0x20));
++        while acked.load(Ordering::Acquire) < round as usize {
++            assert!(!handle1.is_finished(), "T2 PE1 worker exited unexpectedly waiting acked");
++            std::thread::yield_now();
++        }
++    }
++
++    done.store(true, Ordering::Release);
++    let pe1 = handle1.join().unwrap();
++    let tlbi_pe1 = pe1.host.tlbi_invalidations.load(Ordering::Acquire);
++    let misses_pe1 = pe1.host.tlb_misses.load(Ordering::Acquire);
++    let hits_pe1 = pe1.host.tlb_hits.load(Ordering::Acquire);
++    assert!(tlbi_pe1 >= 32);
++    assert!(misses_pe1 >= 33);
++    assert!(hits_pe1 >= 1);
++    assert_eq!(pe0.statistics.degraded, 0);
++    assert_eq!(pe1.statistics.degraded, 0);
++    println!("PASS cached_tlb_remap: rounds=32 pe1_tlbi={tlbi_pe1} hits={hits_pe1} misses={misses_pe1}");
++}
++
++/// Test 3 (Requirement 1b): PE 1 warms its cached per-PE software DTLB with EL1 RW access to `VA_TEST`,
++/// confirming two stores succeed and hit the cached writable DTLB entry. PE 0 then clears write
++/// permission (`AP[2:1] = 0b10` EL1 RO) and issues `DSB ISHST; TLBI VAALE1IS; DSB ISH` while PE 1
++/// runs. After barrier completion, PE 1 reads `VA_TEST` (succeeds) and stores to `VA_TEST` (must
++/// take a Level-3 synchronous Data Abort write permission fault to `VBAR_EL1 + 0x200`).
++#[test]
++fn two_vcpu_cached_tlb_write_permission_revoke_delivers_permission_abort_after_tlbi_dsb_ish() {
++    let target = Arc::new(OwnedMem::data(PAGE));
++    let vbar = Arc::new(OwnedMem::data(PAGE));
++    for i in 0..16u64 {
++        if i != 4 {
++            assert!(vbar.write(vbar.addr() + i * 0x80, &0xd503_201f_u32.to_le_bytes()));
++        }
++    }
++    let vec_handler: [u32; 5] = [
++        0xd538_520b, // mrs x11, esr_el1
++        0xd538_600c, // mrs x12, far_el1
++        0xd538_402d, // mrs x13, elr_el1
++        movz_x(14, 1),
++        0xd503_201f, // nop (trap bp at vbar + 0x210)
++    ];
++    let vec_bytes: Vec<u8> = vec_handler.iter().flat_map(|w| w.to_le_bytes()).collect();
++    assert!(vbar.write(vbar.addr() + 0x200, &vec_bytes));
++
++    let words_pe1 = [
++        0xf900_0001, // 0x00: str x1, [x0]         (promotes code1 page -> translated, fills writable DTLB)
++        0xf900_0002, // 0x04: str x2, [x0]         (hits cached writable DTLB!)
++        movz_x(5, 1), // 0x08
++        0xf900_0065, // 0x0c: str x5, [x3]         (ready = 1)
++        0xd503_3b9f, // 0x10: dsb ish
++        movz_x(7, 2048), // 0x14
++        0xf100_04e7, // 0x18: subs x7, x7, #1
++        b_ne(-4),    // 0x1c
++        0xf940_0086, // 0x20: ldr x6, [x4]         (go)
++        cbz(6, 0x38 - 0x24),
++        0xf940_000a, // 0x28: ldr x10, [x0]        (must still read 0x2222_3333_4444_5555)
++        0xd503_399f, // 0x2c: dsb ishld
++        0xf900_000f, // 0x30: str x15, [x0]        (store_pc = pc1 + 0x30 -> MUST fault!)
++        0xd503_201f, // 0x34: unexpected no-fault
++        0xd503_201f, // 0x38: idle step bp
++    ];
++
++    let words_pe0 = [
++        0xd503_3b9f, // 0x00: dsb ish
++        0xf900_0064, // 0x04: str x4, [x3]         (*pte_slot = RO PTE)
++        0xd503_3a9f, // 0x08: dsb ishst
++        0xd508_83e0, // 0x0c: tlbi vaale1is, x0
++        0xd503_3b9f, // 0x10: dsb ish
++        0xf900_00a6, // 0x14: str x6, [x5]         (*go = 1)
++        0xd503_201f, // 0x18: done_bp
++    ];
++
++    let helper_ptr = &raw const HELPER_SLOT as u64;
++    let TwoPeSetup {
++        mut pe0,
++        mut pe1,
++        hub,
++        tables,
++        data,
++        pc0,
++        pc1,
++        default_vbar_addr,
++    } = setup_two_pes_with(
++        &words_pe0,
++        &words_pe1,
++        vec![Arc::clone(&target), Arc::clone(&vbar)],
++        [1, 1],
++        mmu::placement::Placement::FourLevel { slices: 2 },
++        Some(helper_ptr),
++        Some(vbar.addr()),
++    );
++    let pte_slot = tables.lock().unwrap().map_ttbr1(VA_TEST, target.addr(), true);
++
++    let ready_addr = data.addr();
++    let go_addr = data.addr() + 64;
++    let store_pc = pc1 + 0x30;
++    let trap_bp = vbar.addr() + 0x210;
++
++    let mut pe1_bps = vec![pc1 + 0x38, pc1 + 0x34, trap_bp];
++    for i in 0..16u64 {
++        if i != 4 {
++            pe1_bps.push(vbar.addr() + i * 0x80);
++        }
++    }
++    pe1_bps.sort_unstable();
++    pe1_bps.dedup();
++
++    pe1.cpu.state.x[0] = VA_TEST;
++    pe1.cpu.state.x[1] = 0x1111_1111_1111_1111;
++    pe1.cpu.state.x[2] = 0x2222_3333_4444_5555;
++    pe1.cpu.state.x[3] = ready_addr;
++    pe1.cpu.state.x[4] = go_addr;
++    pe1.cpu.state.x[14] = 0;
++    pe1.cpu.state.x[15] = 0xdead_beef_cafe_f00d;
++    pe1.cpu.pc = pc1;
++    pe1.set_breakpoints(&pe1_bps);
++
++    let stop_w = pe1.run(pe1.statistics.blocks + 32768);
++    assert_eq!(stop_w, Stop::Breakpoint(pc1 + 0x38));
++    assert_eq!(data.read_u64(ready_addr), 1);
++    assert_eq!(target.read_u64(target.addr()), 0x2222_3333_4444_5555);
++    assert!(pe1.host.tlb_hits.load(Ordering::Relaxed) >= 1);
++
++    let handle1 = std::thread::spawn(move || {
++        loop {
++            pe1.cpu.pc = pc1 + 0x14;
++            let b = pe1.statistics.blocks;
++            let stop = pe1.run(b + 32768);
++            if stop == Stop::Breakpoint(trap_bp) {
++                hub.set_live(1, false);
++                return pe1;
++            }
++            assert_ne!(
++                stop,
++                Stop::Breakpoint(pc1 + 0x34),
++                "store after write-permission revoke bypassed permission check!"
++            );
++            assert_eq!(stop, Stop::Breakpoint(pc1 + 0x38), "unexpected stop={stop:?}");
++            std::thread::yield_now();
++        }
++    });
++
++    pe0.cpu.pc = pc0;
++    pe0.cpu.state.x[0] = (VA_TEST >> 12) & ((1u64 << 44) - 1);
++    pe0.cpu.state.x[3] = pte_slot;
++    pe0.cpu.state.x[4] = pte_leaf(target.addr(), false);
++    pe0.cpu.state.x[5] = go_addr;
++    pe0.cpu.state.x[6] = 1;
++    set_bps(&mut pe0, default_vbar_addr, &[pc0 + 0x18]);
++    assert_eq!(pe0.run(pe0.statistics.blocks + 32), Stop::Breakpoint(pc0 + 0x18));
++
++    let pe1 = handle1.join().unwrap();
++    let esr = pe1.cpu.state.x[11];
++    let far = pe1.cpu.state.x[12];
++    let elr = pe1.cpu.state.x[13];
++    let flag = pe1.cpu.state.x[14];
++    assert_eq!(flag, 1);
++    assert_eq!(pe1.cpu.state.x[10], 0x2222_3333_4444_5555);
++    assert_eq!(far, VA_TEST);
++    assert_eq!(elr, store_pc);
++    assert_eq!((esr >> 26) & 0x3f, 0x25, "expected Data Abort from current EL, esr={esr:#x}");
++    assert_eq!((esr >> 6) & 1, 1, "expected WnR=1 write fault, esr={esr:#x}");
++    assert_eq!(esr & 0x3f, 0x0f, "expected Level-3 Permission fault (0x0f), esr={esr:#x}");
++    assert_eq!(
++        target.read_u64(target.addr()),
++        0x2222_3333_4444_5555,
++        "denied write must not have modified backing physical page"
++    );
++    assert!(pe1.host.tlbi_invalidations.load(Ordering::Acquire) >= 1);
++    println!("PASS permission_revoke: far={far:#x} elr={elr:#x} esr={esr:#x} tlbi={}", pe1.host.tlbi_invalidations.load(Ordering::Acquire));
++}
++
++/// Test 4 (Requirement 2): Queue `IC IVAU` on PE 0 while PE 1 has compiled `p_code_new` &
++/// `p_code_old` and cached `VA_EXEC -> p_code_old` in its ITLB, then immediately issue
++/// broadcast `TLBI VAAE1IS` (NO DSB between `IC IVAU` and `TLBI`, so `Code` remains queued in
++/// `outgoing` and B's `post_tlb` dispatches `[Code, Tlb]` together) followed by `DSB ISH; ISB`.
++/// Confirms PE 1 executes the new instruction on the new translation across 17 rounds.
++#[test]
++fn two_vcpu_queued_ic_ivau_mixed_with_broadcast_tlbi_uses_new_translation_and_new_instruction() {
++    let p_code_old = Arc::new(OwnedMem::data(PAGE));
++    let p_code_new = Arc::new(OwnedMem::data(PAGE));
++    let encode = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
++    assert!(p_code_old.write(p_code_old.addr(), &encode(&[movz_x(10, 1), 0xd65f_03c0])));
++    assert!(p_code_new.write(p_code_new.addr(), &encode(&[movz_x(10, 2), 0xd65f_03c0])));
++
++    let words_pe1 = [
++        0xd63f_0000, // 0x00: blr x0
++        0xaa0a_03eb, // 0x04: mov x11, x10
++        0xd63f_0020, // 0x08: blr x1
++        0xd503_201f, // 0x0c: warmup_bp
++        movz_x(8, 1), // 0x10
++        0xf900_0068, // 0x14: str x8, [x3]
++        movz_x(9, 4096), // 0x18
++        0xf100_0529, // 0x1c: subs x9, x9, #1
++        b_ne(-4),    // 0x20
++        0xf940_0048, // 0x24: ldr x8, [x2]
++        0xcb0c_0108, // 0x28: sub x8, x8, x12
++        cbz(8, 0x40 - 0x2c),
++        0xd503_3fdf, // 0x30: isb
++        0xd63f_0020, // 0x34: blr x1
++        0xd503_399f, // 0x38: dsb ishld
++        0xd503_201f, // 0x3c: result_bp
++        0xd503_201f, // 0x40: idle_bp
++    ];
++
++    // No DSB between `ic ivau` and `tlbi vaae1is` so Maintenance::Code stays in `outgoing`
++    // and B's `post_tlb` ships [Code, Tlb] in one batch!
++    let words_pe0 = [
++        0xd503_3b9f, // 0x00: dsb ish
++        0xb900_0001, // 0x04: str w1, [x0]
++        0xd50b_7b20, // 0x08: dc cvau, x0
++        0xf900_0064, // 0x0c: str x4, [x3]
++        0xd503_3b9f, // 0x10: dsb ish
++        0xd50b_7520, // 0x14: ic ivau, x0
++        0xd508_8362, // 0x18: tlbi vaae1is, x2
++        0xd503_3b9f, // 0x1c: dsb ish
++        0xd503_3fdf, // 0x20: isb
++        0xf900_00a6, // 0x24: str x6, [x5]
++        0xd503_201f, // 0x28: done_bp
++    ];
++
++    let TwoPeSetup {
++        mut pe0,
++        mut pe1,
++        hub,
++        tables,
++        data,
++        pc0,
++        pc1,
++        default_vbar_addr,
++    } = setup_two_pes_with(
++        &words_pe0,
++        &words_pe1,
++        vec![Arc::clone(&p_code_old), Arc::clone(&p_code_new)],
++        [1, 1],
++        mmu::placement::Placement::FourLevel { slices: 2 },
++        None,
++        None,
++    );
++    let pte_exec = tables.lock().unwrap().map_ttbr0(VA_EXEC, p_code_old.addr(), false);
++    let go_addr = data.addr();
++    let spin_addr = data.addr() + 64;
++
++    pe1.cpu.state.x[0] = p_code_new.addr();
++    pe1.cpu.state.x[1] = VA_EXEC;
++    pe1.cpu.state.x[2] = go_addr;
++    pe1.cpu.state.x[3] = spin_addr;
++    pe1.cpu.state.x[12] = 0;
++    pe1.cpu.pc = pc1;
++    set_bps(&mut pe1, default_vbar_addr, &[pc1 + 0x0c, pc1 + 0x3c, pc1 + 0x40]);
++    let stop_w = pe1.run(pe1.statistics.blocks + 32);
++    assert_eq!(stop_w, Stop::Breakpoint(pc1 + 0x0c));
++    assert_eq!(pe1.cpu.state.x[11], 2);
++    assert_eq!(pe1.cpu.state.x[10], 1);
++    assert!(pe1.statistics.compiled >= 2, "PE1 must have compiled V_WARM and V_EXEC");
++
++    let done = Arc::new(AtomicBool::new(false));
++    let seen_epoch = Arc::new(AtomicUsize::new(0));
++    let last_result = Arc::new(AtomicUsize::new(0));
++    let done1 = Arc::clone(&done);
++    let seen1 = Arc::clone(&seen_epoch);
++    let last1 = Arc::clone(&last_result);
++    let hub1 = Arc::clone(&hub);
++
++    let handle1 = std::thread::spawn(move || {
++        while !done1.load(Ordering::Relaxed) {
++            pe1.cpu.pc = pc1 + 0x10;
++            let b = pe1.statistics.blocks;
++            let stop = pe1.run(b + 32768);
++            if stop == Stop::Breakpoint(pc1 + 0x3c) {
++                last1.store(pe1.cpu.state.x[10] as usize, Ordering::Release);
++                pe1.cpu.state.x[12] += 1;
++                seen1.store(pe1.cpu.state.x[12] as usize, Ordering::Release);
++            } else {
++                assert_eq!(stop, Stop::Breakpoint(pc1 + 0x40), "unexpected stop={stop:?}");
++            }
++            std::thread::yield_now();
++        }
++        hub1.set_live(1, false);
++        pe1
++    });
++
++    set_bps(&mut pe0, default_vbar_addr, &[pc0 + 0x28]);
++    let mut prev_target = p_code_old.addr();
++    for round in 1u64..=17 {
++        data.write_u64(spin_addr, 0);
++        while data.read_u64(spin_addr) == 0 {
++            assert!(!handle1.is_finished(), "T4 PE1 worker exited unexpectedly");
++            std::thread::yield_now();
++        }
++        let (target_phys, expected) = if round == 1 {
++            (p_code_new.addr(), 42u16)
++        } else if round % 2 == 0 {
++            (p_code_old.addr(), 100 + round as u16)
++        } else {
++            (p_code_new.addr(), 100 + round as u16)
++        };
++        assert_ne!(target_phys, prev_target);
++        prev_target = target_phys;
++
++        pe0.cpu.pc = pc0;
++        pe0.cpu.state.x[0] = target_phys;
++        pe0.cpu.state.x[1] = u64::from(movz_x(10, expected));
++        pe0.cpu.state.x[2] = VA_EXEC >> 12;
++        pe0.cpu.state.x[3] = pte_exec;
++        pe0.cpu.state.x[4] = pte_leaf(target_phys, false);
++        pe0.cpu.state.x[5] = go_addr;
++        pe0.cpu.state.x[6] = round;
++        assert_eq!(pe0.run(pe0.statistics.blocks + 32), Stop::Breakpoint(pc0 + 0x28));
++
++        while seen_epoch.load(Ordering::Acquire) < round as usize {
++            assert!(!handle1.is_finished(), "T4 PE1 worker exited unexpectedly waiting seen_epoch");
++            std::thread::yield_now();
++        }
++        let observed = last_result.load(Ordering::Acquire);
++        assert_eq!(
++            observed, expected as usize,
++            "round {round}: PE1 executed stale code or stale translation (got {observed}, expected {expected})"
++        );
++    }
++
++    done.store(true, Ordering::Release);
++    let pe1 = handle1.join().unwrap();
++    let code_inval = pe1.statistics.code_invalidations;
++    let tlbi_inval = pe1.host.tlbi_invalidations.load(Ordering::Acquire);
++    assert!(pe0.statistics.tlb_maintenance >= 17);
++    assert!(tlbi_inval >= 17);
++    assert!(code_inval >= 17, "PE1 must receive queued IC IVAU code invalidations");
++    assert_eq!(pe0.statistics.degraded, 0);
++    assert_eq!(pe1.statistics.degraded, 0);
++    println!("PASS queued_ic_ivau_mixed_tlbi: rounds=17 code_inval={code_inval} tlbi_inval={tlbi_inval}");
++}
++
++fn run_ic_ivau_burst_case(count: u64) -> (u64, u64, u64) {
++    let arena = Arc::new(OwnedMem::data((count as usize) * PAGE));
++    let ret_word = 0xd65f_03c0_u32.to_le_bytes();
++    for i in 0..(count as usize) {
++        assert!(arena.write(arena.addr() + (i * PAGE) as u64, &ret_word));
++    }
++
++    let words_pe1 = [
++        0xd63f_0000, // 0x00: blr x0
++        0x8b02_0000, // 0x04: add x0, x0, x2
++        0xf100_0421, // 0x08: subs x1, x1, #1
++        b_ne(-12),   // 0x0c: b.ne 0x00
++        0xd503_201f, // 0x10: bp_ready (compile complete)
++        0xd503_201f, // 0x14: nop (resume landing)
++        0xd503_201f, // 0x18: bp_done
++    ];
++
++    let words_pe0 = [
++        0xd50b_7520, // 0x00: ic ivau, x0
++        0x8b02_0000, // 0x04: add x0, x0, x2
++        0xf100_0421, // 0x08: subs x1, x1, #1
++        b_ne(-12),   // 0x0c: b.ne 0x00
++        0xf900_0064, // 0x10: str x4, [x3] (sync signal before DSB ISH)
++        0xd503_3b9f, // 0x14: dsb ish
++        0xd503_201f, // 0x18: bp_done
++    ];
++
++    let TwoPeSetup {
++        mut pe0,
++        mut pe1,
++        hub,
++        tables: _tables,
++        data,
++        pc0,
++        pc1,
++        default_vbar_addr,
++    } = setup_two_pes_with(
++        &words_pe0,
++        &words_pe1,
++        vec![Arc::clone(&arena)],
++        [1, 1],
++        mmu::placement::Placement::FourLevel { slices: 2 },
++        None,
++        None,
++    );
++
++    pe1.cpu.pc = pc1;
++    pe1.cpu.state.x[0] = arena.addr();
++    pe1.cpu.state.x[1] = count;
++    pe1.cpu.state.x[2] = PAGE as u64;
++    set_bps(&mut pe1, default_vbar_addr, &[pc1 + 0x10, pc1 + 0x18]);
++    let stop1 = pe1.run(pe1.statistics.blocks + (count * 4) + 64);
++    assert_eq!(stop1, Stop::Breakpoint(pc1 + 0x10));
++
++    let sync_addr = data.addr();
++    data.write_u64(sync_addr, 0);
++
++    pe0.cpu.pc = pc0;
++    pe0.cpu.state.x[0] = arena.addr();
++    pe0.cpu.state.x[1] = count;
++    pe0.cpu.state.x[2] = PAGE as u64;
++    pe0.cpu.state.x[3] = sync_addr;
++    pe0.cpu.state.x[4] = 1;
++    set_bps(&mut pe0, default_vbar_addr, &[pc0 + 0x18]);
++
++    let pe0_handle = std::thread::spawn(move || {
++        let stop0 = pe0.run(pe0.statistics.blocks + (count * 4) + 64);
++        (stop0, pe0)
++    });
++
++    while data.read_u64(sync_addr) == 0 {
++        assert!(!pe0_handle.is_finished(), "PE0 exited before signaling sync_addr");
++        std::thread::yield_now();
++    }
++    std::thread::sleep(std::time::Duration::from_millis(50));
++
++    pe1.cpu.pc = pc1 + 0x14;
++    let stop2 = pe1.run(pe1.statistics.blocks + 32);
++    assert_eq!(stop2, Stop::Breakpoint(pc1 + 0x18));
++
++    let (stop0, pe0) = pe0_handle.join().unwrap();
++    assert_eq!(stop0, Stop::Breakpoint(pc0 + 0x18));
++    hub.set_live(0, false);
++    hub.set_live(1, false);
++    assert_eq!(pe0.statistics.degraded, 0);
++    assert_eq!(pe1.statistics.degraded, 0);
++    (
++        pe1.statistics.code_invalidations,
++        pe1.statistics.code_discards[0],
++        pe1.statistics.mail_waits.len() as u64,
++    )
++}
++
++/// PR #73 commit 1 (`MAIL_SCOPES = 16 * OUTGOING = 1024`): while PE1 sleeps with compiled
++/// blocks across `count` 16 KiB pages, PE0 issues `count` distinct `IC IVAU` pages before `DSB ISH`.
++/// Confirms 1,024 pages stay per-page (`code_discards[Maintenance] == 0`) while 1,025 collapses
++/// to one whole code-cache discard (`code_discards[Maintenance] == 1`).
++#[test]
++fn two_vcpu_ic_ivau_burst_1024_pages_stays_per_page_and_1025_triggers_global_discard() {
++    let (invals_1024, discards_1024, _) = run_ic_ivau_burst_case(1024);
++    assert_eq!(invals_1024, 1024, "1024 IC IVAU pages must stay per-page");
++    assert_eq!(discards_1024, 0, "1024 IC IVAU pages must not trigger global code discard");
++
++    let (invals_1025, discards_1025, _) = run_ic_ivau_burst_case(1025);
++    assert_eq!(discards_1025, 1, "1025 IC IVAU pages must collapse to global code discard");
++    assert_eq!(invals_1025, 0, "collapsed whole discard must drop individual page invalidations");
++
++    println!("PASS ic_ivau_burst: n1024=(invals={invals_1024}, discards={discards_1024}) n1025=(invals={invals_1025}, discards={discards_1025})");
++}
+diff --git a/crates/stela-soc/src/mcc.rs b/crates/stela-soc/src/mcc.rs
+index fe8b358c1ca78589679b712ec36b33b3ff97be24..c6ff8f2c105f6682d4ff4a3ee000dae1535b9fd7 100644
+--- a/crates/stela-soc/src/mcc.rs
++++ b/crates/stela-soc/src/mcc.rs
+@@ -3,7 +3,11 @@
+ //! Explicit Stela initialization and kept physical observations are distinct.
+ //! Committed inputs never become cache-power or quota completion by themselves.
+ use crate::Result;
+-use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
++use alloc::{
++    collections::{BTreeMap, VecDeque},
++    rc::Rc,
++    vec::Vec,
++};
+ use core::cell::RefCell;
+ use stela_contracts::Refusal;
+ use stela_contracts::refuse;
+@@ -183,16 +187,31 @@ pub enum Origin {
+     RetainedObservation,
+ }
+ 
++/// The committed writes a controller keeps, the most recent: nothing in the
++/// boot consumes them (they are its tests' record), so an unbounded log
++/// would hold the host's heap for good, as the PTD bank's did.
++pub const MOST_REQUESTS: usize = 1024;
++
+ struct State {
+     origin: Origin,
+     resource: CacheResource,
+     apertures: u8,
+     lifecycle: LifecycleState,
+     words: BTreeMap<(u8, u64), Observation>,
+-    requests: Vec<Request>,
++    /// The last [`MOST_REQUESTS`] committed writes.
++    requests: VecDeque<Request>,
+     serial: u64,
+ }
+ impl State {
++    /// Records a committed write, letting the oldest go past
++    /// [`MOST_REQUESTS`].
++    fn record(&mut self, request: Request) {
++        if self.requests.len() >= MOST_REQUESTS {
++            self.requests.pop_front();
++        }
++        self.requests.push_back(request);
++    }
++
+     fn accessible(&self) -> Result<()> {
+         if !self.lifecycle.powered || !self.lifecycle.clocked || self.lifecycle.quiesced {
+             return Err(refuse!("MCC/DCS resource is paused by its actual owner"));
+@@ -297,7 +316,7 @@ impl Controller {
+             apertures,
+             lifecycle,
+             words,
+-            requests: Vec::new(),
++            requests: VecDeque::new(),
+             serial: 0,
+         }))))
+     }
+@@ -329,8 +348,9 @@ impl Controller {
+     pub fn observations(&self) -> Vec<Observation> {
+         self.0.borrow().words.values().copied().collect()
+     }
++    /// The last [`MOST_REQUESTS`] committed writes, oldest first.
+     pub fn requests(&self) -> Vec<Request> {
+-        self.0.borrow().requests.clone()
++        self.0.borrow().requests.iter().copied().collect()
+     }
+     pub fn lifecycle_state(&self) -> LifecycleState {
+         self.0.borrow().lifecycle
+@@ -571,7 +591,7 @@ impl MmioDevice for View {
+             }
+         }
+         state.serial = serial;
+-        state.requests.push(Request {
++        state.record(Request {
+             serial,
+             aperture: self.aperture,
+             offset,
+diff --git a/crates/stela-soc/src/mcc/drain.rs b/crates/stela-soc/src/mcc/drain.rs
+index fb1fa64fff1990e1a1f661f8f4be8d778c33a343..3ae45c61037fbbe01da3fec82695a49b2e2c06a5 100644
+--- a/crates/stela-soc/src/mcc/drain.rs
++++ b/crates/stela-soc/src/mcc/drain.rs
+@@ -54,7 +54,7 @@ impl Controller {
+             .checked_add(1)
+             .ok_or(refuse!("MCC request serial exhausted"))?;
+         let previous = state.words[&(aperture, offset)];
+-        state.requests.push(Request {
++        state.record(Request {
+             serial,
+             aperture,
+             offset,
+diff --git a/crates/stela-soc/src/mcc/policy.rs b/crates/stela-soc/src/mcc/policy.rs
+index 7705b4fa209656d0ad16ffe7d9fe80b6fec95b54..587c44e01af609065b094214edad03491ae8f656 100644
+--- a/crates/stela-soc/src/mcc/policy.rs
++++ b/crates/stela-soc/src/mcc/policy.rs
+@@ -259,7 +259,7 @@ pub(super) fn apply(
+         }
+     }
+     state.serial = serial;
+-    state.requests.push(Request {
++    state.record(Request {
+         serial,
+         aperture,
+         offset,
+diff --git a/crates/stela-soc/src/ptd/transport.rs b/crates/stela-soc/src/ptd/transport.rs
+index acbcd0b44046c68d1b0dea4a74d3a6708f67bb0f..d00a826c974c048e9adbe6cd507a3c4edb8a62b4 100644
+--- a/crates/stela-soc/src/ptd/transport.rs
++++ b/crates/stela-soc/src/ptd/transport.rs
+@@ -6,7 +6,12 @@
+ use super::PTD_BYTES;
+ use super::{MAX_ENTRIES, Range, UPDATE_OFFSET};
+ use crate::Result;
+-use alloc::{collections::BTreeSet, rc::Rc, vec, vec::Vec};
++use alloc::{
++    collections::{BTreeSet, VecDeque},
++    rc::Rc,
++    vec,
++    vec::Vec,
++};
+ use core::cell::RefCell;
+ use stela_contracts::Refusal;
+ use stela_contracts::interrupt::Wire;
+@@ -32,6 +37,11 @@ const NEW_DATA: u64 = 1 << 1;
+ const DROPPED: u64 = 1;
+ const FLAGS: u64 = NEW_DATA | DROPPED;
+ const TIMESTAMP: u64 = u64::MAX << 10;
++/// The committed updates a bank keeps, the most recent: nothing in the
++/// boot consumes them (they are its tests' record), and every update
++/// macOS writes added one for good, until the log, doubling, found no
++/// extent of a fragmented host heap and the boot stopped.
++pub const MOST_REQUESTS: usize = 1024;
+ 
+ /// Timestamp provenance is explicit: a native observation is not the
+ /// Stela system counter. A capture-only bank refuses new timestamped updates.
+@@ -104,7 +114,8 @@ struct State {
+     notification_owner: NotificationOwner,
+     pmp_recipient_admitted: bool,
+     asserted: [bool; ROUTES],
+-    requests: Vec<Request>,
++    /// The last [`MOST_REQUESTS`] committed updates.
++    requests: VecDeque<Request>,
+     serial: u64,
+ }
+ 
+@@ -313,7 +324,7 @@ impl Ptd {
+             notification_owner: NotificationOwner::External,
+             pmp_recipient_admitted: false,
+             asserted: [false; ROUTES],
+-            requests: Vec::new(),
++            requests: VecDeque::new(),
+             serial: 0,
+         }))))
+     }
+@@ -321,8 +332,9 @@ impl Ptd {
+     pub fn ranges(&self) -> Vec<Range> {
+         self.0.borrow().ranges.clone()
+     }
++    /// The last [`MOST_REQUESTS`] committed updates, oldest first.
+     pub fn requests(&self) -> Vec<Request> {
+-        self.0.borrow().requests.clone()
++        self.0.borrow().requests.iter().copied().collect()
+     }
+     pub fn lifecycle_state(&self) -> LifecycleState {
+         self.0.borrow().lifecycle
+@@ -557,7 +569,10 @@ impl MmioDevice for Ptd {
+                 }
+             };
+             state.serial = serial;
+-            state.requests.push(Request {
++            if state.requests.len() >= MOST_REQUESTS {
++                state.requests.pop_front();
++            }
++            state.requests.push_back(Request {
+                 serial,
+                 entry: index as u32,
+                 value,
+diff --git a/crates/stela-soc/src/ptd/transport/tests.rs b/crates/stela-soc/src/ptd/transport/tests.rs
+index 3ec8dc4cf243cac4c2f2a50b3d6ec5ed0a323c96..98a6cfa1ef767b6fd461129cb492d33d7acfd93e 100644
+--- a/crates/stela-soc/src/ptd/transport/tests.rs
++++ b/crates/stela-soc/src/ptd/transport/tests.rs
+@@ -128,6 +128,37 @@ fn overwrite_dropped_timestamp_and_consume_are_actual_transport_effects() {
+     );
+ }
+ 
++/// The request log keeps the last MOST_REQUESTS updates: every update
++/// macOS writes used to stay in it for the boot, until its doubling found
++/// no room in a fragmented host heap and the boot stopped.
++#[test]
++fn the_request_log_keeps_only_the_latest_updates() {
++    let mut bank = bank();
++    let mut latch = InterruptLatch::new();
++    let writes = MOST_REQUESTS as u64 * 3 + 5;
++    for n in 1..=writes {
++        write(&mut bank, 3, n, n, &mut latch).unwrap();
++    }
++    let requests = bank.requests();
++    assert_eq!(requests.len(), MOST_REQUESTS);
++    assert_eq!(
++        requests.first().unwrap().serial,
++        writes - MOST_REQUESTS as u64 + 1
++    );
++    assert_eq!(
++        *requests.last().unwrap(),
++        Request {
++            serial: writes,
++            entry: 3,
++            value: writes,
++            at: writes
++        }
++    );
++    // The serial still counts every update.
++    let mut access = Access::new(0, 0, &mut latch);
++    assert_eq!(bank.read(3 * 16, Width::Double, &mut access), Ok(writes));
++}
++
+ #[test]
+ fn aliases_share_identity_and_kept_pause_keeps_the_complete_prefix() {
+     let mut bank = bank();
+diff --git a/third_party/linux b/third_party/linux
+new file mode 160000
+index 0000000000000000000000000000000000000000..cc9de5d4b5ab6459f5774946aa3195ad51236fa8
+--- /dev/null
++++ b/third_party/linux
+@@ -0,0 +1 @@
++Subproject commit cc9de5d4b5ab6459f5774946aa3195ad51236fa8
+diff --git a/third_party/xnu b/third_party/xnu
+new file mode 160000
+index 0000000000000000000000000000000000000000..ac9718fb1af618d5ce8678d0dc6e8a58f252216f
+--- /dev/null
++++ b/third_party/xnu
+@@ -0,0 +1 @@
++Subproject commit ac9718fb1af618d5ce8678d0dc6e8a58f252216f
