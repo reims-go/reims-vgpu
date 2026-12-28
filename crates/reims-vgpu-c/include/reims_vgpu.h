@@ -1005,6 +1005,10 @@ RvgStatus rvg_graphics_device_set_doorbell(RvgGraphicsDevice *device, int32_t fd
 RvgStatus rvg_graphics_device_set_doorbell(RvgGraphicsDevice *device, void *event);
 #endif
 
+RvgStatus rvg_graphics_device_set_memory_map(RvgGraphicsDevice *device,
+                                             const RvgMemoryMap *map,
+                                             const RvgMemoryRangeFile *files);
+
 // The guest's bus reset: as a write of 0 to STATUS, the device is as one just made. It takes no
 // command until the guest writes 1, its rings are as new, the display keeps its scanout but has no
 // cursor image or VBLANK, its panel is on, and the device drops every object the guest's processes

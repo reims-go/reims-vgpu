@@ -1154,9 +1154,9 @@ bool RgfxAccelerator::startContexts()
 		// The doorbell pages, where the kext took them and BAR 4 is mapped: every context rings
 		// through the kext's doorbell call otherwise, as before the pages.
 		if (featureWord() & RGFX_FEATURE_DOORBELL_PAGES) {
-			IODeviceMemory *bar = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress4);
+			IODeviceMemory *bar = rgfxProviderMemory(deviceProvider, RgfxAperture::Doorbells);
 			IOMemoryMap *map = bar && bar->getLength() >= RGFX_DOORBELLS_SIZE
-			                       ? pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress4)
+			                       ? rgfxMapProviderMemory(deviceProvider, RgfxAperture::Doorbells)
 			                       : nullptr;
 			if (map) {
 				bar->retain();
@@ -1230,8 +1230,9 @@ IODeviceMemory *RgfxAccelerator::copyScanouts()
 		return nullptr;
 	IODeviceMemory *scanouts = __atomic_load_n(&state.scanouts, __ATOMIC_ACQUIRE);
 	if (!scanouts) {
-		IODeviceMemory *bar =
-		    pci ? pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5) : nullptr;
+		// Stela gives the framebuffer three apertures and none for BAR 5: a guest that took
+		// DISPLAY_CONNECT, as no hosted one does, finds nothing here.
+		IODeviceMemory *bar = rgfxProviderMemory(deviceProvider, RgfxAperture::Scanouts);
 		if (!bar || bar->getLength() < RGFX_SCANOUTS_SPAN)
 			return nullptr;
 		bar->retain();

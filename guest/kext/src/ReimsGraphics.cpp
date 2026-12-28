@@ -839,6 +839,11 @@ void ReimsGraphics::serviceAction(OSObject *owner, IOInterruptEventSource *, int
 bool ReimsGraphics::filterAction(OSObject *owner, IOFilterInterruptEventSource *)
 {
 	ReimsGraphics *self = static_cast<ReimsGraphics *>(owner);
+#if defined(RGFX_HOSTED_ARM64)
+	// AIC keeps the line asserted until the sampled generation is acknowledged.
+	const UInt32 token = self->readRegister(kRgfxHostedInterruptToken);
+	self->writeRegister(kRgfxHostedInterruptToken, token);
+#endif
 	if (__atomic_load_n(&self->ready, __ATOMIC_ACQUIRE) && self->queueFilterLock) {
 		IOSimpleLockLock(self->queueFilterLock);
 		if (self->queueFilter)
@@ -1773,10 +1778,10 @@ void ReimsGraphics::scanoutOwnerMoved(task_t owner)
 
 RgfxAccelerator *ReimsGraphics::copyAccelerator()
 {
-	if (!pci)
+	if (!deviceProvider)
 		return nullptr;
 	RgfxAccelerator *accelerator = nullptr;
-	if (OSIterator *clients = pci->getClientIterator()) {
+	if (OSIterator *clients = deviceProvider->getClientIterator()) {
 		while (OSObject *o = clients->getNextObject()) {
 			accelerator = OSDynamicCast(RgfxAccelerator, o);
 			if (accelerator) {
@@ -1890,8 +1895,8 @@ bool ReimsGraphics::start(IOService *provider)
 	if (isHead())
 		return startHead(provider);
 	device = this;
-	pci = OSDynamicCast(IOPCIDevice, provider);
-	if (!pci)
+	deviceProvider = rgfxProvider(provider);
+	if (!deviceProvider)
 		return false;
 	// Before IOFramebuffer's start can move the console onto this framebuffer.
 	publishBootConsole();
@@ -1960,22 +1965,14 @@ bool ReimsGraphics::start(IOService *provider)
 	assignedLength = false;
 #endif
 
-	pci->setMemoryEnable(true);
-	// setBusMasterEnable, which the SDK deprecates in favour of setBusLeadEnable: it is virtual, so
-	// the call goes through IOPCIDevice's vtable, whose slot for it holds the same member on macOS 11
-	// to 26, and the kext imports nothing for it. setBusLeadEnable is a plain member the kernel links
-	// by name, and macOS 11's IOPCIFamily does not export it.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-	pci->setBusMasterEnable(true);
-#pragma clang diagnostic pop
+	rgfxEnableProvider(deviceProvider);
 
-	int msixIndex = -1;
+	int completionIndex = -1;
 	IOReturn r = kIOReturnSuccess;
 	UInt32 count = 0;
 	RgfxGetDisplays getDisplays = {};
 
-	registerMap = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+	registerMap = rgfxMapProviderMemory(deviceProvider, RgfxAperture::Registers);
 	if (!registerMap) {
 		IOLog("ReimsGraphics: BAR0 not mapped\n");
 		goto fail;
@@ -2002,7 +1999,7 @@ bool ReimsGraphics::start(IOService *provider)
 	rgfxPatWatchWakes();
 #endif
 
-	region = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+	region = rgfxProviderMemory(deviceProvider, RgfxAperture::Region);
 	if (!region) {
 		IOLog("ReimsGraphics: no BAR2\n");
 		goto fail;
@@ -2016,7 +2013,7 @@ bool ReimsGraphics::start(IOService *provider)
 		IOLog("ReimsGraphics: the region is too small: 0x%llx bytes\n", regionSize);
 		goto fail;
 	}
-	ringMap = region->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache, 0,
+	ringMap = region->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kRgfxControlRingCache, 0,
 	                                      RGFX_ALLOCATIONS_OFFSET);
 	cursorMap = region->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache,
 	                                        regionSize - kCursorSlot, kCursorSlot);
@@ -2044,18 +2041,9 @@ bool ReimsGraphics::start(IOService *provider)
 			controlData = reinterpret_cast<volatile UInt8 *>(controlDataMap->getVirtualAddress());
 	}
 
-	// MSI-X vector 0 is the device's first message-signalled interrupt.
-	for (int i = 0;; i++) {
-		int type = 0;
-		if (pci->getInterruptType(i, &type) != kIOReturnSuccess)
-			break;
-		if (type & (kIOInterruptTypePCIMessaged | kIOInterruptTypePCIMessagedX)) {
-			msixIndex = i;
-			break;
-		}
-	}
-	if (msixIndex < 0) {
-		IOLog("ReimsGraphics: no MSI-X interrupt\n");
+	completionIndex = rgfxCompletionInterrupt(deviceProvider);
+	if (completionIndex < 0) {
+		IOLog("ReimsGraphics: no completion interrupt\n");
 		goto fail;
 	}
 	// Its filter wakes the queues' completion waiters as an interrupt arrives (filterAction), and
@@ -2063,7 +2051,8 @@ bool ReimsGraphics::start(IOService *provider)
 	workLoop = IOWorkLoop::workLoop();
 	if (workLoop) {
 		msix = IOFilterInterruptEventSource::filterInterruptEventSource(this, serviceAction,
-		                                                                filterAction, pci, msixIndex);
+		                                                                filterAction, deviceProvider,
+		                                                                completionIndex);
 		kick = IOInterruptEventSource::interruptEventSource(this, serviceAction);
 	}
 	if (!msix || !kick || workLoop->addEventSource(msix) != kIOReturnSuccess ||
@@ -2141,7 +2130,7 @@ bool ReimsGraphics::start(IOService *provider)
 		// than DRIVER_FEATURES_EXT reads 0 at both offsets and ignores the write.
 		UInt64 scanoutsBar = 0;
 #if defined(__x86_64__)
-		scanouts = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
+		scanouts = rgfxProviderMemory(deviceProvider, RgfxAperture::Scanouts);
 		if (scanouts) {
 			scanouts->retain();
 			scanoutsBar = scanouts->getLength();
@@ -2424,7 +2413,7 @@ void ReimsGraphics::publishFramebuffer()
 	} else {
 		char path[512];
 		int length = sizeof(path) - sizeof("/RgfxAccelerator");
-		if (pci->getPath(path, &length, gIOServicePlane)) {
+		if (deviceProvider->getPath(path, &length, gIOServicePlane)) {
 			strlcat(path, "/RgfxAccelerator", sizeof(path));
 			setProperty("IOAccelTypes", path);
 		}
@@ -2567,11 +2556,11 @@ bool ReimsGraphics::startHeadAt(UInt32 i)
 	IOSimpleLockLock(interruptLock);
 	heads[i] = head;
 	IOSimpleLockUnlock(interruptLock);
-	const bool attached = head->attach(pci);
-	if (!attached || !head->start(pci)) {
+	const bool attached = head->attach(deviceProvider);
+	if (!attached || !head->start(deviceProvider)) {
 		IOLog("ReimsGraphics: display %u: its framebuffer did not start\n", i);
 		if (attached)
-			head->detach(pci);
+			head->detach(deviceProvider);
 		dropHead(head);
 		return false;
 	}
@@ -2615,8 +2604,8 @@ void ReimsGraphics::dropHead(ReimsGraphics *head)
 // start, which registers it.
 bool ReimsGraphics::startHead(IOService *provider)
 {
-	pci = OSDynamicCast(IOPCIDevice, provider);
-	if (!pci || !device->region || !device->ready)
+	deviceProvider = rgfxProvider(provider);
+	if (!deviceProvider || !device->region || !device->ready)
 		return false;
 	stateLock = device->stateLock;
 	interruptLock = device->interruptLock;

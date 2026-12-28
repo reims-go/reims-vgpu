@@ -1193,6 +1193,32 @@ unsafe fn set_doorbell(device: *mut RvgGraphicsDevice, doorbell: RawDoorbell) ->
     }
 }
 
+/// Installs the guest RAM map on a live graphics device (used by hosted ARM64 translators whose
+/// inner physical address layout is established after PCI realize and before driver handshake).
+///
+/// # Safety
+/// `device` is a live graphics device handle; `map` and `files` obey the same contract as
+/// `RvgGraphicsDeviceConfig.memory_map` and `memory_files`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_set_memory_map(
+    device: *mut RvgGraphicsDevice,
+    map: *const RvgMemoryMap,
+    files: *const RvgMemoryRangeFile,
+) -> RvgStatus {
+    ffi::export(|| {
+        let d = unsafe { live(device, "rvg_graphics_device_set_memory_map") };
+        let parsed = match unsafe { memory_map(map, files) } {
+            Ok(Some(m)) => m,
+            Ok(None) => return RVG_ERR_INVALID_ARGUMENT,
+            Err(status) => return status,
+        };
+        match d.device.set_memory_map(parsed) {
+            Ok(()) => RVG_OK,
+            Err(err) => status(err),
+        }
+    })
+}
+
 /// The guest's bus reset: as a write of 0 to STATUS, the device is as one just made. It takes no
 /// command until the guest writes 1, its rings are as new, the display keeps its scanout but has no
 /// cursor image or VBLANK, its panel is on, and the device drops every object the guest's processes

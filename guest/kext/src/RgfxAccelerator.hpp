@@ -50,7 +50,7 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/graphics/IOAccelerator.h>
-#include <IOKit/pci/IOPCIDevice.h>
+#include "RgfxProvider.hpp"
 
 #include "RgfxBlockTable.hpp"
 #include "RgfxDeferCarry.hpp"
@@ -891,7 +891,7 @@ private:
 	// Under the contexts' lock, calling nothing of IOSurface's.
 	bool reviveSurfaceBlock(RgfxSurfaceEntry &e, OSObject *surface, uint32_t surfaceId);
 
-	IOPCIDevice *pci;
+	RgfxProvider *deviceProvider;
 	// The level of the host's HEVC encoder, which publishVideoCodecs read from its caps, and 0
 	// where it encodes no HEVC the guest's plug-in can drive (RgfxVideoCodecs.hpp).
 	uint32_t hevcEncodeLevel = 0;

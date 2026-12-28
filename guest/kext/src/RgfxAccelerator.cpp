@@ -23,6 +23,7 @@
 #include "RgfxBundlePaths.hpp"
 #include "RgfxFeatures.hpp"
 #include "RgfxGpuTime.hpp"
+#include "RgfxHostedBundleInstall.hpp"
 #include "RgfxIOSurfaceKPI.hpp"
 #include "RgfxKeptService.hpp"
 #include "RgfxPciClass.hpp"
@@ -672,20 +673,14 @@ bool RgfxAccelerator::start(IOService *provider)
 		IOLog("RgfxAccelerator: no memory for its driver keys: not starting\n");
 		return false;
 	}
-	pci = OSDynamicCast(IOPCIDevice, provider);
-	if (!pci)
+	deviceProvider = rgfxProvider(provider);
+	if (!deviceProvider)
 		return false;
 	// The framebuffer enables these too; doing so again is harmless. The
 	// accelerator needs BAR 0 for the doorbell and BAR 2 to hand to the bundle.
-	pci->setMemoryEnable(true);
-	// setBusMasterEnable rather than setBusLeadEnable, which macOS 11 does not export: a call
-	// through IOPCIDevice's vtable, the same slot on macOS 11 to 26 (ReimsGraphics::start).
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-	pci->setBusMasterEnable(true);
-#pragma clang diagnostic pop
+	rgfxEnableProvider(deviceProvider);
 
-	registerMap = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+	registerMap = rgfxMapProviderMemory(deviceProvider, RgfxAperture::Registers);
 	if (!registerMap) {
 		IOLog("RgfxAccelerator: BAR0 not mapped\n");
 		goto fail;
@@ -704,7 +699,7 @@ bool RgfxAccelerator::start(IOService *provider)
 		goto fail;
 	}
 
-	region = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+	region = rgfxProviderMemory(deviceProvider, RgfxAperture::Region);
 	if (!region) {
 		IOLog("RgfxAccelerator: no BAR2\n");
 		goto fail;
@@ -732,13 +727,18 @@ bool RgfxAccelerator::start(IOService *provider)
 	// The accelerator's index, the one the framebuffer names it by (ReimsGraphics' IOAccelIndex):
 	// IOPresentment reads it here, before registerService, to match the display to this GPU.
 	setProperty(kIOAccelIndexKey, 0ull, 32);
+#if defined(RGFX_HOSTED_ARM64) && RGFX_HOSTED_ARM64
+	// AppleT8112CLPC watches every IOAccelerator registration on Apple Silicon and asserts
+	// GetGPUMaxPower is present (milliwatts of the SoC package budget; hosted Reims spends 0).
+	setProperty("GetGPUMaxPower", 0ull, 32);
+#endif
 	// The GPU's memory, as a Mac's GPU states it (RgfxMemorySize.hpp): VRAM,totalMB on the PCI
 	// device, where system_profiler reads a discrete GPU's, and on the accelerator, where an
 	// Intel GPU states it. A host that gave no working set has none stated.
 	{
 		RgfxMemorySize memory;
 		if (readMemorySize(&memory) && memory.vramMB) {
-			pci->setProperty("VRAM,totalMB", memory.vramMB, 32);
+			deviceProvider->setProperty("VRAM,totalMB", memory.vramMB, 32);
 			setProperty("VRAM,totalMB", memory.vramMB, 32);
 		}
 	}
@@ -749,14 +749,14 @@ bool RgfxAccelerator::start(IOService *provider)
 		uint8_t model[kRgfxDeviceModelMax];
 		const size_t length = readDeviceModel(model);
 		if (OSData *data = length ? OSData::withBytes(model, static_cast<unsigned>(length)) : nullptr) {
-			pci->setProperty("model", data);
+			deviceProvider->setProperty("model", data);
 			data->release();
 		}
 	}
 	// The GPU's class, as a Mac's GPU states it (RgfxPciClass.hpp): `class-code` on the PCI
 	// device, where software in the guest lists the Mac's GPUs.
 	if (OSData *data = OSData::withBytes(kRgfxMacGpuClassCode, sizeof(kRgfxMacGpuClassCode))) {
-		pci->setProperty("class-code", data);
+		deviceProvider->setProperty("class-code", data);
 		data->release();
 	}
 	nameProviderForVideo();
@@ -775,6 +775,11 @@ bool RgfxAccelerator::start(IOService *provider)
 	// too, where it starts after).
 	if (fb && fb->drivenDisplays() > 1)
 		setProperty("DisplayPortCount", static_cast<unsigned long long>(fb->drivenDisplays()), 64);
+#if defined(RGFX_HOSTED_ARM64) && RGFX_HOSTED_ARM64
+	// Publish RgfxGateInstallDone=false before watchBundle starts so registration waits for the
+	// embedded Metal bundle to be installed and tagged under SIP.
+	rgfxStartHostedBundleInstaller();
+#endif
 	// Without the check (no bundle named, no memory for it) the accelerator stays unregistered,
 	// as without the bundle.
 	if (watchBundle())
@@ -986,10 +991,10 @@ ReimsGraphics *RgfxAccelerator::copyFramebuffer()
 		if (kept)
 			return kept;
 	}
-	if (!pci)
+	if (!deviceProvider)
 		return nullptr;
 	ReimsGraphics *found = nullptr;
-	OSIterator *clients = pci->getClientIterator();
+	OSIterator *clients = deviceProvider->getClientIterator();
 	if (clients) {
 		// Display 0's, which owns the device: the other displays' framebuffers (heads) are the
 		// PCI device's clients too.
@@ -1114,12 +1119,12 @@ void RgfxAccelerator::nameProviderForVideo()
 		match->release();
 		if (existing) {
 			IOLog("RgfxAccelerator: a device is already named GFX0; leaving the provider named %s\n",
-			      pci->getName());
+			      deviceProvider->getName());
 			existing->release();
 			return;
 		}
 	}
-	pci->setName("GFX0");
+	deviceProvider->setName("GFX0");
 }
 
 static_assert(kRgfxIOSurfaceNoLimit == kRgfxSurfaceNoLimit, "IOSurfaceRoot's own limit");

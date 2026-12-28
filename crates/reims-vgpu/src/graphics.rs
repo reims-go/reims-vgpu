@@ -57,7 +57,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use metal2vulkan_runtime::host_time;
@@ -669,8 +669,16 @@ pub struct GraphicsDevice<P: ApiPlatform = DefaultPlatform> {
     cursors: Vec<Arc<HostCursor>>,
     /// The stage-3 decoder and the device handle it drives, shared with the device's [`Host`],
     /// which feeds it the control ring's stage-3 messages; held here for the tests' look at it.
-    #[cfg(any(test, feature = "testkit"))]
     control: Arc<GraphicsControl<P>>,
+    /// Host feature/budget atomics shared with CallbackHost so hosted ARM64 translators can
+    /// install the guest RAM map before the guest graphics driver handshakes.
+    platform_ref: Arc<P>,
+    features_atom: Arc<AtomicU64>,
+    features_16k_atom: Arc<AtomicU64>,
+    deferred_budget_atom: Arc<AtomicU64>,
+    base_features: u64,
+    in_place_features: u64,
+    own_memory_budget: u64,
     /// What display 0's window shows, where there is one: the tests draw it.
     #[cfg(test)]
     shown: Option<Arc<Shown>>,
@@ -1330,12 +1338,17 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 } else {
                     0
                 };
+            let vt_feats = vt_features(&vt);
+            let base_features = (features & !pages_features & !RGFX_FEATURE_PAGES_16K) | vt_feats;
+            let features_atom = Arc::new(AtomicU64::new(features | vt_feats));
+            let features_16k_atom = Arc::new(AtomicU64::new(features_16k));
+            let deferred_budget_atom = Arc::new(AtomicU64::new(deferred_budget));
             let host = Box::new(CallbackHost {
                 callbacks: config.callbacks,
-                features: features | vt_features(&vt),
+                features: Arc::clone(&features_atom),
                 features_ext,
-                features_16k,
-                deferred_budget,
+                features_16k: Arc::clone(&features_16k_atom),
+                deferred_budget: Arc::clone(&deferred_budget_atom),
                 control: Arc::clone(&control),
                 vt,
                 vt_seen: Arc::default(),
@@ -1501,14 +1514,59 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 device,
                 cursors,
                 ending: Arc::downgrade(&control),
-                #[cfg(any(test, feature = "testkit"))]
                 control,
+                platform_ref: Arc::clone(&platform),
+                features_atom,
+                features_16k_atom,
+                deferred_budget_atom,
+                base_features,
+                in_place_features: in_place,
+                own_memory_budget: own_memory,
                 #[cfg(test)]
                 shown,
                 reads,
                 pool: shared_pool,
                 platform: PhantomData,
             })
+        })
+    }
+
+    /// Installs the guest RAM map after device creation (for hosted ARM64 translators whose
+    /// inner physical layout is established during guest boot, before the graphics driver
+    /// handshakes). Enables zero-copy `RGFX_FEATURE_SURFACE_PAGES` and page-backed buffers.
+    pub fn set_memory_map(&self, map: MemoryMap) -> Result<(), Error> {
+        entry::run(|_| {
+            if map.ranges().is_empty() {
+                return Err(Error::InvalidArgument);
+            }
+            let lease: GuestMemoryLease = Arc::from(self.platform_ref.guest_memory(&map));
+            let memory = CoreMemoryMap::new(Arc::clone(&self.platform_ref), &map.to_core())
+                .ok_or(Error::InvalidArgument)?;
+            let mut decoder = self.control.decoder();
+            decoder.set_guest_memory(memory, lease);
+            decoder.start_views_age();
+            let pages_features = if decoder.surface_pages_available() {
+                self.in_place_features
+                    | u64::from(RGFX_FEATURE_SURFACE_CACHE)
+                    | u64::from(RGFX_FEATURE_SURFACE_DEFERRED)
+                    | RGFX_FEATURE_SURFACE_DEFERRED_CARRY
+                    | cache_every(P::SURFACE_SHAPES, self.pool.is_some())
+            } else {
+                0
+            };
+            let (features, features_16k) =
+                if pages_features != 0 && decoder.surface_pages_need_16k() {
+                    (self.base_features | RGFX_FEATURE_PAGES_16K, pages_features)
+                } else {
+                    (self.base_features | pages_features, 0)
+                };
+            let offerable = features | features_16k;
+            let deferred = deferred_budget(offerable, self.own_memory_budget);
+            decoder.set_deferred_budget(deferred);
+            self.deferred_budget_atom.store(deferred, Ordering::Release);
+            self.features_16k_atom.store(features_16k, Ordering::Release);
+            self.features_atom.store(features, Ordering::Release);
+            Ok(())
         })
     }
 
@@ -5723,17 +5781,15 @@ impl<P: ApiPlatform> GraphicsControl<P> {
 struct CallbackHost<P: ApiPlatform> {
     /// The host's callbacks: the device raises its interrupt through them.
     callbacks: GraphicsCallbacks,
-    /// The `RGFX_FEATURE_*` the decoder carries out, fixed at the device's make: the guest reads
-    /// them on a vCPU, which takes no lock of the decoder's.
-    features: u64,
-    /// The `RGFX_FEATURE_EXT_*` it carries out, fixed at the device's make.
+    /// The `RGFX_FEATURE_*` the decoder carries out: the guest reads them on a vCPU without
+    /// taking a decoder lock; updated atomically if hosted guest RAM is installed before handshake.
+    features: Arc<AtomicU64>,
+    /// The `RGFX_FEATURE_EXT_*` it carries out, fixed at the make.
     features_ext: u32,
-    /// Those it carries out only for a guest that takes `RGFX_FEATURE_PAGES_16K`, also fixed at
-    /// the make: the guest RAM's on a host of 16 KiB pages, else none.
-    features_16k: u64,
-    /// The deferred blocks' budget ([`deferred_budget`]), read once at the device's make, so the
-    /// kext's one read holds.
-    deferred_budget: u64,
+    /// Those it carries out only for a guest that takes `RGFX_FEATURE_PAGES_16K`.
+    features_16k: Arc<AtomicU64>,
+    /// The deferred blocks' budget ([`deferred_budget`]).
+    deferred_budget: Arc<AtomicU64>,
     /// The stage-3 decoder, fed the stage-3 messages of ring 0 and of the queues' rings.
     control: Arc<GraphicsControl<P>>,
     /// The host's side of VideoToolbox's paravirtual messages ([`paravirt`]), over the decoders
@@ -5905,11 +5961,11 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
     }
 
     fn features(&self) -> u64 {
-        self.features
+        self.features.load(Ordering::Acquire)
     }
 
     fn features_with_16k_pages(&self) -> u64 {
-        self.features_16k
+        self.features_16k.load(Ordering::Acquire)
     }
 
     /// Shared textures' names (`decode::shared_textures`), which every host carries out, and the
@@ -5919,7 +5975,7 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
     }
 
     fn deferred_budget(&self) -> u64 {
-        self.deferred_budget
+        self.deferred_budget.load(Ordering::Acquire)
     }
 
     fn surface_pages(

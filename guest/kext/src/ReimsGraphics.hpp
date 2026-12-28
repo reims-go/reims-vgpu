@@ -43,7 +43,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/graphics/IOFramebuffer.h>
-#include <IOKit/pci/IOPCIDevice.h>
+#include "RgfxProvider.hpp"
 #if defined(__arm64e__)
 #include <graft/IOMobileFramebufferLegacy.h>
 // The Graft SDK stand-in's methods answer graft_iomfb_word, a uint64_t; the arm64e front end
@@ -629,7 +629,7 @@ private:
 	// where the kernel would not map it.
 	bool zeroScanoutRoom();
 
-	IOPCIDevice *pci;
+	RgfxProvider *deviceProvider;
 	IOMemoryMap *registerMap;
 	volatile UInt8 *registers;
 	IODeviceMemory *region;

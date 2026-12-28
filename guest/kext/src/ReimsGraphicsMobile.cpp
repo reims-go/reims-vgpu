@@ -728,15 +728,23 @@ void ReimsGraphics::publishMobileDisplay()
 		transport->release();
 	}
 
-	if (OSDictionary *source = OSDictionary::withCapacity(5)) {
+	if (OSDictionary *source = OSDictionary::withCapacity(7)) {
 		putNumber(source, "MaxSrcBufferWidth", kRgfxDisplayMaxDimension);
 		putNumber(source, "MaxSrcBufferHeight", kRgfxDisplayMaxDimension);
 		putNumber(source, "MaxSrcRectWidth", kRgfxDisplayMaxDimension);
 		putNumber(source, "MaxSrcRectTotal", 0);
 		putNumber(source, "IOMFBMaxCompressedSizeInBytes", 0);
+		putNumber(source, "IOMFBCompressionSupport", 0);
+		putNumber(source, "IOMFBAsyncRGBCompressionSupport", 0);
 		setProperty("IOMFBMaxSrcPixels", source);
 		source->release();
 	}
+	// Explicitly report no multi-plane RGB (RGB10A8_2P_XR10 / 'b3a8' / '&b38') or W40a
+	// (BGRA10_XR / 'w40a') scanout support: QuartzCore's IOMFBDisplay skips clearing those
+	// capability bits when absent, causing WindowServer on bare-metal Apple Silicon identities
+	// (such as J473) to allocate XR10 surfaces that metal2vulkan-runtime refuses.
+	setProperty("IOMFBRGBMultiPlaneSupportKey", false);
+	setProperty("W40a_Blending_OK", false);
 
 	if (OSDictionary *scaling = OSDictionary::withCapacity(2)) {
 		putNumber(scaling, "RGBLayer_MinScaleFraction", 1);
