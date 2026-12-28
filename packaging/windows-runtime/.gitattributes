@@ -1,0 +1,4 @@
+# Preserve the original bytes of patch inputs and build records.
+patches/*.patch -text
+BUILD.md -text
+provenance.json -text

@@ -1,0 +1,573 @@
+diff --git a/crates/stela-boot-core/src/handoff_records.rs b/crates/stela-boot-core/src/handoff_records.rs
+index 668ad7d74..956812220 100644
+--- a/crates/stela-boot-core/src/handoff_records.rs
++++ b/crates/stela-boot-core/src/handoff_records.rs
+@@ -15,6 +15,39 @@ pub struct Region {
+     pub bytes: u64,
+ }
+ 
++impl Region {
++    /// Only the complete PCI aperture recorded by the loader is device memory.
++    /// A subrange, an overlap, or a missing BAR is never an exemption for RAM.
++    pub fn matches_reims_bar2(self, physical: u64, bytes: u64) -> bool {
++        self.bytes == stela_contracts::reims_hosted::REGION_BYTES
++            && self.physical != 0
++            && self.physical.is_multiple_of(self.bytes)
++            && self.physical.checked_add(self.bytes).is_some()
++            && self.physical == physical
++            && self.bytes == bytes
++    }
++}
++
++#[test]
++fn only_the_exact_loader_bar_is_device_memory() {
++    let bytes = stela_contracts::reims_hosted::REGION_BYTES;
++    let physical = 0x00c0_0000_0000;
++    let bar = Region { physical, bytes };
++    assert!(bar.matches_reims_bar2(physical, bytes));
++    assert!(!bar.matches_reims_bar2(physical + 4096, bytes));
++    assert!(!bar.matches_reims_bar2(physical, bytes - 4096));
++    assert!(!bar.matches_reims_bar2(physical, bytes + 4096));
++    assert!(!Region::default().matches_reims_bar2(0, 0));
++    assert!(!Region { physical: 0, bytes }.matches_reims_bar2(0, bytes));
++    assert!(
++        !Region {
++            physical,
++            bytes: 4096
++        }
++        .matches_reims_bar2(physical, 4096)
++    );
++}
++
+ /// One file of a boot bundle, read by the loader.
+ #[repr(C)]
+ #[derive(Debug, Clone, Copy)]
+diff --git a/crates/stela-boot/src/engine/restore.rs b/crates/stela-boot/src/engine/restore.rs
+index 0b3ad4617..cc93fabf9 100644
+--- a/crates/stela-boot/src/engine/restore.rs
++++ b/crates/stela-boot/src/engine/restore.rs
+@@ -1113,7 +1113,8 @@ impl Experiment {
+         if let Some(proxy) = &mut self.proxy {
+             proxy.poll(&mut client);
+         }
+-        let result = self.driver.poll_prefetched(&mut client);
++        let now = super::host::rdtsc() / self.tsc_hz.max(1);
++        let result = self.driver.poll_prefetched_at(&mut client, now);
+         self.backpressure = client.backpressure();
+         for message in &self.driver.session.ledger()[self.ledger..] {
+             // The restore's messages hold the PC's ECID, UDID and serial
+diff --git a/crates/stela-boot/src/native_memory.rs b/crates/stela-boot/src/native_memory.rs
+index 85e20c228..82b062504 100644
+--- a/crates/stela-boot/src/native_memory.rs
++++ b/crates/stela-boot/src/native_memory.rs
+@@ -406,6 +406,19 @@ pub(crate) unsafe fn qualify_reserved_writeback(
+     cache::verify_writeback(cpu, physical, bytes, SOURCE.table_offset())
+ }
+ 
++/// Verify a guest mapping, including the hosted graphics aperture.
++///
++/// # Safety
++/// As for qualify_reserved_writeback, with bar2 taken from the loader handoff.
++pub(crate) unsafe fn qualify_guest_mapping(
++    cpu: u64,
++    physical: u64,
++    bytes: usize,
++    bar2: crate::handoff::Region,
++) -> Result<(), MemoryError> {
++    cache::verify_placement(cpu, physical, bytes, SOURCE.table_offset(), bar2)
++}
++
+ /// Ensure a naturally aligned host range (such as hosted Reims BAR2) has a
+ /// Write-Back variable MTRR on the BSP before platform/AP capture.
+ ///
+diff --git a/crates/stela-boot/src/native_memory/cache.rs b/crates/stela-boot/src/native_memory/cache.rs
+index 155aa69f8..f0e22a016 100644
+--- a/crates/stela-boot/src/native_memory/cache.rs
++++ b/crates/stela-boot/src/native_memory/cache.rs
+@@ -8,6 +8,22 @@ pub(crate) fn verify_writeback(
+     start: u64,
+     bytes: usize,
+     table_offset: u64,
++) -> Result<(), MemoryError> {
++    verify_placement(
++        cpu,
++        start,
++        bytes,
++        table_offset,
++        crate::handoff::Region::default(),
++    )
++}
++
++pub(super) fn verify_placement(
++    cpu: u64,
++    start: u64,
++    bytes: usize,
++    table_offset: u64,
++    bar2: crate::handoff::Region,
+ ) -> Result<(), MemoryError> {
+     use crate::cpu::msr::{MTRR_CAP, MTRR_DEFAULT, MTRR_PHYS_BASE, Msr, PAT};
+     use core::arch::{asm, x86_64::__cpuid};
+@@ -20,7 +36,7 @@ pub(crate) fn verify_writeback(
+     }
+     let vendor = __cpuid(0);
+     if [vendor.ebx, vendor.edx, vendor.ecx] == [0x6874_7541, 0x6974_6e65, 0x444d_4163] {
+-        return verify_amd_writeback(cpu, start, bytes, table_offset);
++        return verify_amd_writeback(cpu, start, bytes, table_offset, bar2);
+     }
+     // This decoder is checked against Intel's architectural controls. Other
+     // vendors need their own routing validation, not an Intel fallback.
+@@ -161,14 +177,16 @@ pub(crate) unsafe fn ensure_writeback_mtrr(start: u64, bytes: u64) -> Result<(),
+         }
+         let size = ((!mask) & address_mask) + 4096;
+         let base_addr = base & address_mask;
+-        Some(if size.is_power_of_two() && base_addr.is_multiple_of(size) {
+-            Ok(Variable {
+-                range: base_addr..base_addr + size,
+-                kind: base as u8,
+-            })
+-        } else {
+-            Err(MemoryError::CacheAttributeUnavailable)
+-        })
++        Some(
++            if size.is_power_of_two() && base_addr.is_multiple_of(size) {
++                Ok(Variable {
++                    range: base_addr..base_addr + size,
++                    kind: base as u8,
++                })
++            } else {
++                Err(MemoryError::CacheAttributeUnavailable)
++            },
++        )
+     });
+     let policy = Policy {
+         enabled: default & MTRR_ENABLE != 0,
+@@ -281,6 +299,7 @@ fn verify_amd_writeback(
+     physical: u64,
+     bytes: usize,
+     table_offset: u64,
++    bar2: crate::handoff::Region,
+ ) -> Result<(), MemoryError> {
+     use crate::native_smp::{firmware, memory_types::Image};
+     fn unavailable<E>(_: E) -> MemoryError {
+@@ -291,9 +310,13 @@ fn verify_amd_writeback(
+     // restores AMD's read-visibility control without changing routing.
+     let before = unsafe { firmware::observe_boxed() }.map_err(unavailable)?;
+     let image = Image::from_snapshot(&before).map_err(unavailable)?;
+-    image
+-        .writeback_ram(physical, bytes as u64)
+-        .map_err(unavailable)?;
++    // TOM2 and RAM MTRRs do not describe the PCI BAR. Still verify the
++    // translation, PAT selection and stable processor state on every core.
++    if !bar2.matches_reims_bar2(physical, bytes as u64) {
++        image
++            .writeback_ram(physical, bytes as u64)
++            .map_err(unavailable)?;
++    }
+     if !before.pat_valid || before.apic_id().is_none() {
+         return Err(MemoryError::CacheAttributeUnavailable);
+     }
+diff --git a/crates/stela-boot/src/native_smp/canonical.rs b/crates/stela-boot/src/native_smp/canonical.rs
+index 660d7d997..61e77fae3 100644
+--- a/crates/stela-boot/src/native_smp/canonical.rs
++++ b/crates/stela-boot/src/native_smp/canonical.rs
+@@ -151,9 +151,9 @@ unsafe fn reserve_with_limit(
+                         .checked_add(reservation.bytes)
+                         .is_some_and(|top| end <= top)
+             });
+-        let is_reims_region = handoff.hosted_reims_region.bytes != 0
+-            && range.host == handoff.hosted_reims_region.physical
+-            && range.bytes == handoff.hosted_reims_region.bytes;
++        let is_reims_region = handoff
++            .hosted_reims_region
++            .matches_reims_bar2(range.host, range.bytes);
+         if range.bytes == 0 || !(in_guest || is_reims_region) {
+             return Err(refuse!(
+                 "canonical guest RAM is outside actual loader ownership"
+@@ -164,8 +164,15 @@ unsafe fn reserve_with_limit(
+         let cpu = layout::physical(range.host);
+         // SAFETY: exact loader reservation; no root/control migration
+         // or native/host producer can race this pre-entry validation.
+-        unsafe { crate::native_memory::qualify_reserved_writeback(cpu, range.host, bytes) }
+-            .map_err(|_| refuse!("canonical guest RAM mapping/effective WB type is unqualified"))?;
++        unsafe {
++            crate::native_memory::qualify_guest_mapping(
++                cpu,
++                range.host,
++                bytes,
++                handoff.hosted_reims_region,
++            )
++        }
++        .map_err(|_| refuse!("canonical guest RAM mapping/effective WB type is unqualified"))?;
+         registered.push(ReservedSystemRamRange {
+             source_pa: range.guest,
+             host_pa: range.host,
+@@ -304,6 +311,7 @@ pub(crate) unsafe fn prepare_with_locks<'host, D: Devices>(
+         sender,
+         handoff.tsc_hz,
+         Arc::clone(&ram),
++        handoff.hosted_reims_region,
+         trace_artifacts,
+     );
+     let host = ServiceHost::new(owner.host(), transport, Arc::clone(&ram));
+diff --git a/crates/stela-boot/src/native_smp/executor.rs b/crates/stela-boot/src/native_smp/executor.rs
+index e11e8ef44..b0ea253c7 100644
+--- a/crates/stela-boot/src/native_smp/executor.rs
++++ b/crates/stela-boot/src/native_smp/executor.rs
+@@ -605,6 +605,12 @@ pub(crate) unsafe fn start(
+     }
+     if memory_types.amd.is_some() {
+         for range in ram {
++            if handoff
++                .hosted_reims_region
++                .matches_reims_bar2(range.host, range.bytes)
++            {
++                continue;
++            }
+             memory_types
+                 .writeback_ram(range.host, range.bytes)
+                 .map_err(StartupFailure::Bootstrap)?;
+diff --git a/crates/stela-boot/src/native_smp/executor/mailbox.rs b/crates/stela-boot/src/native_smp/executor/mailbox.rs
+index 6f5982d90..8cf3205f7 100644
+--- a/crates/stela-boot/src/native_smp/executor/mailbox.rs
++++ b/crates/stela-boot/src/native_smp/executor/mailbox.rs
+@@ -180,6 +180,7 @@ impl Processor {
+         &self,
+         owner: WorkerOwner,
+         ram: alloc::sync::Arc<stela_engine::memory::RegisteredSystemRam>,
++        bar2: crate::handoff::Region,
+         sender: &Apic,
+         tsc_hz: u64,
+     ) -> Result<publication::InitialPublication> {
+@@ -187,6 +188,7 @@ impl Processor {
+             owner,
+             apic: self.apic_id() as u32,
+             ram,
++            bar2,
+         };
+         self.send(command, sender, tsc_hz)
+             .map_err(|_| refuse!("native initialization transport busy"))?
+@@ -426,6 +428,7 @@ impl<T: NativeFrame> NativePending<T> {
+ struct Initial {
+     owner: WorkerOwner,
+     apic: u32,
++    bar2: crate::handoff::Region,
+     ram: alloc::sync::Arc<stela_engine::memory::RegisteredSystemRam>,
+ }
+ impl Command for Initial {
+@@ -444,7 +447,7 @@ impl Command for Initial {
+             let cpu = crate::layout::physical(physical);
+             // SAFETY: fixed pristine AP owner; the caller keeps the canonical
+             // reservation and its complete closed all-writer contract.
+-            unsafe { crate::native_memory::qualify_reserved_writeback(cpu, physical, bytes) }
++            unsafe { crate::native_memory::qualify_guest_mapping(cpu, physical, bytes, self.bar2) }
+                 .map_err(|_| refuse!("AP canonical RAM effective cache type refused"))?;
+         }
+         // SAFETY: same canonical owner, no raw guest dispatch/DMA;
+diff --git a/crates/stela-boot/src/native_smp/transport.rs b/crates/stela-boot/src/native_smp/transport.rs
+index f9b6daae3..47a25f73b 100644
+--- a/crates/stela-boot/src/native_smp/transport.rs
++++ b/crates/stela-boot/src/native_smp/transport.rs
+@@ -28,6 +28,7 @@ pub(crate) struct FixedWorkers<'a> {
+     sender: &'a Apic,
+     tsc_hz: u64,
+     ram: Arc<RegisteredSystemRam>,
++    bar2: crate::handoff::Region,
+     // Diagnostics keep identities, never execution permission or live loans.
+     trace_artifacts: bool,
+     recent_artifacts: Vec<NativeRunIdentity>,
+@@ -45,6 +46,7 @@ impl<'a> FixedWorkers<'a> {
+         sender: &'a Apic,
+         tsc_hz: u64,
+         ram: Arc<RegisteredSystemRam>,
++        bar2: crate::handoff::Region,
+         trace_artifacts: bool,
+     ) -> Self {
+         Self {
+@@ -53,6 +55,7 @@ impl<'a> FixedWorkers<'a> {
+             sender,
+             tsc_hz,
+             ram,
++            bar2,
+             trace_artifacts,
+             recent_artifacts: Vec::new(),
+             next_artifact_slot: 0,
+@@ -197,7 +200,13 @@ unsafe impl NativeTransport for FixedWorkers<'_> {
+                 published
+             } else {
+                 self.processor(owner.binding())
+-                    .initialize(owner, Arc::clone(&self.ram), self.sender, self.tsc_hz)
++                    .initialize(
++                        owner,
++                        Arc::clone(&self.ram),
++                        self.bar2,
++                        self.sender,
++                        self.tsc_hz,
++                    )
+                     .unwrap_or_else(|_| fail("actual AP initialization refused"))
+             };
+             inventory
+diff --git a/crates/stela-runtime/src/restore/driver.rs b/crates/stela-runtime/src/restore/driver.rs
+index ed82c36f7..eb8502120 100644
+--- a/crates/stela-runtime/src/restore/driver.rs
++++ b/crates/stela-runtime/src/restore/driver.rs
+@@ -24,6 +24,10 @@ pub trait Ports {
+     fn read(&mut self, handle: Self::Handle, bytes: &mut [u8]) -> Poll<Result<usize>>;
+     fn write(&mut self, handle: Self::Handle, bytes: &[u8]) -> Poll<Result<usize>>;
+     fn close(&mut self, handle: Self::Handle) -> Poll<Result<()>>;
++    /// A transport without abortive close needs no additional drain time.
++    fn peer_closed(&self, _handle: Self::Handle) -> Result<bool> {
++        Ok(true)
++    }
+ }
+ struct Stream<'a, P: Ports> {
+     ports: &'a mut P,
+@@ -44,6 +48,8 @@ struct Transfer<H> {
+ }
+ /// Leave capacity for the control stream and an independently owned proxy.
+ const DATA_STREAMS: usize = 6;
++// SystemOS can still have over 1 GiB queued at the receiver (about 90 s at 11 MiB/s).
++const DRAIN_SECONDS: u64 = 180;
+ #[derive(Clone, Copy)]
+ enum Handshake {
+     Type,
+@@ -58,6 +64,10 @@ pub struct Driver<R, H> {
+     frame: Framed,
+     handshake: Handshake,
+     jobs: Vec<Transfer<H>>,
++    // FileDataDone has been sent. Account for these handles until the peer
++    // closes, without holding the completed job or blocking the control stream.
++    draining: Vec<(H, u64)>,
++    now: u64,
+     /// A control message received and not yet answered ([`Self::work`]).
+     received: Option<Value>,
+     /// The handshake reached StartRestore and the store is not prepared
+@@ -84,6 +94,8 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
+             frame: Framed::new(Endian::Big, Limits::default()),
+             handshake: Handshake::Type,
+             jobs: Vec::new(),
++            draining: Vec::new(),
++            now: 0,
+             received: None,
+             starting: false,
+             failure: None,
+@@ -115,6 +127,32 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
+         self.poll_inner(ports, true)
+     }
+ 
++    /// Advance the monotonic clock used by reset-on-close transports.
++    pub fn poll_prefetched_at(
++        &mut self,
++        ports: &mut impl Ports<Handle = H>,
++        seconds: u64,
++    ) -> Poll<Result<()>> {
++        self.now = seconds;
++        self.poll_prefetched(ports)
++    }
++
++    fn reap_files(&mut self, ports: &mut impl Ports<Handle = H>, force: bool) -> Result<()> {
++        let mut i = 0;
++        while i < self.draining.len() {
++            let (h, since) = self.draining[i];
++            if (force || self.now.saturating_sub(since) >= DRAIN_SECONDS || ports.peer_closed(h)?)
++                && let Poll::Ready(result) = ports.close(h)
++            {
++                result?;
++                self.draining.swap_remove(i);
++                continue;
++            }
++            i += 1;
++        }
++        Ok(())
++    }
++
+     fn poll_inner(
+         &mut self,
+         ports: &mut impl Ports<Handle = H>,
+@@ -220,7 +258,11 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
+             return Poll::Pending;
+         }
+         let control = self.control.unwrap();
++        self.reap_files(ports, self.session.phase() == Phase::Complete)?;
+         if self.session.phase() == Phase::Complete {
++            if !self.draining.is_empty() {
++                return Poll::Pending;
++            }
+             match ports.close(control) {
+                 Poll::Pending => return Poll::Pending,
+                 Poll::Ready(v) => v?,
+@@ -255,7 +297,8 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
+         {
+             self.received = Some(message?);
+         }
+-        let mut active = self.jobs.iter().filter(|j| j.handle.is_some()).count();
++        let mut active =
++            self.draining.len() + self.jobs.iter().filter(|j| j.handle.is_some()).count();
+         let mut control_used = self.frame.sending();
+         let mut at = 0;
+         while at < self.jobs.len() {
+@@ -308,7 +351,9 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
+                     Poll::Ready(Ok(())) => t.closing = true,
+                 }
+             }
+-            if t.handle.is_some() {
++            if t.handle.is_some() && t.job.sent_file_done() && !ports.peer_closed(handle)? {
++                self.draining.push((handle, self.now));
++            } else if t.handle.is_some() {
+                 match ports.close(handle) {
+                     Poll::Pending => {
+                         at += 1;
+@@ -387,6 +432,10 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
+         // Cancellation is terminal, even while close is backpressured.
+         self.failure
+             .get_or_insert(Error::Invalid("restore session cancelled"));
++        self.reap_files(ports, true)?;
++        if !self.draining.is_empty() {
++            return Poll::Pending;
++        }
+         for t in &mut self.jobs {
+             if let Some(h) = t.handle {
+                 match ports.close(h) {
+diff --git a/crates/stela-runtime/src/restore/driver/tests.rs b/crates/stela-runtime/src/restore/driver/tests.rs
+index f580de075..148e6ec2b 100644
+--- a/crates/stela-runtime/src/restore/driver/tests.rs
++++ b/crates/stela-runtime/src/restore/driver/tests.rs
+@@ -14,6 +14,7 @@ struct Harness {
+     failed_write: bool,
+     /// A port whose writes the guest never takes.
+     stalled: Option<u16>,
++    reading: Option<u16>,
+ }
+ impl Ports for Harness {
+     type Handle = u16;
+@@ -45,6 +46,9 @@ impl Ports for Harness {
+         }
+         self.streams.get_mut(&h).unwrap().write(b)
+     }
++    fn peer_closed(&self, h: u16) -> Result<bool> {
++        Ok(self.reading != Some(h))
++    }
+     fn close(&mut self, h: u16) -> Poll<Result<()>> {
+         assert!(!self.closed.contains(&h));
+         self.closed.push(h);
+@@ -88,6 +92,7 @@ fn harness() -> Harness {
+         ready: false,
+         failed_write: false,
+         stalled: None,
++        reading: None,
+     };
+     append(
+         &mut h,
+@@ -137,6 +142,78 @@ fn request(kind: &str, port: bool) -> Value {
+     }
+     v
+ }
++#[test]
++fn file_done_does_not_reset_a_slow_reader_or_block_control() {
++    for end in ["peer", "timeout", "cancel", "status"] {
++        let (mut d, mut h) = setup();
++        restoring(&mut d, &mut h);
++        h.reading = Some(2345);
++        append(&mut h, request("SourceBootObjectV5", true));
++        for _ in 0..100_000 {
++            assert!(d.poll_prefetched_at(&mut h, 10).is_pending());
++            d.work();
++            d.prefetch(1, || false);
++            if !d.draining.is_empty() {
++                break;
++            }
++        }
++        assert_eq!(d.draining, [(2345, 10)]);
++        assert_eq!(d.session.outstanding(), 0);
++        let sent = h.streams[&2345].output.len();
++        append(
++            &mut h,
++            Value::dict([
++                ("MsgType", Value::from("ProgressMsg")),
++                ("Operation", Value::Integer(13)),
++                ("Progress", Value::Integer(50)),
++            ]),
++        );
++        let ledger = d.session.ledger().len();
++        for _ in 0..1000 {
++            assert!(
++                d.poll_prefetched_at(&mut h, 10 + DRAIN_SECONDS - 1)
++                    .is_pending()
++            );
++            d.work();
++            if d.session.ledger().len() > ledger {
++                break;
++            }
++        }
++        assert!(d.session.ledger().len() > ledger);
++        assert!(h.closed.is_empty());
++        assert_eq!(h.streams[&2345].output.len(), sent);
++        match end {
++            "peer" => {
++                h.reading = None;
++                assert!(d.poll(&mut h).is_pending());
++            }
++            "timeout" => assert!(
++                d.poll_prefetched_at(&mut h, 10 + DRAIN_SECONDS)
++                    .is_pending()
++            ),
++            "cancel" => assert!(matches!(d.cancel(&mut h), Poll::Ready(Ok(())))),
++            _ => {
++                append(
++                    &mut h,
++                    Value::dict([
++                        ("MsgType", Value::from("StatusMsg")),
++                        ("Status", Value::Integer(0)),
++                    ]),
++                );
++                for _ in 0..1000 {
++                    if let Poll::Ready(result) = d.poll(&mut h) {
++                        result.unwrap();
++                        break;
++                    }
++                }
++                assert!(d.complete);
++            }
++        }
++        assert_eq!(h.closed[0], 2345);
++        assert!(d.draining.is_empty());
++    }
++}
++
+ #[test]
+ fn transcript_short_io_concurrent_control_jobs_and_final_ack_write() {
+     let (mut d, mut h) = setup();
+diff --git a/crates/stela-runtime/src/restore/native.rs b/crates/stela-runtime/src/restore/native.rs
+index d9e46ea12..7c103700d 100644
+--- a/crates/stela-runtime/src/restore/native.rs
++++ b/crates/stela-runtime/src/restore/native.rs
+@@ -63,6 +63,15 @@ impl Ports for UsbClient<'_> {
+             ))),
+         }
+     }
++    fn peer_closed(&self, h: MuxStream) -> Result<bool> {
++        if self.mux_state() == MuxState::Failed {
++            return Err(transport("usbmux failed"));
++        }
++        Ok(matches!(
++            self.state(h).map_err(transport)?,
++            MuxStreamState::Reset | MuxStreamState::Closed
++        ))
++    }
+     fn close(&mut self, h: MuxStream) -> Poll<Result<()>> {
+         let state = self.state(h).map_err(transport)?;
+         if matches!(state, MuxStreamState::Connecting | MuxStreamState::Open)
+diff --git a/crates/stela-runtime/src/restore/session.rs b/crates/stela-runtime/src/restore/session.rs
+index 7def538cc..f2333a6d2 100644
+--- a/crates/stela-runtime/src/restore/session.rs
++++ b/crates/stela-runtime/src/restore/session.rs
+@@ -643,6 +643,10 @@ impl Job {
+     fn written(&self) -> u64 {
+         self.frame.written() + self.raw.written()
+     }
++    pub(super) fn sent_file_done(&self) -> bool {
++        self.done && self.reply_queued && matches!(self.plan, Plan::File(_))
++    }
++
+     fn sending(&self) -> bool {
+         self.frame.sending() || self.raw.is_pending()
+     }

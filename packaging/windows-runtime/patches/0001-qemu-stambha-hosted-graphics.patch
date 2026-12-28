@@ -1,0 +1,370 @@
+diff --git a/hw/display/reims-graphics-pci.c b/hw/display/reims-graphics-pci.c
+--- a/hw/display/reims-graphics-pci.c
++++ b/hw/display/reims-graphics-pci.c
+@@ -280,6 +280,18 @@
+      * on a device made with one (reims_graphics_connected_set).
+      */
+     uint32_t connected;
++    bool hosted_arm64; /* ARM64 protocol over an x86 host transport */
++    uint32_t hosted_irq_generation; /* atomic; written by Reims callbacks */
++    uint64_t hosted_ram_guest_pa;
++    uint64_t hosted_ram_host_gpa;
++    uint64_t hosted_ram_bytes;
++    struct {
++        uint64_t guest_pa;
++        uint64_t host_gpa;
++        uint64_t bytes;
++    } hosted_ram_staged[64];
++    uint32_t hosted_ram_staged_count;
++    uint32_t hosted_ram_committed_count;
+ 
+     /* Mutable state (BQL protected) */
+     uint32_t input_buttons; /* RVG_WINDOW_BUTTON_* bits the guest was sent */
+@@ -354,6 +366,11 @@
+     ReimsGraphicsInterruptJob *job;
+     bool sent = false;
+ 
++    if (s->hosted_arm64) {
++        /* The callback follows publication of the completion bytes. */
++        qatomic_inc(&s->hosted_irq_generation);
++        return;
++    }
+     if (qatomic_load_acquire(&s->irqfd_on)) {
+         event_notifier_set(&s->irqfd);
+         return;
+@@ -1130,9 +1147,29 @@
+  * The doorbell pages: no register to read, and a write to the library on the
+  * vCPU, as a DOORBELL write is.
+  */
++static void reims_graphics_commit_hosted_ram(ReimsGraphicsPCIState *s);
++
+ static uint64_t reims_graphics_doorbells_read(void *opaque, hwaddr offset,
+                                               unsigned size)
+ {
++    ReimsGraphicsPCIState *s = opaque;
++    uint64_t end = memory_region_size(&s->doorbells);
++
++    /* Hosted-translator-only control/IRQ readouts at top of BAR 4. */
++    if (s->hosted_arm64) {
++        if (offset == end - 0x08) {
++            return 0x52495251; /* RIRQ */
++        }
++        if (offset == end - 0x04) {
++            return qatomic_load_acquire(&s->hosted_irq_generation);
++        }
++        if (offset == end - 0x10) {
++            return 0x524d4150; /* RMAP */
++        }
++        if (offset == end - 0x14) {
++            return s->hosted_ram_committed_count;
++        }
++    }
+     return 0;
+ }
+ 
+@@ -1140,6 +1177,51 @@
+                                            uint64_t value, unsigned size)
+ {
+     ReimsGraphicsPCIState *s = opaque;
++    uint64_t end = memory_region_size(&s->doorbells);
++
++    if (s->hosted_arm64 && offset >= end - 0x2c && offset <= end - 0x14) {
++        uint64_t v = value & 0xffffffffULL;
++        if (offset == end - 0x2c) {
++            s->hosted_ram_guest_pa = (s->hosted_ram_guest_pa & 0xffffffff00000000ULL) | v;
++            return;
++        }
++        if (offset == end - 0x28) {
++            s->hosted_ram_guest_pa = (s->hosted_ram_guest_pa & 0x00000000ffffffffULL) | (v << 32);
++            return;
++        }
++        if (offset == end - 0x24) {
++            s->hosted_ram_host_gpa = (s->hosted_ram_host_gpa & 0xffffffff00000000ULL) | v;
++            return;
++        }
++        if (offset == end - 0x20) {
++            s->hosted_ram_host_gpa = (s->hosted_ram_host_gpa & 0x00000000ffffffffULL) | (v << 32);
++            return;
++        }
++        if (offset == end - 0x1c) {
++            s->hosted_ram_bytes = (s->hosted_ram_bytes & 0xffffffff00000000ULL) | v;
++            return;
++        }
++        if (offset == end - 0x18) {
++            s->hosted_ram_bytes = (s->hosted_ram_bytes & 0x00000000ffffffffULL) | (v << 32);
++            return;
++        }
++        if (offset == end - 0x14) {
++            if (v == 1) {
++                s->hosted_ram_staged_count = 0;
++                s->hosted_ram_committed_count = 0;
++            } else if (v == 2) {
++                if (s->hosted_ram_staged_count < 64 && s->hosted_ram_bytes != 0) {
++                    uint32_t idx = s->hosted_ram_staged_count++;
++                    s->hosted_ram_staged[idx].guest_pa = s->hosted_ram_guest_pa;
++                    s->hosted_ram_staged[idx].host_gpa = s->hosted_ram_host_gpa;
++                    s->hosted_ram_staged[idx].bytes = s->hosted_ram_bytes;
++                }
++            } else if (v == 3) {
++                reims_graphics_commit_hosted_ram(s);
++            }
++            return;
++        }
++    }
+ 
+     rvg_graphics_device_doorbell_write(s->device, offset, value);
+ }
+@@ -2513,6 +2595,130 @@
+     return false;
+ }
+ 
++typedef struct {
++    ReimsGraphicsMemoryWalk *walk;
++    uint64_t guest_pa;
++    uint64_t host_gpa;
++    uint64_t bytes;
++} ReimsHostedClipWalk;
++
++static bool reims_graphics_clip_hosted_range(Int128 start, Int128 len,
++                                             const MemoryRegion *mr,
++                                             hwaddr offset_in_region,
++                                             void *opaque)
++{
++    ReimsHostedClipWalk *cw = opaque;
++    RAMBlock *rb = mr->ram_block;
++    uint64_t mr_start, mr_end, req_end, clip_start, clip_end, clip_len;
++    uint8_t *host;
++    RvgMemoryRange range;
++#ifdef _WIN32
++    RvgMemoryRangeFile file = { .handle = NULL };
++    HANDLE section;
++#else
++    RvgMemoryRangeFile file = { .fd = -1 };
++    int fd;
++#endif
++
++    if (!memory_access_is_direct(mr, true, MEMTXATTRS_UNSPECIFIED)) {
++        return false;
++    }
++    if (qemu_ram_pagesize(rb) != qemu_real_host_page_size()) {
++        return false;
++    }
++#ifdef _WIN32
++    section = qemu_ram_get_section(rb);
++    if (!section) {
++        return false;
++    }
++#else
++    fd = memory_region_get_fd(mr);
++#ifndef CONFIG_DARWIN
++    if (fd < 0 || !qemu_ram_is_shared(rb)) {
++        return false;
++    }
++#endif
++#endif
++    mr_start = int128_get64(start);
++    mr_end = mr_start + int128_get64(len);
++    req_end = cw->host_gpa + cw->bytes;
++    if (mr_end <= cw->host_gpa || mr_start >= req_end) {
++        return false;
++    }
++    clip_start = mr_start > cw->host_gpa ? mr_start : cw->host_gpa;
++    clip_end = mr_end < req_end ? mr_end : req_end;
++    clip_len = clip_end - clip_start;
++    host = (uint8_t *)memory_region_get_ram_ptr(mr) + offset_in_region +
++           (clip_start - mr_start);
++    range = (RvgMemoryRange) {
++        .physical_address = cw->guest_pa + (clip_start - cw->host_gpa),
++        .physical_length = clip_len,
++        .host_address = host,
++    };
++#if defined(_WIN32)
++    file.handle = section;
++    file.offset = qemu_ram_block_host_offset(rb, host);
++#elif !defined(CONFIG_DARWIN)
++    file.fd = fd;
++    file.offset = qemu_ram_block_host_offset(rb, host) +
++                  qemu_ram_get_fd_offset(rb);
++#else
++    (void)fd;
++#endif
++    g_array_append_val(cw->walk->ranges, range);
++    g_array_append_val(cw->walk->files, file);
++    return false;
++}
++
++static void reims_graphics_commit_hosted_ram(ReimsGraphicsPCIState *s)
++{
++    ReimsGraphicsMemoryWalk walk = {
++        .ranges = g_array_new(false, false, sizeof(RvgMemoryRange)),
++        .files = g_array_new(false, false, sizeof(RvgMemoryRangeFile)),
++    };
++    FlatView *fv = address_space_to_flatview(&address_space_memory);
++    uint64_t total_bytes = 0;
++    RvgMemoryMap memory_map;
++    RvgStatus status;
++
++    s->hosted_ram_committed_count = 0;
++    for (uint32_t i = 0; i < s->hosted_ram_staged_count; i++) {
++        ReimsHostedClipWalk cw = {
++            .walk = &walk,
++            .guest_pa = s->hosted_ram_staged[i].guest_pa,
++            .host_gpa = s->hosted_ram_staged[i].host_gpa,
++            .bytes = s->hosted_ram_staged[i].bytes,
++        };
++        flatview_for_each_range(fv, reims_graphics_clip_hosted_range, &cw);
++    }
++    if (walk.ranges->len == 0) {
++        warn_report("%s: hosted ARM64 RAM map commit matched 0 shared RAM ranges "
++                    "(ensure -object memory-backend-ram,id=ram,...,share=on)",
++                    TYPE_REIMS_GRAPHICS_PCI);
++        goto out;
++    }
++    for (guint i = 0; i < walk.ranges->len; i++) {
++        total_bytes += g_array_index(walk.ranges, RvgMemoryRange, i).physical_length;
++    }
++    memory_map = (RvgMemoryMap) {
++        .ranges = (const RvgMemoryRange *)walk.ranges->data,
++        .range_count = walk.ranges->len,
++    };
++    status = rvg_graphics_device_set_memory_map(
++        s->device, &memory_map, (const RvgMemoryRangeFile *)walk.files->data);
++    if (status != RVG_OK) {
++        warn_report("%s: rvg_graphics_device_set_memory_map failed: %s",
++                    TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
++        goto out;
++    }
++    s->hosted_ram_committed_count = walk.ranges->len;
++    info_report("%s: hosted ARM64 zero-copy RAM map installed (%u ranges, %" PRIu64 " MiB)",
++                TYPE_REIMS_GRAPHICS_PCI, walk.ranges->len, total_bytes >> 20);
++out:
++    g_array_free(walk.ranges, true);
++    g_array_free(walk.files, true);
++}
++
+ /*
+  * Warns where the machine leaves BAR 2 no address in a macOS guest. macOS
+  * lays every 64-bit prefetchable BAR out below 4 GiB, where the region's
+@@ -2942,15 +3148,15 @@
+     const RvgWindowConfig *display_windows[RVG_GRAPHICS_DISPLAYS_MAX - 1];
+     bool window = reims_graphics_window_wanted();
+     /*
+-     * The guest's architecture is this QEMU's target: the device answers an
+-     * arm64 guest's Metal as an Apple silicon Mac's GPU answers where the two
+-     * kinds of Mac differ (isFramebufferReadSupported).
++     * The device answers Metal for the architecture that speaks the
++     * graphics protocol. A hosted ARM64 translator can use the x86
++     * PCI transport for an ARM64 guest.
+      */
+     RvgGraphicsDeviceConfig config = {
+         .struct_size = sizeof(config),
+         .callbacks = &callbacks,
+-        .guest_arch = target_aarch64() ? RVG_GUEST_ARCH_ARM64
+-                                       : RVG_GUEST_ARCH_X86_64,
++        .guest_arch = (target_aarch64() || s->hosted_arm64)
++                      ? RVG_GUEST_ARCH_ARM64 : RVG_GUEST_ARCH_X86_64,
+         /* BAR 4 is registered below, its writes sent to the library. */
+         .doorbell_pages = 1,
+     };
+@@ -2973,6 +3179,11 @@
+     uint64_t pool_room = 0;
+     uint32_t i;
+ 
++    if (s->hosted_arm64 && !g_str_equal(target_name(), "x86_64")) {
++        error_setg(errp, "%s: x-hosted-arm64 requires the x86_64 target",
++                   TYPE_REIMS_GRAPHICS_PCI);
++        return;
++    }
+     if (!reims_graphics_linux_floor(errp)) {
+         return;
+     }
+@@ -3045,8 +3256,15 @@
+      * views of the map's pages while the device lives, so they must stay the
+      * guest's RAM: no balloon or hot-unplug may discard them.
+      */
+-    flatview_for_each_range(address_space_to_flatview(&address_space_memory),
+-                            reims_graphics_add_memory_range, &walk);
++    /*
++     * A hosted guest's addresses belong to the inner address space.
++     * Until the translator supplies a mapping, share only the device's
++     * own region, never the outer VM's RAM.
++     */
++    if (!s->hosted_arm64) {
++        flatview_for_each_range(address_space_to_flatview(&address_space_memory),
++                                reims_graphics_add_memory_range, &walk);
++    }
+     if (walk.ranges->len > 0) {
+         memory_map = (RvgMemoryMap) {
+             .ranges = (const RvgMemoryRange *)walk.ranges->data,
+@@ -3054,7 +3272,7 @@
+         };
+         config.memory_map = &memory_map;
+         config.memory_files = (const RvgMemoryRangeFile *)walk.files->data;
+-    } else {
++    } else if (!s->hosted_arm64) {
+         warn_report("%s: no guest RAM is "
+ #if defined(_WIN32)
+                     "a shared section "
+@@ -3072,8 +3290,9 @@
+      * room as the host GPU's memory heaps hold, summed, and the range is
+      * reserved once it answers (reims_graphics_pool_reserve).
+      */
+-    if (reims_graphics_pool_room(dev, &pool_base, &pool_room) ||
+-        reims_graphics_pool_room_machine(&pool_base, &pool_room)) {
++    if (!s->hosted_arm64 &&
++        (reims_graphics_pool_room(dev, &pool_base, &pool_room) ||
++         reims_graphics_pool_room_machine(&pool_base, &pool_room))) {
+         config.pool_physical_address = pool_base;
+         config.pool_physical_length = pool_room;
+ #ifdef CONFIG_LINUX
+@@ -3264,6 +3483,7 @@
+ static const Property reims_graphics_pci_properties[] = {
+     DEFINE_PROP_STRING("resolution", ReimsGraphicsPCIState, resolution),
+     DEFINE_PROP_UINT32("displays", ReimsGraphicsPCIState, displays, 1),
++    DEFINE_PROP_BOOL("x-hosted-arm64", ReimsGraphicsPCIState, hosted_arm64, false),
+ };
+ 
+ static void reims_graphics_pci_class_init(ObjectClass *klass, const void *data)
+diff --git a/accel/tcg/tb-hash.h b/accel/tcg/tb-hash.h
+--- a/accel/tcg/tb-hash.h
++++ b/accel/tcg/tb-hash.h
+@@ -31,7 +31,7 @@
+ /* Only the bottom TB_JMP_PAGE_BITS of the jump cache hash bits vary for
+    addresses on the same page.  The top bits are the same.  This allows
+    TLB invalidation to quickly clear a subset of the hash table.  */
+-#define TB_JMP_PAGE_BITS (TB_JMP_CACHE_BITS / 2)
++#define TB_JMP_PAGE_BITS ((TB_JMP_CACHE_BITS + 1) / 2)
+ #define TB_JMP_PAGE_SIZE (1 << TB_JMP_PAGE_BITS)
+ #define TB_JMP_ADDR_MASK (TB_JMP_PAGE_SIZE - 1)
+ #define TB_JMP_PAGE_MASK (TB_JMP_CACHE_SIZE - TB_JMP_PAGE_SIZE)
+@@ -45,10 +45,10 @@
+ 
+ static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
+ {
+-    vaddr tmp;
+-    tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
+-    return (((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK)
+-           | (tmp & TB_JMP_ADDR_MASK));
++    /* Fold address bits above the slot index to spread aligned targets. */
++    vaddr slot = pc ^ (pc >> TB_JMP_PAGE_BITS);
++
++    return tb_jmp_cache_hash_page(pc) | (slot & TB_JMP_ADDR_MASK);
+ }
+ 
+ #else
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -12,7 +12,12 @@
+ #include "qemu/rcu.h"
+ #include "exec/cpu-common.h"
+ 
++#ifdef CONFIG_SOFTMMU
++/* Keep 64 page groups, with twice as many slots per group. */
++#define TB_JMP_CACHE_BITS 13
++#else
+ #define TB_JMP_CACHE_BITS 12
++#endif
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
+ 
+ /*

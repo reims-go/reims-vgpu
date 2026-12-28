@@ -1,0 +1,502 @@
+diff --git a/crates/stela-cli/src/boot.rs b/crates/stela-cli/src/boot.rs
+index 41bb783e6..5189a3907 100644
+--- a/crates/stela-cli/src/boot.rs
++++ b/crates/stela-cli/src/boot.rs
+@@ -409,6 +409,10 @@ pub struct Prepare {
+     /// of the installed system.
+     #[arg(long)]
+     restore: bool,
++    /// Keep the personalized boot ticket, but have the installer obtain
++    /// the remaining signing answers over the network.
++    #[arg(long, requires = "restore", conflicts_with = "update")]
++    live_signing: bool,
+     /// With `--restore`: the model's update restore identity (its
+     /// `RestoreBehavior` is `Update`), whose ramdisk runs restored_update
+     /// over the installed system and keeps its data.
+@@ -976,7 +980,7 @@ impl Prepare {
+                 // An erase install's other signing requests bind only values
+                 // known now: their answers go on the stick, so the install
+                 // needs no network.
+-                if !self.update {
++                if !self.update && !self.live_signing {
+                     if !self.quiet {
+                         eprintln!(
+                             "Sending the same ECID and the install's recoveryOS, Cryptex1 and \
+diff --git a/xtask/src/boot/fat32.rs b/crates/stela-cli/src/fat32_image.rs
+similarity index 95%
+rename from xtask/src/boot/fat32.rs
+rename to crates/stela-cli/src/fat32_image.rs
+index 9510cb760..6896cd6c2 100644
+--- a/xtask/src/boot/fat32.rs
++++ b/crates/stela-cli/src/fat32_image.rs
+@@ -148,6 +148,11 @@ fn short_name(name: &str) -> Option<[u8; 11]> {
+ 
+ /// A unique `BASE~N.EXT` alias for a long name.
+ fn alias(name: &str, index: usize) -> [u8; 11] {
++    // The restore reader also opens the canonical 8.3 entries directly.
++    // A lowercase 8.3 name keeps its long name and its uppercase alias.
++    if let Some(short) = short_name(&name.to_ascii_uppercase()) {
++        return short;
++    }
+     let clean = |part: &str, max: usize| {
+         part.bytes()
+             .filter(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+@@ -305,6 +310,7 @@ fn write_node(
+                 entries.push(short_entry(b"..         ", ATTR_DIRECTORY, parent, 0));
+             }
+             let mut aliases = 0;
++            let mut short_names = std::collections::BTreeSet::new();
+             for child in children {
+                 let (attributes, size) = match child {
+                     Node::Directory { .. } => (ATTR_DIRECTORY, 0),
+@@ -322,6 +328,11 @@ fn write_node(
+                         short
+                     }
+                 };
++                ensure!(
++                    short_names.insert(short),
++                    "duplicate FAT32 alias for {}",
++                    child.name()
++                );
+                 entries.push(short_entry(&short, attributes, child.cluster(), size));
+             }
+             file.seek(SeekFrom::Start(geometry.cluster_offset(*cluster)))?;
+@@ -337,6 +348,12 @@ fn write_node(
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn lowercase_install_names_keep_the_canonical_short_alias() {
++        assert_eq!(&alias("stela", 1), b"STELA      ");
++        assert_eq!(&alias("ipsw.003", 2), b"IPSW    003");
++    }
++
+     use super::*;
+ 
+     #[test]
+diff --git a/crates/stela-cli/src/lib.rs b/crates/stela-cli/src/lib.rs
+index 26d05b729..279467152 100644
+--- a/crates/stela-cli/src/lib.rs
++++ b/crates/stela-cli/src/lib.rs
+@@ -10,13 +10,14 @@ pub mod args;
+ pub mod boot;
+ mod boot_log;
+ pub mod efi;
++pub mod fat32_image;
+ pub use stela_gpu_maintenance as gpu;
+ mod net;
+ mod progress;
+ pub mod restore;
+ mod setup;
+ 
+-pub use setup::InstallMedium;
++pub use setup::{HostedInstall, InstallMedium};
+ 
+ // The CLI is GPL-3.0-or-later and links stela-soc, so it must not carry
+ // stela-soc's GPL-2.0-only Magic Trackpad 2 model, which only stela.efi
+diff --git a/crates/stela-cli/src/setup.rs b/crates/stela-cli/src/setup.rs
+index 8b1fc725d..f150520d3 100644
+--- a/crates/stela-cli/src/setup.rs
++++ b/crates/stela-cli/src/setup.rs
+@@ -66,6 +66,8 @@ mod firmware;
+ mod format;
+ pub(crate) mod home;
+ pub(crate) mod host;
++mod hosted;
++pub use hosted::HostedInstall;
+ mod inputs;
+ mod installed;
+ mod machines;
+diff --git a/crates/stela-cli/src/setup/hosted.rs b/crates/stela-cli/src/setup/hosted.rs
+new file mode 100644
+index 000000000..03bedf3c5
+--- /dev/null
++++ b/crates/stela-cli/src/setup/hosted.rs
+@@ -0,0 +1,310 @@
++//! File-backed media preparation for the hosted Reims install flow.
++use super::{
++    ecid::Ecid,
++    host::{Host, System},
++    medium,
++    prepare::{self, RamdiskOptions},
++};
++use crate::{fat32_image, restore};
++use anyhow::{Context, Result, ensure};
++use clap::Args;
++use serde::Serialize;
++use std::{
++    fs::{self, File, OpenOptions},
++    io::{self, Seek, SeekFrom, Write},
++    path::{Path, PathBuf},
++};
++use stela_formats::payload::{
++    MANIFEST_FILE, PIECE_BYTES,
++    gpt::{self, Disk, Guid, Partition, Table},
++    install_directory,
++};
++
++const MIB: u64 = 1024 * 1024;
++const GIB: u64 = 1024 * MIB;
++const SECTOR: u64 = 512;
++const PAYLOAD_BYTES: u64 = 28 * GIB;
++const ESP_BYTES: u64 = 128 * MIB;
++const MODEL: &str = "Mac14,3";
++const BUILD: &str = "26B131";
++const IPSW_SHA256: &str = "233e85a09887579d47d0b195e7db72be7f204261059c6946f719acf6b300814f";
++
++#[derive(Args)]
++pub struct HostedInstall {
++    /// The macOS 27.2.1 IPSW downloaded by the user.
++    #[arg(long)]
++    ipsw: PathBuf,
++    /// The hosted EFI from the installed runtime.
++    #[arg(long)]
++    efi: PathBuf,
++    /// New directory for the generated installer, boot files and system disk.
++    #[arg(long)]
++    output: PathBuf,
++    #[arg(long, default_value_t = 80, value_parser = clap::value_parser!(u64).range(80..=1024))]
++    disk_gib: u64,
++    /// Use Stela's development restore mode for lab validation.
++    #[arg(long, hide = true)]
++    development_restore: bool,
++}
++
++#[derive(Serialize)]
++struct Receipt {
++    build: &'static str,
++    installer: &'static str,
++    boot_volume: &'static str,
++    disk: &'static str,
++    development_restore: bool,
++}
++
++impl HostedInstall {
++    pub fn run(self) -> Result<()> {
++        ensure!(
++            self.ipsw.is_file() && self.efi.is_file(),
++            "select an IPSW and the runtime EFI"
++        );
++        ensure!(!self.output.exists(), "output directory already exists");
++        let (_, build) = restore::payload::identity(&self.ipsw, MODEL)?;
++        ensure!(build == BUILD, "expected macOS build {BUILD}, got {build}");
++        let parent = self
++            .output
++            .parent()
++            .filter(|p| !p.as_os_str().is_empty())
++            .unwrap_or(Path::new("."));
++        let free = System.volume(parent)?.free_bytes;
++        let needed = 3 * PAYLOAD_BYTES + 2 * GIB;
++        ensure!(
++            free >= needed,
++            "{} needs at least {} GiB free to prepare the installer",
++            parent.display(),
++            needed.div_ceil(GIB)
++        );
++
++        let temporary = tempfile::Builder::new()
++            .prefix(".arm-install-")
++            .tempdir_in(parent)?;
++        let staged = temporary.path().join("result");
++        let payload_root = temporary.path().join("payload");
++        let esp_root = temporary.path().join("esp");
++
++        let ecid = Ecid::generate()?;
++        let data_guid = fresh_guid()?;
++        let system_guid = fresh_guid()?;
++
++        println!("Preparing the Apple restore bundle");
++        let bundle = payload_root.join("EFI/stela/bundle");
++        fs::create_dir_all(bundle.parent().context("restore bundle has no parent")?)?;
++        let options = RamdiskOptions {
++            ipsw: &self.ipsw,
++            model: MODEL,
++            ecid: Some(ecid),
++            output: &bundle,
++        };
++        if self.development_restore {
++            prepare::prepare_restore(options)?;
++        } else {
++            // Staged signing answers cause Stela to skip starting the host
++            // network. The stock installer still needs it for Apple's FDR proxy.
++            prepare::prepare_restore_online(options)?;
++        }
++
++        println!("Checking and preparing the restore payload");
++        let inventory = restore::payload::inventory(
++            &self.ipsw,
++            MODEL,
++            restore::payload::KeyOptions {
++                fetch: true,
++                ..Default::default()
++            },
++        )?;
++        ensure!(
++            inventory.manifest.product_build == BUILD
++                && inventory
++                    .manifest
++                    .source
++                    .sha256
++                    .as_deref()
++                    .is_some_and(|hash| hash.eq_ignore_ascii_case(IPSW_SHA256)),
++            "the selected IPSW is not the supported macOS 27.2.1 build {BUILD}"
++        );
++        let expected = medium::Expected {
++            sha256: Some(IPSW_SHA256.into()),
++            sha1: None,
++        };
++        medium::write(medium::WriteOptions {
++            volume: &payload_root,
++            ipsw: &self.ipsw,
++            inventory,
++            expected: &expected,
++            piece_bytes: PIECE_BYTES,
++        })?;
++
++        let selector = format!("STELAANS:{system_guid}");
++        let install_manifest = install_directory(BUILD).replace('/', "\\");
++        let development = if self.development_restore {
++            " --development-restore"
++        } else {
++            ""
++        };
++        let install_cfg = format!(
++            "--system --bundle \\EFI\\stela\\bundle --guest-pes 4 --input --storage {selector} --nor {selector} --ecid {ecid} --install \\{install_manifest}\\{MANIFEST_FILE} --install-source {data_guid} --verify-on-read{development}\n"
++        );
++        fs::create_dir_all(esp_root.join("EFI/BOOT"))?;
++        fs::copy(&self.efi, esp_root.join("EFI/BOOT/BOOTX64.EFI"))?;
++        write_boot_config(&esp_root, &install_cfg)?;
++
++        let boot = staged.join("installed-boot");
++        write_boot_config(
++            &boot,
++            &format!(
++                "--system --preboot {selector} --storage {selector} --nor {selector} --guest-pes 8 --input --ecid {ecid}\n"
++            ),
++        )?;
++
++        println!("Building the virtual installer");
++        let payload = temporary.path().join("data.fat");
++        let esp = temporary.path().join("boot.fat");
++        fat32_image::write(&payload_root, &payload, PAYLOAD_BYTES, "STELA DATA")?;
++        fat32_image::write(&esp_root, &esp, ESP_BYTES, "STELA BOOT")?;
++        let data_start = MIB;
++        let esp_start = data_start + PAYLOAD_BYTES + MIB;
++        let installer = staged.join("installer.raw");
++        let mut image = disk_image(
++            &installer,
++            esp_start + ESP_BYTES + MIB,
++            vec![
++                partition(
++                    Guid::ESP,
++                    fresh_guid()?,
++                    esp_start,
++                    ESP_BYTES,
++                    "Stambha Boot",
++                ),
++                partition(
++                    Guid::parse("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7").expect("basic data GUID"),
++                    data_guid,
++                    data_start,
++                    PAYLOAD_BYTES,
++                    "Stambha Install",
++                ),
++            ],
++        )?;
++        copy_at(&mut image, data_start, &payload)?;
++        copy_at(&mut image, esp_start, &esp)?;
++        image.sync_all()?;
++        drop(image);
++
++        let disk = self.disk_gib * GIB;
++        disk_image(
++            &staged.join("system.raw"),
++            disk,
++            vec![partition(
++                Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4").expect("Linux filesystem GUID"),
++                system_guid,
++                MIB,
++                disk - 2 * MIB,
++                "Stambha ANS2",
++            )],
++        )?
++        .sync_all()?;
++
++        let receipt = Receipt {
++            build: BUILD,
++            installer: "installer.raw",
++            boot_volume: "installed-boot",
++            disk: "system.raw",
++            development_restore: self.development_restore,
++        };
++        fs::write(
++            staged.join("install.json"),
++            serde_json::to_vec_pretty(&receipt)?,
++        )?;
++        fs::rename(&staged, &self.output).context("commit prepared installation files")?;
++        println!("ARM macOS installation files are ready");
++        Ok(())
++    }
++}
++
++fn write_boot_config(root: &Path, text: &str) -> Result<()> {
++    let path = root.join("EFI/stela");
++    fs::create_dir_all(&path)?;
++    fs::write(path.join("stela.cfg"), text)?;
++    Ok(())
++}
++
++fn fresh_guid() -> Result<Guid> {
++    let mut bytes = [0; 16];
++    getrandom::getrandom(&mut bytes).context("generate a virtual partition ID")?;
++    Ok(Guid::from_entropy(bytes))
++}
++
++fn partition(kind: Guid, id: Guid, start: u64, bytes: u64, name: &str) -> Partition {
++    Partition {
++        type_guid: kind,
++        unique_guid: id,
++        first_lba: start / SECTOR,
++        last_lba: (start + bytes) / SECTOR - 1,
++        attributes: 0,
++        name: name.into(),
++    }
++}
++
++fn disk_image(path: &Path, size: u64, partitions: Vec<Partition>) -> Result<File> {
++    let disk = Disk::new(SECTOR, size / SECTOR)
++        .map_err(|error| anyhow::anyhow!("virtual disk geometry: {error}"))?;
++    let table = Table {
++        disk_guid: fresh_guid()?,
++        partitions,
++        slots: Vec::new(),
++    };
++    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
++    make_sparse(&file)?;
++    file.set_len(size)?;
++    for write in
++        gpt::encode(disk, &table).map_err(|error| anyhow::anyhow!("virtual disk GPT: {error}"))?
++    {
++        file.seek(SeekFrom::Start(write.lba * SECTOR))?;
++        file.write_all(&write.bytes)?;
++    }
++    Ok(file)
++}
++
++fn copy_at(image: &mut File, offset: u64, volume: &Path) -> Result<()> {
++    image.seek(SeekFrom::Start(offset))?;
++    let mut volume = File::open(volume)?;
++    io::copy(&mut volume, image)?;
++    Ok(())
++}
++
++#[cfg(windows)]
++fn make_sparse(file: &File) -> Result<()> {
++    use std::{os::windows::io::AsRawHandle, ptr};
++    use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE};
++
++    let mut returned = 0;
++    // SAFETY: file owns a live handle opened for write, and returned is a
++    // live DWORD. FSCTL_SET_SPARSE takes no input when setting the flag.
++    let ok = unsafe {
++        DeviceIoControl(
++            file.as_raw_handle(),
++            FSCTL_SET_SPARSE,
++            ptr::null(),
++            0,
++            ptr::null_mut(),
++            0,
++            &mut returned,
++            ptr::null_mut(),
++        )
++    };
++    if ok == 0 {
++        anyhow::bail!(
++            "cannot allocate a sparse virtual disk: {}",
++            io::Error::last_os_error()
++        );
++    }
++    Ok(())
++}
++
++#[cfg(not(windows))]
++fn make_sparse(_: &File) -> Result<()> {
++    Ok(())
++}
+diff --git a/crates/stela-cli/src/setup/prepare.rs b/crates/stela-cli/src/setup/prepare.rs
+index aa887446b..cd497fbcf 100644
+--- a/crates/stela-cli/src/setup/prepare.rs
++++ b/crates/stela-cli/src/setup/prepare.rs
+@@ -499,13 +499,17 @@ pub(super) struct RamdiskOptions<'a> {
+ /// `stela-dev boot prepare --restore` for the IPSW, model and machine into
+ /// `output`: the restore bundle the Install macOS choice boots.
+ pub(super) fn prepare_restore(options: RamdiskOptions<'_>) -> Result<()> {
+-    prepare_ramdisk(options, false)
++    prepare_ramdisk(options, false, false)
++}
++
++pub(super) fn prepare_restore_online(options: RamdiskOptions<'_>) -> Result<()> {
++    prepare_ramdisk(options, false, true)
+ }
+ 
+ /// `stela-dev boot prepare --restore --update`: the update restore bundle the
+ /// Update macOS choice boots.
+ pub(super) fn prepare_update(options: RamdiskOptions<'_>) -> Result<()> {
+-    prepare_ramdisk(options, true)
++    prepare_ramdisk(options, true, false)
+ }
+ 
+ /// A restore bundle of the model's erase or, with `update`, update restore
+@@ -513,7 +517,7 @@ pub(super) fn prepare_update(options: RamdiskOptions<'_>) -> Result<()> {
+ /// the engine's own board check of the prepared DeviceTree
+ /// (`machine::soc::board`), so a model the engine cannot run is refused
+ /// before the USB changes rather than when the PC boots it.
+-fn prepare_ramdisk(options: RamdiskOptions<'_>, update: bool) -> Result<()> {
++fn prepare_ramdisk(options: RamdiskOptions<'_>, update: bool, live_signing: bool) -> Result<()> {
+     let RamdiskOptions {
+         ipsw,
+         model,
+@@ -535,6 +539,9 @@ fn prepare_ramdisk(options: RamdiskOptions<'_>, update: bool) -> Result<()> {
+     if update {
+         line.push("--update".into());
+     }
++    if live_signing {
++        line.push("--live-signing".into());
++    }
+     if let Some(ecid) = ecid {
+         line.extend(["--ecid".into(), ecid.to_string()]);
+     }
+diff --git a/crates/stela-dev/src/main.rs b/crates/stela-dev/src/main.rs
+index 73bd5551e..fdbac7c26 100644
+--- a/crates/stela-dev/src/main.rs
++++ b/crates/stela-dev/src/main.rs
+@@ -68,6 +68,8 @@ enum Command {
+     /// full IPSW in pieces, with its inventory) to a mounted FAT32 volume,
+     /// such as a disk image for a QEMU run.
+     InstallMedium(stela_cli::InstallMedium),
++    /// Prepare file-backed ARM macOS installation media and a new system disk.
++    HostedInstall(stela_cli::HostedInstall),
+     /// Make stela.efi an EFI partition's boot loader, or remove it.
+     #[command(subcommand)]
+     Efi(efi::EfiCommand),
+@@ -98,6 +100,7 @@ impl Command {
+             Self::Apfs(command) => command.run(),
+             Self::Boot(command) => command.run(),
+             Self::InstallMedium(command) => command.run(),
++            Self::HostedInstall(command) => command.run(),
+             Self::Efi(command) => command.run(),
+             Self::Gpu(command) => command.run(),
+         }
+diff --git a/xtask/src/boot.rs b/xtask/src/boot.rs
+index 6f28396be..e230165fc 100644
+--- a/xtask/src/boot.rs
++++ b/xtask/src/boot.rs
+@@ -31,7 +31,7 @@ use std::{
+ 
+ mod audio_check;
+ mod disks;
+-mod fat32;
++use stela_cli::fat32_image as fat32;
+ mod host_display;
+ mod host_firmware;
+ mod lan;

@@ -1,0 +1,1323 @@
+diff --git a/guest/kext/src/ReimsGraphics.cpp b/guest/kext/src/ReimsGraphics.cpp
+--- a/guest/kext/src/ReimsGraphics.cpp
++++ b/guest/kext/src/ReimsGraphics.cpp
+@@ -839,6 +839,11 @@
+ bool ReimsGraphics::filterAction(OSObject *owner, IOFilterInterruptEventSource *)
+ {
+ 	ReimsGraphics *self = static_cast<ReimsGraphics *>(owner);
++#if defined(RGFX_HOSTED_ARM64)
++	// AIC keeps the line asserted until the sampled generation is acknowledged.
++	const UInt32 token = self->readRegister(kRgfxHostedInterruptToken);
++	self->writeRegister(kRgfxHostedInterruptToken, token);
++#endif
+ 	if (__atomic_load_n(&self->ready, __ATOMIC_ACQUIRE) && self->queueFilterLock) {
+ 		IOSimpleLockLock(self->queueFilterLock);
+ 		if (self->queueFilter)
+@@ -1773,10 +1778,10 @@
+ 
+ RgfxAccelerator *ReimsGraphics::copyAccelerator()
+ {
+-	if (!pci)
++	if (!deviceProvider)
+ 		return nullptr;
+ 	RgfxAccelerator *accelerator = nullptr;
+-	if (OSIterator *clients = pci->getClientIterator()) {
++	if (OSIterator *clients = deviceProvider->getClientIterator()) {
+ 		while (OSObject *o = clients->getNextObject()) {
+ 			accelerator = OSDynamicCast(RgfxAccelerator, o);
+ 			if (accelerator) {
+@@ -1890,8 +1895,8 @@
+ 	if (isHead())
+ 		return startHead(provider);
+ 	device = this;
+-	pci = OSDynamicCast(IOPCIDevice, provider);
+-	if (!pci)
++	deviceProvider = rgfxProvider(provider);
++	if (!deviceProvider)
+ 		return false;
+ 	// Before IOFramebuffer's start can move the console onto this framebuffer.
+ 	publishBootConsole();
+@@ -1960,22 +1965,14 @@
+ 	assignedLength = false;
+ #endif
+ 
+-	pci->setMemoryEnable(true);
+-	// setBusMasterEnable, which the SDK deprecates in favour of setBusLeadEnable: it is virtual, so
+-	// the call goes through IOPCIDevice's vtable, whose slot for it holds the same member on macOS 11
+-	// to 26, and the kext imports nothing for it. setBusLeadEnable is a plain member the kernel links
+-	// by name, and macOS 11's IOPCIFamily does not export it.
+-#pragma clang diagnostic push
+-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+-	pci->setBusMasterEnable(true);
+-#pragma clang diagnostic pop
++	rgfxEnableProvider(deviceProvider);
+ 
+-	int msixIndex = -1;
++	int completionIndex = -1;
+ 	IOReturn r = kIOReturnSuccess;
+ 	UInt32 count = 0;
+ 	RgfxGetDisplays getDisplays = {};
+ 
+-	registerMap = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
++	registerMap = rgfxMapProviderMemory(deviceProvider, RgfxAperture::Registers);
+ 	if (!registerMap) {
+ 		IOLog("ReimsGraphics: BAR0 not mapped\n");
+ 		goto fail;
+@@ -2002,7 +1999,7 @@
+ 	rgfxPatWatchWakes();
+ #endif
+ 
+-	region = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
++	region = rgfxProviderMemory(deviceProvider, RgfxAperture::Region);
+ 	if (!region) {
+ 		IOLog("ReimsGraphics: no BAR2\n");
+ 		goto fail;
+@@ -2016,7 +2013,7 @@
+ 		IOLog("ReimsGraphics: the region is too small: 0x%llx bytes\n", regionSize);
+ 		goto fail;
+ 	}
+-	ringMap = region->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache, 0,
++	ringMap = region->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kRgfxControlRingCache, 0,
+ 	                                      RGFX_ALLOCATIONS_OFFSET);
+ 	cursorMap = region->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache,
+ 	                                        regionSize - kCursorSlot, kCursorSlot);
+@@ -2044,18 +2041,9 @@
+ 			controlData = reinterpret_cast<volatile UInt8 *>(controlDataMap->getVirtualAddress());
+ 	}
+ 
+-	// MSI-X vector 0 is the device's first message-signalled interrupt.
+-	for (int i = 0;; i++) {
+-		int type = 0;
+-		if (pci->getInterruptType(i, &type) != kIOReturnSuccess)
+-			break;
+-		if (type & (kIOInterruptTypePCIMessaged | kIOInterruptTypePCIMessagedX)) {
+-			msixIndex = i;
+-			break;
+-		}
+-	}
+-	if (msixIndex < 0) {
+-		IOLog("ReimsGraphics: no MSI-X interrupt\n");
++	completionIndex = rgfxCompletionInterrupt(deviceProvider);
++	if (completionIndex < 0) {
++		IOLog("ReimsGraphics: no completion interrupt\n");
+ 		goto fail;
+ 	}
+ 	// Its filter wakes the queues' completion waiters as an interrupt arrives (filterAction), and
+@@ -2063,7 +2051,8 @@
+ 	workLoop = IOWorkLoop::workLoop();
+ 	if (workLoop) {
+ 		msix = IOFilterInterruptEventSource::filterInterruptEventSource(this, serviceAction,
+-		                                                                filterAction, pci, msixIndex);
++		                                                                filterAction, deviceProvider,
++		                                                                completionIndex);
+ 		kick = IOInterruptEventSource::interruptEventSource(this, serviceAction);
+ 	}
+ 	if (!msix || !kick || workLoop->addEventSource(msix) != kIOReturnSuccess ||
+@@ -2141,7 +2130,7 @@
+ 		// than DRIVER_FEATURES_EXT reads 0 at both offsets and ignores the write.
+ 		UInt64 scanoutsBar = 0;
+ #if defined(__x86_64__)
+-		scanouts = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
++		scanouts = rgfxProviderMemory(deviceProvider, RgfxAperture::Scanouts);
+ 		if (scanouts) {
+ 			scanouts->retain();
+ 			scanoutsBar = scanouts->getLength();
+@@ -2424,7 +2413,7 @@
+ 	} else {
+ 		char path[512];
+ 		int length = sizeof(path) - sizeof("/RgfxAccelerator");
+-		if (pci->getPath(path, &length, gIOServicePlane)) {
++		if (deviceProvider->getPath(path, &length, gIOServicePlane)) {
+ 			strlcat(path, "/RgfxAccelerator", sizeof(path));
+ 			setProperty("IOAccelTypes", path);
+ 		}
+@@ -2567,11 +2556,11 @@
+ 	IOSimpleLockLock(interruptLock);
+ 	heads[i] = head;
+ 	IOSimpleLockUnlock(interruptLock);
+-	const bool attached = head->attach(pci);
+-	if (!attached || !head->start(pci)) {
++	const bool attached = head->attach(deviceProvider);
++	if (!attached || !head->start(deviceProvider)) {
+ 		IOLog("ReimsGraphics: display %u: its framebuffer did not start\n", i);
+ 		if (attached)
+-			head->detach(pci);
++			head->detach(deviceProvider);
+ 		dropHead(head);
+ 		return false;
+ 	}
+@@ -2615,8 +2604,8 @@
+ // start, which registers it.
+ bool ReimsGraphics::startHead(IOService *provider)
+ {
+-	pci = OSDynamicCast(IOPCIDevice, provider);
+-	if (!pci || !device->region || !device->ready)
++	deviceProvider = rgfxProvider(provider);
++	if (!deviceProvider || !device->region || !device->ready)
+ 		return false;
+ 	stateLock = device->stateLock;
+ 	interruptLock = device->interruptLock;
+diff --git a/guest/kext/src/ReimsGraphics.hpp b/guest/kext/src/ReimsGraphics.hpp
+--- a/guest/kext/src/ReimsGraphics.hpp
++++ b/guest/kext/src/ReimsGraphics.hpp
+@@ -43,7 +43,7 @@
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/graphics/IOFramebuffer.h>
+-#include <IOKit/pci/IOPCIDevice.h>
++#include "RgfxProvider.hpp"
+ #if defined(__arm64e__)
+ #include <graft/IOMobileFramebufferLegacy.h>
+ // The Graft SDK stand-in's methods answer graft_iomfb_word, a uint64_t; the arm64e front end
+@@ -629,7 +629,7 @@
+ 	// where the kernel would not map it.
+ 	bool zeroScanoutRoom();
+ 
+-	IOPCIDevice *pci;
++	RgfxProvider *deviceProvider;
+ 	IOMemoryMap *registerMap;
+ 	volatile UInt8 *registers;
+ 	IODeviceMemory *region;
+diff --git a/guest/kext/src/ReimsGraphicsMobile.cpp b/guest/kext/src/ReimsGraphicsMobile.cpp
+--- a/guest/kext/src/ReimsGraphicsMobile.cpp
++++ b/guest/kext/src/ReimsGraphicsMobile.cpp
+@@ -728,15 +728,23 @@
+ 		transport->release();
+ 	}
+ 
+-	if (OSDictionary *source = OSDictionary::withCapacity(5)) {
++	if (OSDictionary *source = OSDictionary::withCapacity(7)) {
+ 		putNumber(source, "MaxSrcBufferWidth", kRgfxDisplayMaxDimension);
+ 		putNumber(source, "MaxSrcBufferHeight", kRgfxDisplayMaxDimension);
+ 		putNumber(source, "MaxSrcRectWidth", kRgfxDisplayMaxDimension);
+ 		putNumber(source, "MaxSrcRectTotal", 0);
+ 		putNumber(source, "IOMFBMaxCompressedSizeInBytes", 0);
++		putNumber(source, "IOMFBCompressionSupport", 0);
++		putNumber(source, "IOMFBAsyncRGBCompressionSupport", 0);
+ 		setProperty("IOMFBMaxSrcPixels", source);
+ 		source->release();
+ 	}
++	// Explicitly report no multi-plane RGB (RGB10A8_2P_XR10 / 'b3a8' / '&b38') or W40a
++	// (BGRA10_XR / 'w40a') scanout support: QuartzCore's IOMFBDisplay skips clearing those
++	// capability bits when absent, causing WindowServer on bare-metal Apple Silicon identities
++	// (such as J473) to allocate XR10 surfaces that metal2vulkan-runtime refuses.
++	setProperty("IOMFBRGBMultiPlaneSupportKey", false);
++	setProperty("W40a_Blending_OK", false);
+ 
+ 	if (OSDictionary *scaling = OSDictionary::withCapacity(2)) {
+ 		putNumber(scaling, "RGBLayer_MinScaleFraction", 1);
+diff --git a/guest/kext/src/RgfxAccelerator.cpp b/guest/kext/src/RgfxAccelerator.cpp
+--- a/guest/kext/src/RgfxAccelerator.cpp
++++ b/guest/kext/src/RgfxAccelerator.cpp
+@@ -23,6 +23,7 @@
+ #include "RgfxBundlePaths.hpp"
+ #include "RgfxFeatures.hpp"
+ #include "RgfxGpuTime.hpp"
++#include "RgfxHostedBundleInstall.hpp"
+ #include "RgfxIOSurfaceKPI.hpp"
+ #include "RgfxKeptService.hpp"
+ #include "RgfxPciClass.hpp"
+@@ -672,20 +673,14 @@
+ 		IOLog("RgfxAccelerator: no memory for its driver keys: not starting\n");
+ 		return false;
+ 	}
+-	pci = OSDynamicCast(IOPCIDevice, provider);
+-	if (!pci)
++	deviceProvider = rgfxProvider(provider);
++	if (!deviceProvider)
+ 		return false;
+ 	// The framebuffer enables these too; doing so again is harmless. The
+ 	// accelerator needs BAR 0 for the doorbell and BAR 2 to hand to the bundle.
+-	pci->setMemoryEnable(true);
+-	// setBusMasterEnable rather than setBusLeadEnable, which macOS 11 does not export: a call
+-	// through IOPCIDevice's vtable, the same slot on macOS 11 to 26 (ReimsGraphics::start).
+-#pragma clang diagnostic push
+-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+-	pci->setBusMasterEnable(true);
+-#pragma clang diagnostic pop
++	rgfxEnableProvider(deviceProvider);
+ 
+-	registerMap = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
++	registerMap = rgfxMapProviderMemory(deviceProvider, RgfxAperture::Registers);
+ 	if (!registerMap) {
+ 		IOLog("RgfxAccelerator: BAR0 not mapped\n");
+ 		goto fail;
+@@ -704,7 +699,7 @@
+ 		goto fail;
+ 	}
+ 
+-	region = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
++	region = rgfxProviderMemory(deviceProvider, RgfxAperture::Region);
+ 	if (!region) {
+ 		IOLog("RgfxAccelerator: no BAR2\n");
+ 		goto fail;
+@@ -732,13 +727,18 @@
+ 	// The accelerator's index, the one the framebuffer names it by (ReimsGraphics' IOAccelIndex):
+ 	// IOPresentment reads it here, before registerService, to match the display to this GPU.
+ 	setProperty(kIOAccelIndexKey, 0ull, 32);
++#if defined(RGFX_HOSTED_ARM64) && RGFX_HOSTED_ARM64
++	// AppleT8112CLPC watches every IOAccelerator registration on Apple Silicon and asserts
++	// GetGPUMaxPower is present (milliwatts of the SoC package budget; hosted Reims spends 0).
++	setProperty("GetGPUMaxPower", 0ull, 32);
++#endif
+ 	// The GPU's memory, as a Mac's GPU states it (RgfxMemorySize.hpp): VRAM,totalMB on the PCI
+ 	// device, where system_profiler reads a discrete GPU's, and on the accelerator, where an
+ 	// Intel GPU states it. A host that gave no working set has none stated.
+ 	{
+ 		RgfxMemorySize memory;
+ 		if (readMemorySize(&memory) && memory.vramMB) {
+-			pci->setProperty("VRAM,totalMB", memory.vramMB, 32);
++			deviceProvider->setProperty("VRAM,totalMB", memory.vramMB, 32);
+ 			setProperty("VRAM,totalMB", memory.vramMB, 32);
+ 		}
+ 	}
+@@ -749,14 +749,14 @@
+ 		uint8_t model[kRgfxDeviceModelMax];
+ 		const size_t length = readDeviceModel(model);
+ 		if (OSData *data = length ? OSData::withBytes(model, static_cast<unsigned>(length)) : nullptr) {
+-			pci->setProperty("model", data);
++			deviceProvider->setProperty("model", data);
+ 			data->release();
+ 		}
+ 	}
+ 	// The GPU's class, as a Mac's GPU states it (RgfxPciClass.hpp): `class-code` on the PCI
+ 	// device, where software in the guest lists the Mac's GPUs.
+ 	if (OSData *data = OSData::withBytes(kRgfxMacGpuClassCode, sizeof(kRgfxMacGpuClassCode))) {
+-		pci->setProperty("class-code", data);
++		deviceProvider->setProperty("class-code", data);
+ 		data->release();
+ 	}
+ 	nameProviderForVideo();
+@@ -775,6 +775,11 @@
+ 	// too, where it starts after).
+ 	if (fb && fb->drivenDisplays() > 1)
+ 		setProperty("DisplayPortCount", static_cast<unsigned long long>(fb->drivenDisplays()), 64);
++#if defined(RGFX_HOSTED_ARM64) && RGFX_HOSTED_ARM64
++	// Publish RgfxGateInstallDone=false before watchBundle starts so registration waits for the
++	// embedded Metal bundle to be installed and tagged under SIP.
++	rgfxStartHostedBundleInstaller();
++#endif
+ 	// Without the check (no bundle named, no memory for it) the accelerator stays unregistered,
+ 	// as without the bundle.
+ 	if (watchBundle())
+@@ -986,10 +991,10 @@
+ 		if (kept)
+ 			return kept;
+ 	}
+-	if (!pci)
++	if (!deviceProvider)
+ 		return nullptr;
+ 	ReimsGraphics *found = nullptr;
+-	OSIterator *clients = pci->getClientIterator();
++	OSIterator *clients = deviceProvider->getClientIterator();
+ 	if (clients) {
+ 		// Display 0's, which owns the device: the other displays' framebuffers (heads) are the
+ 		// PCI device's clients too.
+@@ -1114,12 +1119,12 @@
+ 		match->release();
+ 		if (existing) {
+ 			IOLog("RgfxAccelerator: a device is already named GFX0; leaving the provider named %s\n",
+-			      pci->getName());
++			      deviceProvider->getName());
+ 			existing->release();
+ 			return;
+ 		}
+ 	}
+-	pci->setName("GFX0");
++	deviceProvider->setName("GFX0");
+ }
+ 
+ static_assert(kRgfxIOSurfaceNoLimit == kRgfxSurfaceNoLimit, "IOSurfaceRoot's own limit");
+diff --git a/guest/kext/src/RgfxAccelerator.hpp b/guest/kext/src/RgfxAccelerator.hpp
+--- a/guest/kext/src/RgfxAccelerator.hpp
++++ b/guest/kext/src/RgfxAccelerator.hpp
+@@ -50,7 +50,7 @@
+ 
+ #include <IOKit/IOLib.h>
+ #include <IOKit/graphics/IOAccelerator.h>
+-#include <IOKit/pci/IOPCIDevice.h>
++#include "RgfxProvider.hpp"
+ 
+ #include "RgfxBlockTable.hpp"
+ #include "RgfxDeferCarry.hpp"
+@@ -891,7 +891,7 @@
+ 	// Under the contexts' lock, calling nothing of IOSurface's.
+ 	bool reviveSurfaceBlock(RgfxSurfaceEntry &e, OSObject *surface, uint32_t surfaceId);
+ 
+-	IOPCIDevice *pci;
++	RgfxProvider *deviceProvider;
+ 	// The level of the host's HEVC encoder, which publishVideoCodecs read from its caps, and 0
+ 	// where it encodes no HEVC the guest's plug-in can drive (RgfxVideoCodecs.hpp).
+ 	uint32_t hevcEncodeLevel = 0;
+diff --git a/guest/kext/src/RgfxAcceleratorContexts.cpp b/guest/kext/src/RgfxAcceleratorContexts.cpp
+--- a/guest/kext/src/RgfxAcceleratorContexts.cpp
++++ b/guest/kext/src/RgfxAcceleratorContexts.cpp
+@@ -1154,9 +1154,9 @@
+ 		// The doorbell pages, where the kext took them and BAR 4 is mapped: every context rings
+ 		// through the kext's doorbell call otherwise, as before the pages.
+ 		if (featureWord() & RGFX_FEATURE_DOORBELL_PAGES) {
+-			IODeviceMemory *bar = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress4);
++			IODeviceMemory *bar = rgfxProviderMemory(deviceProvider, RgfxAperture::Doorbells);
+ 			IOMemoryMap *map = bar && bar->getLength() >= RGFX_DOORBELLS_SIZE
+-			                       ? pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress4)
++			                       ? rgfxMapProviderMemory(deviceProvider, RgfxAperture::Doorbells)
+ 			                       : nullptr;
+ 			if (map) {
+ 				bar->retain();
+@@ -1230,8 +1230,9 @@
+ 		return nullptr;
+ 	IODeviceMemory *scanouts = __atomic_load_n(&state.scanouts, __ATOMIC_ACQUIRE);
+ 	if (!scanouts) {
+-		IODeviceMemory *bar =
+-		    pci ? pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5) : nullptr;
++		// Stela gives the framebuffer three apertures and none for BAR 5: a guest that took
++		// DISPLAY_CONNECT, as no hosted one does, finds nothing here.
++		IODeviceMemory *bar = rgfxProviderMemory(deviceProvider, RgfxAperture::Scanouts);
+ 		if (!bar || bar->getLength() < RGFX_SCANOUTS_SPAN)
+ 			return nullptr;
+ 		bar->retain();
+diff --git a/guest/kext/src/RgfxHostedBundleInstall.cpp b/guest/kext/src/RgfxHostedBundleInstall.cpp
+new file mode 100644
+--- /dev/null
++++ b/guest/kext/src/RgfxHostedBundleInstall.cpp
+@@ -0,0 +1,659 @@
++/*
++ * RgfxHostedBundleInstall.cpp — Graft-free, MACF-hook-free arm64e boot-time
++ * installer for /Library/GPUBundles/reims-graphics.bundle.
++ *
++ * Under hosted Stambha/WHPX, Stela places the bundle executable's arm64e and
++ * arm64 CDHashes into macOS's boot TrustCache (so TXM/AMFI/Sandbox/Library
++ * Validation accept the plugin natively with SIP enabled). This file writes
++ * the embedded bundle payload into /Library/GPUBundles atomically below the
++ * MAC layer (reusing RgfxGateVnop.hpp's live v_op offset proof and VNOP
++ * helpers) and tags every file and directory with SF_RESTRICTED and the
++ * com.apple.rootless="KernelExtensionManagement" storage class so Metal's
++ * gpu_bundle_find_trusted accepts it with SIP fully on.
++ */
++#if defined(RGFX_HOSTED_ARM64) && RGFX_HOSTED_ARM64 && defined(__arm64e__)
++
++#include "RgfxHostedBundleInstall.hpp"
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/thread_act.h>
++#include <sys/dirent.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/mount.h>
++#include <sys/stat.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <sys/vnode_if.h>
++
++#include "RgfxBundlePaths.hpp"
++#include "RgfxHostedBundleSizes.h"
++#include "RgfxGateVnop.hpp"
++#include "rgfx_match.h"
++#include "rgfx_tree.h"
++
++extern "C" kern_return_t thread_terminate(thread_t);
++
++extern "C" const uint8_t rgfx_hosted_payload_info_plist[];
++extern "C" const uint8_t rgfx_hosted_payload_code_resources[];
++extern "C" const uint8_t rgfx_hosted_payload_exec[];
++
++namespace {
++
++using namespace rgfxgate;
++
++struct PayloadFile {
++	const char *rel;
++	const uint8_t *data;
++	size_t size;
++	bool is_exec;
++	bool is_marker;
++};
++
++static const char kContainerPath[] = "/Library/GPUBundles";
++static const char kBundlePath[] = "/Library/GPUBundles/reims-graphics.bundle";
++static const char kStageSuffix[] = ".new";
++static const char kRootlessXattr[] = "com.apple.rootless";
++static const char kKextMgmtClass[] = "KernelExtensionManagement";
++static const char kExecRel[] = "Contents/MacOS/reims-graphics";
++static const char kMarkerRel[] = "Contents/Resources/wire-version-3";
++
++static const char *const kDirs[] = {
++    "Contents",
++    "Contents/MacOS",
++    "Contents/Resources",
++    "Contents/_CodeSignature",
++};
++static constexpr uint32_t kDirCount = sizeof(kDirs) / sizeof(kDirs[0]);
++
++static const PayloadFile kFiles[] = {
++    {"Contents/Info.plist", rgfx_hosted_payload_info_plist, kRgfxHostedInfoPlistSize, false, false},
++    {"Contents/_CodeSignature/CodeResources", rgfx_hosted_payload_code_resources,
++     kRgfxHostedCodeResourcesSize, false, false},
++    {kExecRel, rgfx_hosted_payload_exec, kRgfxHostedExecSize, true, false},
++    {kMarkerRel, nullptr, 0, false, true},
++};
++static constexpr uint32_t kFileCount = sizeof(kFiles) / sizeof(kFiles[0]);
++
++static volatile uint32_t gInstallerStarted = 0;
++
++static void joinPath(char *out, size_t cap, const char *a, const char *b)
++{
++	size_t n = strlcpy(out, a, cap);
++	if (n < cap)
++		n += strlcpy(out + n, "/", cap - n);
++	if (n < cap)
++		strlcpy(out + n, b, cap - n);
++}
++
++static vnode_t parentAndLeaf(const char *path, uint32_t nameiop, struct componentname *cn,
++                             char *leafbuf, size_t leafcap, vfs_context_t ctx)
++{
++	const char *slash = nullptr;
++	for (const char *q = path; *q; q++)
++		if (*q == '/')
++			slash = q;
++	if (slash == nullptr || slash == path)
++		return nullptr;
++	size_t plen = static_cast<size_t>(slash - path);
++	char parent[1024];
++	if (plen >= sizeof(parent))
++		return nullptr;
++	memcpy(parent, path, plen);
++	parent[plen] = '\0';
++	const char *leaf = slash + 1;
++	if (strlcpy(leafbuf, leaf, leafcap) >= leafcap)
++		return nullptr;
++	vnode_t dvp = nullptr;
++	if (vnode_lookup(parent, 0, &dvp, ctx) != 0)
++		return nullptr;
++	bzero(cn, sizeof(*cn));
++	cn->cn_nameiop = nameiop;
++	cn->cn_flags = 0;
++	cn->cn_pnbuf = leafbuf;
++	cn->cn_pnlen = static_cast<int>(strlen(leafbuf));
++	cn->cn_nameptr = leafbuf;
++	cn->cn_namelen = static_cast<int>(strlen(leafbuf));
++	return dvp;
++}
++
++static bool ensureDir(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = nullptr;
++	if (vnode_lookup(path, 0, &vp, ctx) == 0) {
++		vnode_put(vp);
++		return true;
++	}
++	char leaf[256];
++	struct componentname cn;
++	vnode_t dvp = parentAndLeaf(path, CREATE, &cn, leaf, sizeof(leaf), ctx);
++	if (dvp == nullptr)
++		return false;
++
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_type, VDIR);
++	VATTR_SET(&va, va_mode, 0755);
++	VATTR_SET(&va, va_uid, 0);
++	VATTR_SET(&va, va_gid, 0);
++
++	vnode_t nvp = nullptr;
++	int err = rgfxVnopMkdir(dvp, &nvp, &cn, &va, ctx);
++	if (nvp != nullptr)
++		vnode_put(nvp);
++	vnode_put(dvp);
++	if (err != 0)
++		IOLog("RgfxHostedBundle: mkdir %s failed (%d)\n", path, err);
++	return err == 0;
++}
++
++static bool fileMatches(const char *path, const uint8_t *expected, size_t expectedSize,
++                        vfs_context_t ctx)
++{
++	vnode_t vp = nullptr;
++	if (vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx) != 0)
++		return false;
++	bool match = false;
++	struct vnode_attr attr;
++	VATTR_INIT(&attr);
++	VATTR_WANTED(&attr, va_data_size);
++	if (vnode_isreg(vp) && vnode_getattr(vp, &attr, ctx) == 0 &&
++	    VATTR_IS_SUPPORTED(&attr, va_data_size) && attr.va_data_size == expectedSize) {
++		if (expectedSize == 0) {
++			match = true;
++		} else {
++			constexpr size_t kChunk = 65536;
++			uint8_t *buf = static_cast<uint8_t *>(IOMalloc(kChunk));
++			if (buf != nullptr) {
++				match = true;
++				for (size_t off = 0; off < expectedSize; off += kChunk) {
++					size_t want = expectedSize - off;
++					if (want > kChunk)
++						want = kChunk;
++					int residual = 0;
++					int rerr = vn_rdwr(UIO_READ, vp, reinterpret_cast<caddr_t>(buf),
++					                   static_cast<int>(want), static_cast<off_t>(off),
++					                   UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &residual,
++					                   vfs_context_proc(ctx));
++					if (rerr != 0 || residual != 0 || memcmp(buf, expected + off, want) != 0) {
++						match = false;
++						break;
++					}
++				}
++				IOFree(buf, kChunk);
++			}
++		}
++	}
++	vnode_close(vp, FREAD, ctx);
++	return match;
++}
++
++static int writeFileBelowMac(const char *path, const uint8_t *bytes, size_t size, int mode,
++                             vfs_context_t ctx)
++{
++	vnode_t vp = nullptr;
++	int error = 0;
++	if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) == 0) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_data_size, 0);
++		error = vnode_setattr(vp, &va, ctx);
++	} else {
++		char leaf[256];
++		struct componentname cn;
++		vnode_t dvp = parentAndLeaf(path, CREATE, &cn, leaf, sizeof(leaf), ctx);
++		if (dvp == nullptr) {
++			error = ENOENT;
++		} else {
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_SET(&va, va_type, VREG);
++			VATTR_SET(&va, va_mode, mode);
++			VATTR_SET(&va, va_uid, 0);
++			VATTR_SET(&va, va_gid, 0);
++			error = rgfxVnopCreate(dvp, &vp, &cn, &va, ctx);
++			vnode_put(dvp);
++		}
++	}
++	if (error == 0 && vp != nullptr && size > 0) {
++		constexpr size_t kChunk = 262144;
++		for (size_t off = 0; off < size && error == 0; off += kChunk) {
++			size_t chunk = size - off;
++			if (chunk > kChunk)
++				chunk = kChunk;
++			int ioflg = (off + chunk == size) ? IO_SYNC : 0;
++			int residual = 0;
++			error = vn_rdwr(UIO_WRITE, vp,
++			                reinterpret_cast<caddr_t>(const_cast<uint8_t *>(bytes + off)),
++			                static_cast<int>(chunk), static_cast<off_t>(off), UIO_SYSSPACE, ioflg,
++			                vfs_context_ucred(ctx), &residual, vfs_context_proc(ctx));
++			if (error == 0 && residual != 0)
++				error = EIO;
++		}
++	}
++	if (vp != nullptr)
++		vnode_put(vp);
++	return error;
++}
++
++static bool writeOne(const char *root, const PayloadFile *f, vfs_context_t ctx)
++{
++	char path[1024];
++	joinPath(path, sizeof(path), root, f->rel);
++	int cmode = f->is_exec ? 0755 : 0644;
++	int err = writeFileBelowMac(path, f->data, f->size, cmode, ctx);
++	if (err != 0)
++		IOLog("RgfxHostedBundle: write %s failed (%d)\n", f->rel, err);
++	return err == 0;
++}
++
++static void tagRootless(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = nullptr;
++	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
++		IOLog("RgfxHostedBundle: tag: %s not found\n", path);
++		return;
++	}
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++	if (uio != nullptr) {
++		uio_addiov(uio, reinterpret_cast<user_addr_t>(kKextMgmtClass),
++		           sizeof(kKextMgmtClass) - 1);
++		int xerr = VNOP_SETXATTR(vp, kRootlessXattr, uio, 0, ctx);
++		if (xerr != 0)
++			IOLog("RgfxHostedBundle: set rootless class on %s failed (%d)\n", path, xerr);
++		uio_free(uio);
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_flags, SF_RESTRICTED);
++	int ferr = vnode_setattr(vp, &va, ctx);
++	if (ferr != 0)
++		IOLog("RgfxHostedBundle: set restricted flag on %s failed (%d)\n", path, ferr);
++	vnode_put(vp);
++}
++
++static void tagTree(const char *root, vfs_context_t ctx)
++{
++	char p[1024];
++	for (uint32_t i = 0; i < kFileCount; i++) {
++		joinPath(p, sizeof(p), root, kFiles[i].rel);
++		tagRootless(p, ctx);
++	}
++	for (uint32_t i = kDirCount; i-- > 0;) {
++		joinPath(p, sizeof(p), root, kDirs[i]);
++		tagRootless(p, ctx);
++	}
++	tagRootless(root, ctx);
++}
++
++static bool bundleTagged(vfs_context_t ctx)
++{
++	vnode_t vp = nullptr;
++	if (vnode_lookup(kBundlePath, 0, &vp, ctx) != 0)
++		return false;
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_flags);
++	bool restricted = vnode_getattr(vp, &va, ctx) == 0 && VATTR_IS_SUPPORTED(&va, va_flags) &&
++	                  (va.va_flags & SF_RESTRICTED) != 0;
++	bool classed = false;
++	char cls[64];
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (uio != nullptr) {
++		uio_addiov(uio, reinterpret_cast<user_addr_t>(cls), sizeof(cls));
++		size_t xsz = 0;
++		if (VNOP_GETXATTR(vp, kRootlessXattr, uio, &xsz, 0, ctx) == 0) {
++			size_t got = sizeof(cls) - static_cast<size_t>(uio_resid(uio));
++			classed = got == sizeof(kKextMgmtClass) - 1 &&
++			          memcmp(cls, kKextMgmtClass, got) == 0;
++		}
++		uio_free(uio);
++	}
++	vnode_put(vp);
++	return restricted && classed;
++}
++
++static void clearRootless(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = nullptr;
++	if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0)
++		return;
++	rgfxVnopRemovexattr(vp, kRootlessXattr, 0, ctx);
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_flags, 0);
++	vnode_setattr(vp, &va, ctx);
++	vnode_put(vp);
++}
++
++static void removeFile(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = nullptr;
++	if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0)
++		return;
++	char leaf[256];
++	struct componentname cn;
++	vnode_t dvp = parentAndLeaf(path, DELETE, &cn, leaf, sizeof(leaf), ctx);
++	if (dvp != nullptr) {
++		rgfxVnopRemove(dvp, vp, &cn, 0, ctx);
++		vnode_put(dvp);
++	}
++	vnode_put(vp);
++}
++
++static void removeDir(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = nullptr;
++	if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0)
++		return;
++	char leaf[256];
++	struct componentname cn;
++	vnode_t dvp = parentAndLeaf(path, DELETE, &cn, leaf, sizeof(leaf), ctx);
++	if (dvp != nullptr) {
++		rgfxVnopRmdir(dvp, vp, &cn, ctx);
++		vnode_put(dvp);
++	}
++	vnode_put(vp);
++}
++
++static void renameIdentity(vnode_t vp, vnode_t olddvp, const char *oldleaf, vnode_t newdvp,
++                           const char *newleaf)
++{
++	int flags = 0;
++	if (!rgfx_streq(oldleaf, newleaf))
++		flags |= VNODE_UPDATE_NAME;
++	if (olddvp != newdvp)
++		flags |= VNODE_UPDATE_PARENT;
++	if (flags != 0)
++		vnode_update_identity(vp, newdvp, newleaf, static_cast<int>(strlen(newleaf)), 0, flags);
++}
++
++static bool renameNode(const char *from, const char *to, bool swap, vfs_context_t ctx)
++{
++	vnode_t fvp = nullptr;
++	if (vnode_lookup(from, 0, &fvp, ctx) != 0)
++		return false;
++	vnode_t tvp = nullptr;
++	if (vnode_lookup(to, 0, &tvp, ctx) != 0)
++		tvp = nullptr;
++	bool ok = false;
++	if (!(swap && tvp == nullptr)) {
++		char fleaf[256], tleaf[256];
++		struct componentname fcn, tcn;
++		vnode_t fdvp = parentAndLeaf(from, RENAME, &fcn, fleaf, sizeof(fleaf), ctx);
++		vnode_t tdvp = parentAndLeaf(to, RENAME, &tcn, tleaf, sizeof(tleaf), ctx);
++		if (fdvp != nullptr && tdvp != nullptr) {
++			int err = swap ? rgfxVnopRenamex(fdvp, fvp, &fcn, tdvp, tvp, &tcn, VFS_RENAME_SWAP, ctx)
++			               : rgfxVnopRename(fdvp, fvp, &fcn, tdvp, tvp, &tcn, ctx);
++			ok = (err == 0);
++			if (!ok)
++				IOLog("RgfxHostedBundle: rename %s -> %s failed (%d)\n", from, to, err);
++			if (ok) {
++				renameIdentity(fvp, fdvp, fleaf, tdvp, tleaf);
++				if (swap)
++					renameIdentity(tvp, tdvp, tleaf, fdvp, fleaf);
++			}
++		}
++		if (tdvp != nullptr)
++			vnode_put(tdvp);
++		if (fdvp != nullptr)
++			vnode_put(fdvp);
++	}
++	if (tvp != nullptr)
++		vnode_put(tvp);
++	vnode_put(fvp);
++	return ok;
++}
++
++struct KernelTree {
++	vfs_context_t ctx;
++	uint8_t *buf;
++	size_t cap;
++
++	RgfxNodeKind kind(const char *path)
++	{
++		vnode_t vp = nullptr;
++		if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0)
++			return kRgfxNodeAbsent;
++		const RgfxNodeKind k = vnode_isdir(vp) ? kRgfxNodeDir : kRgfxNodeFile;
++		vnode_put(vp);
++		return k;
++	}
++
++	bool first(const char *dir, char *name, size_t namecap)
++	{
++		vnode_t vp = nullptr;
++		if (vnode_open(dir, FREAD, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0)
++			return false;
++		bool found = false;
++		uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++		off_t offset = 0;
++		for (int reads = 0; uio != nullptr && reads < 64; reads++) {
++			uio_reset(uio, offset, UIO_SYSSPACE, UIO_READ);
++			uio_addiov(uio, reinterpret_cast<user_addr_t>(buf), cap);
++			int eof = 0, count = 0;
++			if (rgfxVnopReaddir(vp, uio, VNODE_READDIR_EXTENDED, &eof, &count, ctx) != 0)
++				break;
++			const size_t got = cap - static_cast<size_t>(uio_resid(uio));
++			size_t pos = 0;
++			const char *n = nullptr;
++			size_t nl = 0;
++			if (rgfx_dir_next<struct direntry>(buf, got, &pos, &n, &nl)) {
++				if (nl < namecap) {
++					memcpy(name, n, nl);
++					name[nl] = '\0';
++					found = true;
++				}
++				break;
++			}
++			if (eof || got == 0)
++				break;
++			offset = uio_offset(uio);
++		}
++		if (uio != nullptr)
++			uio_free(uio);
++		vnode_close(vp, FREAD, ctx);
++		return found;
++	}
++
++	void remove(const char *path, RgfxNodeKind kind)
++	{
++		clearRootless(path, ctx);
++		if (kind == kRgfxNodeDir)
++			removeDir(path, ctx);
++		else
++			removeFile(path, ctx);
++	}
++};
++
++static void removeTree(const char *root, vfs_context_t ctx)
++{
++	vnode_t vp = nullptr;
++	if (vnode_lookup(root, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0)
++		return;
++	vnode_put(vp);
++	struct Scratch {
++		char path[1024];
++		uint8_t records[2048];
++	};
++	Scratch *s = static_cast<Scratch *>(IOMalloc(sizeof(Scratch)));
++	if (s == nullptr) {
++		IOLog("RgfxHostedBundle: no memory to remove %s\n", root);
++		return;
++	}
++	if (strlcpy(s->path, root, sizeof(s->path)) < sizeof(s->path)) {
++		KernelTree fs = {ctx, s->records, sizeof(s->records)};
++		if (!rgfx_tree_remove(fs, s->path, sizeof(s->path)))
++			IOLog("RgfxHostedBundle: %s could not be removed whole\n", root);
++	}
++	IOFree(s, sizeof(Scratch));
++}
++
++static bool installNeeded(vfs_context_t ctx)
++{
++	char p[1024];
++	for (uint32_t i = 0; i < kFileCount; i++) {
++		joinPath(p, sizeof(p), kBundlePath, kFiles[i].rel);
++		if (!fileMatches(p, kFiles[i].data, kFiles[i].size, ctx))
++			return true;
++	}
++	return false;
++}
++
++static bool stageTree(const char *root, vfs_context_t ctx)
++{
++	if (!ensureDir(root, ctx))
++		return false;
++	char p[1024];
++	for (uint32_t i = 0; i < kDirCount; i++) {
++		joinPath(p, sizeof(p), root, kDirs[i]);
++		if (!ensureDir(p, ctx))
++			return false;
++	}
++	bool ok = true;
++	for (uint32_t i = 0; ok && i < kFileCount; i++)
++		if (!kFiles[i].is_exec && !kFiles[i].is_marker)
++			ok = writeOne(root, &kFiles[i], ctx);
++	for (uint32_t i = 0; ok && i < kFileCount; i++)
++		if (kFiles[i].is_exec)
++			ok = writeOne(root, &kFiles[i], ctx);
++	for (uint32_t i = 0; ok && i < kFileCount; i++)
++		if (kFiles[i].is_marker)
++			ok = writeOne(root, &kFiles[i], ctx);
++	return ok;
++}
++
++static bool installBundle(vfs_context_t ctx)
++{
++	char stageRoot[1024];
++	if (!rgfx_sibling_path(kBundlePath, kStageSuffix, stageRoot, sizeof(stageRoot))) {
++		IOLog("RgfxHostedBundle: staging path too long\n");
++		return false;
++	}
++	bool ok = ensureDir(kContainerPath, ctx);
++	removeTree(stageRoot, ctx);
++	if (ok)
++		ok = stageTree(stageRoot, ctx);
++	if (ok)
++		tagTree(stageRoot, ctx);
++	if (ok) {
++		vnode_t live = nullptr;
++		bool haveLive = vnode_lookup(kBundlePath, 0, &live, ctx) == 0;
++		if (haveLive)
++			vnode_put(live);
++		ok = renameNode(stageRoot, kBundlePath, haveLive, ctx);
++	}
++	removeTree(stageRoot, ctx);
++	tagRootless(kContainerPath, ctx);
++	return ok;
++}
++
++static void publishPass(bool done)
++{
++	IOService::publishResource(kRgfxGateInstallDoneKey, done ? kOSBooleanTrue : kOSBooleanFalse);
++}
++
++static void doInstall()
++{
++	vfs_context_t ctx = vfs_context_create(nullptr);
++	if (ctx == nullptr) {
++		IOLog("RgfxHostedBundle: no VFS context\n");
++		return;
++	}
++	{
++		vnode_t root = nullptr;
++		const char *why = "no root vnode";
++		bool ready = vnode_lookup("/", 0, &root, ctx) == 0 &&
++		             rgfxVnopInstallReady(root, ctx, &why);
++		if (root != nullptr)
++			vnode_put(root);
++		if (!ready) {
++			IOLog("RgfxHostedBundle: vnode op vector unverified (%s); no install\n", why);
++			vfs_context_rele(ctx);
++			return;
++		}
++	}
++
++	const bool needWrite = installNeeded(ctx);
++	const bool tagged = bundleTagged(ctx);
++	if (!needWrite && tagged) {
++		IOLog("RgfxHostedBundle: bundle current and tagged; no install\n");
++		vfs_context_rele(ctx);
++		return;
++	}
++
++	bool ok = false;
++	if (needWrite) {
++		ok = installBundle(ctx);
++	} else {
++		ensureDir(kContainerPath, ctx);
++		tagTree(kBundlePath, ctx);
++		tagRootless(kContainerPath, ctx);
++		ok = true;
++	}
++	vfs_context_rele(ctx);
++	IOLog("RgfxHostedBundle: bundle %s %s (exec=%zu bytes)\n", needWrite ? "install" : "tag",
++	      ok ? "complete" : "FAILED", kRgfxHostedExecSize);
++}
++
++static void installEntry(void *, wait_result_t)
++{
++	vfs_context_t ctx = nullptr;
++	bool ready = false;
++	bool loggedReadOnly = false;
++	for (int i = 0; i < 1200; i++) {
++		IOSleep(100);
++		if (!ctx) {
++			IOService *resources = IOService::getResourceService();
++			if (!resources || !resources->getProperty("IOBSD"))
++				continue;
++			ctx = vfs_context_create(nullptr);
++		}
++		vnode_t vp = nullptr;
++		if (ctx && vnode_lookup("/Library/Preferences", 0, &vp, ctx) == 0) {
++			mount_t mp = vnode_mount(vp);
++			bool ro = (mp == nullptr) || (vfs_isrdonly(mp) != 0);
++			vnode_put(vp);
++			if (!ro) {
++				ready = true;
++				break;
++			}
++			if (!loggedReadOnly) {
++				loggedReadOnly = true;
++				IOLog("RgfxHostedBundle: /Library/Preferences is read-only; waiting for writable Data volume\n");
++			}
++		}
++	}
++	if (ctx != nullptr)
++		vfs_context_rele(ctx);
++
++	if (ready)
++		doInstall();
++	else
++		IOLog("RgfxHostedBundle: writable Data volume never appeared; no install\n");
++
++	publishPass(true);
++	thread_terminate(current_thread());
++}
++
++} // namespace
++
++void rgfxStartHostedBundleInstaller()
++{
++	if (__atomic_exchange_n(&gInstallerStarted, 1, __ATOMIC_ACQ_REL) != 0)
++		return;
++	publishPass(false);
++	thread_t t = nullptr;
++	if (kernel_thread_start(installEntry, nullptr, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++		IOLog("RgfxHostedBundle: installer thread started (exec=%zu bytes)\n", kRgfxHostedExecSize);
++	} else {
++		IOLog("RgfxHostedBundle: could not start installer thread\n");
++		publishPass(true);
++	}
++}
++
++#endif
+diff --git a/guest/kext/src/RgfxHostedBundleInstall.hpp b/guest/kext/src/RgfxHostedBundleInstall.hpp
+new file mode 100644
+--- /dev/null
++++ b/guest/kext/src/RgfxHostedBundleInstall.hpp
+@@ -0,0 +1,9 @@
++/*
++ * RgfxHostedBundleInstall.hpp — Graft-free arm64e boot-time installer for
++ * /Library/GPUBundles/reims-graphics.bundle under hosted Stambha/WHPX.
++ */
++#pragma once
++
++#if defined(RGFX_HOSTED_ARM64) && RGFX_HOSTED_ARM64
++void rgfxStartHostedBundleInstaller();
++#endif
+diff --git a/guest/kext/src/RgfxHostedBundlePayload.S b/guest/kext/src/RgfxHostedBundlePayload.S
+new file mode 100644
+--- /dev/null
++++ b/guest/kext/src/RgfxHostedBundlePayload.S
+@@ -0,0 +1,16 @@
++.section __TEXT,__const
++
++.p2align 3
++.globl _rgfx_hosted_payload_info_plist
++_rgfx_hosted_payload_info_plist:
++    .incbin "reims-graphics.bundle/Contents/Info.plist"
++
++.p2align 3
++.globl _rgfx_hosted_payload_code_resources
++_rgfx_hosted_payload_code_resources:
++    .incbin "reims-graphics.bundle/Contents/_CodeSignature/CodeResources"
++
++.p2align 4
++.globl _rgfx_hosted_payload_exec
++_rgfx_hosted_payload_exec:
++    .incbin "reims-graphics.bundle/Contents/MacOS/reims-graphics"
+diff --git a/guest/kext/src/RgfxHostedBundleSizes.h b/guest/kext/src/RgfxHostedBundleSizes.h
+new file mode 100644
+--- /dev/null
++++ b/guest/kext/src/RgfxHostedBundleSizes.h
+@@ -0,0 +1,5 @@
++#pragma once
++#include <stddef.h>
++static constexpr size_t kRgfxHostedInfoPlistSize = 886;
++static constexpr size_t kRgfxHostedCodeResourcesSize = 2450;
++static constexpr size_t kRgfxHostedExecSize = 4750048;
+diff --git a/guest/kext/src/RgfxProvider.hpp b/guest/kext/src/RgfxProvider.hpp
+new file mode 100644
+--- /dev/null
++++ b/guest/kext/src/RgfxProvider.hpp
+@@ -0,0 +1,105 @@
++// The three graphics apertures and the completion interrupt on PCI and Stela.
++#ifndef RGFX_PROVIDER_HPP
++#define RGFX_PROVIDER_HPP
++
++#include <IOKit/IODeviceMemory.h>
++#include <IOKit/IOService.h>
++
++#if !defined(RGFX_HOSTED_ARM64)
++#include <IOKit/pci/IOPCIDevice.h>
++#endif
++
++enum class RgfxAperture : unsigned { Registers, Region, Doorbells, Scanouts };
++
++#if defined(RGFX_HOSTED_ARM64)
++using RgfxProvider = IOService;
++
++// Stela exposes the control half of BAR0 followed by the region and doorbell
++// apertures as the AppleARMIODevice's three ordered `reg` entries.
++constexpr unsigned kRgfxHostedRegisterBytes = 2048;
++constexpr unsigned kRgfxHostedInterruptToken = kRgfxHostedRegisterBytes - sizeof(UInt32);
++constexpr IOOptionBits kRgfxControlRingCache = kIOMapCopybackCache;
++
++inline RgfxProvider *rgfxProvider(IOService *provider)
++{
++	return provider;
++}
++
++inline void rgfxEnableProvider(RgfxProvider *)
++{
++}
++
++inline IODeviceMemory *rgfxProviderMemory(RgfxProvider *provider, RgfxAperture aperture)
++{
++	// Stela's AppleARMIODevice has three `reg` entries: there is no BAR 5 on it.
++	if (aperture == RgfxAperture::Scanouts)
++		return nullptr;
++	constexpr IOByteCount lengths[] = {kRgfxHostedRegisterBytes, 1ull << 30, 4ull << 20};
++	const unsigned index = static_cast<unsigned>(aperture);
++	IODeviceMemory *memory = provider->getDeviceMemoryWithIndex(index);
++	return memory && memory->getLength() == lengths[index] ? memory : nullptr;
++}
++
++inline IOMemoryMap *rgfxMapProviderMemory(RgfxProvider *provider, RgfxAperture aperture)
++{
++	IODeviceMemory *memory = rgfxProviderMemory(provider, aperture);
++	return memory ? memory->map(kIOMapInhibitCache) : nullptr;
++}
++
++inline int rgfxCompletionInterrupt(RgfxProvider *provider)
++{
++	int type = 0;
++	return provider->getInterruptType(0, &type) == kIOReturnSuccess ? 0 : -1;
++}
++#else
++using RgfxProvider = IOPCIDevice;
++constexpr IOOptionBits kRgfxControlRingCache = kIOMapCopybackCache;
++
++inline RgfxProvider *rgfxProvider(IOService *provider)
++{
++	return OSDynamicCast(IOPCIDevice, provider);
++}
++
++inline void rgfxEnableProvider(RgfxProvider *provider)
++{
++	provider->setMemoryEnable(true);
++	// The virtual member is available on macOS 11, where the replacement
++	// setBusLeadEnable cannot be linked by name.
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++	provider->setBusMasterEnable(true);
++#pragma clang diagnostic pop
++}
++
++inline unsigned rgfxPciRegister(RgfxAperture aperture)
++{
++	constexpr unsigned registers[] = {
++	    kIOPCIConfigBaseAddress0, kIOPCIConfigBaseAddress2, kIOPCIConfigBaseAddress4,
++	    kIOPCIConfigBaseAddress5,
++	};
++	return registers[static_cast<unsigned>(aperture)];
++}
++
++inline IODeviceMemory *rgfxProviderMemory(RgfxProvider *provider, RgfxAperture aperture)
++{
++	return provider->getDeviceMemoryWithRegister(rgfxPciRegister(aperture));
++}
++
++inline IOMemoryMap *rgfxMapProviderMemory(RgfxProvider *provider, RgfxAperture aperture)
++{
++	return provider->mapDeviceMemoryWithRegister(rgfxPciRegister(aperture));
++}
++
++inline int rgfxCompletionInterrupt(RgfxProvider *provider)
++{
++	for (int index = 0;; index++) {
++		int type = 0;
++		if (provider->getInterruptType(index, &type) != kIOReturnSuccess)
++			return -1;
++		if (type & (kIOInterruptTypePCIMessaged | kIOInterruptTypePCIMessagedX))
++			return index;
++	}
++}
++#endif
++
++#endif
+diff --git a/guest/rgfxgate/tools/extract-payload.py b/guest/rgfxgate/tools/extract-payload.py
+new file mode 100644
+--- /dev/null
++++ b/guest/rgfxgate/tools/extract-payload.py
+@@ -0,0 +1,121 @@
++"""Takes the signed reims-graphics.bundle out of a prebuilt arm64e RgfxGate kext of Reims vGPU.
++
++RgfxGate embeds the bundle as C arrays (pack-payload.py beside this script): rgfx_payload::f0..,
++the files' bytes; rgfx_payload::kFiles, the table that names them ({rel, data, size, is_exec,
++is_marker}); and rgfx_payload::kExecCDHashes, every slice's code-directory hash, the guest's first.
++The kext is not stripped, so each array is found by its symbol; nothing is executed or verified
++against Apple's servers. The hashes are the ones pack-payload.py read from the signed bundle with
++codesign on the build Mac; the executable is only listed by its slices here.
++
++    python -I tools/extract-payload.py <RgfxGate Mach-O> <out dir>
++
++Writes <out dir>/reims-graphics.bundle/..., TrustedCode (the slices' hashes, 20 bytes each, as
++Stela's guest bundle takes them) and manifest.json (bundle path, hashes, each file's size and
++SHA-256). Prints the manifest.
++"""
++import hashlib
++import json
++import os
++import re
++import struct
++import sys
++
++PAYLOAD = '__ZN12rgfx_payloadL'  # the symbol table's spelling of rgfx_payload::
++
++
++def cstr(data, offset):
++    return data[offset:data.index(b'\0', offset)].decode('utf-8')
++
++
++def pointer(value):
++    """A pointer as an arm64e kext stores it on disk: the address in the low 48 bits, the upper
++    bits for pointer authentication's use at load."""
++    return value & ((1 << 48) - 1)
++
++
++class MachO:
++    def __init__(self, data):
++        self.data = data
++        magic, _, _, _, ncmds, _, _, _ = struct.unpack_from('<IiiIIIII', data, 0)
++        assert magic == 0xfeedfacf, 'not a little-endian 64-bit Mach-O'
++        self.sections = []
++        self.symbols = {}
++        offset = 32
++        for _ in range(ncmds):
++            cmd, size = struct.unpack_from('<II', data, offset)
++            if cmd == 0x19:
++                nsects, = struct.unpack_from('<I', data, offset + 64)
++                for index in range(nsects):
++                    at = offset + 72 + index * 80
++                    address, length, file_offset = struct.unpack_from('<QQI', data, at + 32)
++                    self.sections.append((address, length, file_offset))
++            elif cmd == 0x2:
++                symoff, nsyms, stroff, _ = struct.unpack_from('<IIII', data, offset + 8)
++                for index in range(nsyms):
++                    strx, kind, _, _, value = struct.unpack_from('<IBBHQ', data, symoff + index * 16)
++                    if kind & 0x0E == 0x0E:
++                        self.symbols[cstr(data, stroff + strx)] = value
++            offset += size
++
++    def offset(self, address):
++        for base, length, file_offset in self.sections:
++            if base <= address < base + length:
++                return file_offset + address - base
++        raise ValueError('no section holds 0x%x' % address)
++
++    def read(self, address, length):
++        offset = self.offset(address)
++        return self.data[offset:offset + length]
++
++
++def slices(executable):
++    """The CPU types of a Mach-O's slices: a fat file's, or the one thin file's."""
++    magic, cputype = struct.unpack_from('>II', executable, 0)
++    if magic != 0xcafebabe:
++        return [hex(cputype)]
++    count, = struct.unpack_from('>I', executable, 4)
++    return [hex(struct.unpack_from('>I', executable, 8 + index * 20)[0]) for index in range(count)]
++
++
++def main():
++    source, out = sys.argv[1], sys.argv[2]
++    data = open(source, 'rb').read()
++    mach = MachO(data)
++    names = {re.sub(r'^__ZN12rgfx_payloadL\d+', '', name)[:-1]: value
++             for name, value in mach.symbols.items() if name.startswith(PAYLOAD)}
++    files_address = names['kFiles']
++    # kFileCount and kExecCDHashCount are folded into their uses: the table ends where kDirs begins.
++    count = (names['kDirs'] - files_address) // 24
++    files = []
++    for index in range(count):
++        rel_pointer, data_pointer, size, is_exec, is_marker = struct.unpack_from('<QQIBB', mach.read(files_address + index * 24, 24))
++        files.append({'rel': cstr(data, mach.offset(pointer(rel_pointer))), 'size': size,
++                      'is_exec': bool(is_exec), 'is_marker': bool(is_marker),
++                      'data': mach.read(pointer(data_pointer), size)})
++    bundle_path = cstr(data, mach.offset(names['kBundlePath']))
++    executable = next(item['data'] for item in files if item['is_exec'])
++    marker = next(item for item in files if item['is_marker'])
++    kinds = slices(executable)
++    embedded = [mach.read(names['kExecCDHashes'] + index * 20, 20).hex() for index in range(len(kinds))]
++    assert marker['rel'].startswith('Contents/Resources/wire-version-'), marker['rel']
++    os.makedirs(out, exist_ok=True)
++    root = os.path.join(out, os.path.basename(bundle_path))
++    manifest = {'source': os.path.basename(source), 'source_sha256': hashlib.sha256(data).hexdigest(),
++                'bundle_path': bundle_path, 'cdhashes': embedded, 'slices': kinds, 'files': []}
++    for item in files:
++        target = os.path.join(root, *item['rel'].split('/'))
++        os.makedirs(os.path.dirname(target), exist_ok=True)
++        with open(target, 'wb') as f:
++            f.write(item['data'])
++        manifest['files'].append({'rel': item['rel'], 'size': item['size'], 'is_exec': item['is_exec'],
++                                  'is_marker': item['is_marker'], 'sha256': hashlib.sha256(item['data']).hexdigest()})
++    with open(os.path.join(out, 'TrustedCode'), 'wb') as f:
++        f.write(b''.join(bytes.fromhex(value) for value in embedded))
++    with open(os.path.join(out, 'manifest.json'), 'w', encoding='utf-8', newline='\n') as f:
++        json.dump(manifest, f, indent=2)
++        f.write('\n')
++    print(json.dumps(manifest, indent=2))
++
++
++if __name__ == '__main__':
++    main()

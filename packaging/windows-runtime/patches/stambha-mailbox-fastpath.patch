@@ -1,0 +1,89 @@
+diff --git a/crates/stela-engine/src/machine/engine/parallel.rs b/crates/stela-engine/src/machine/engine/parallel.rs
+index 78472e653..49a2f0d42 100644
+--- a/crates/stela-engine/src/machine/engine/parallel.rs
++++ b/crates/stela-engine/src/machine/engine/parallel.rs
+@@ -2948,6 +2948,13 @@ impl<H: Host, D: Devices> Machine<H, D> {
+     /// which may wait on it: an event, maintenance, and a start, which is
+     /// posted again for the PE's next mail read.
+     fn wait_for_others(&mut self, hub: &Arc<Hub>) -> Step {
++        // Load before swapping so an empty spin neither writes `pending` nor
++        // moves `mail_spare`. Mail posted after this load is taken on the
++        // next turn of the wait, or stops `Hub::enter_active` (and is drained
++        // by `read_mail`) before another block runs.
++        if !hub.pending(self.current) {
++            return Ok(());
++        }
+         let mut spare = core::mem::take(&mut self.mail_spare);
+         let Some(mail) = hub.take_into(self.current, &mut spare) else {
+             self.mail_spare = spare;
+diff --git a/crates/stela-engine/src/machine/engine/parallel/tests.rs b/crates/stela-engine/src/machine/engine/parallel/tests.rs
+index 089c9da77..05b25b7c7 100644
+--- a/crates/stela-engine/src/machine/engine/parallel/tests.rs
++++ b/crates/stela-engine/src/machine/engine/parallel/tests.rs
+@@ -4807,3 +4807,66 @@ fn every_board_hold_hands_on_queued_line_changes_first() {
+     // Nothing waits now: a hold hands on nothing.
+     assert_eq!(home.with(|devices| devices.deliveries), 1);
+ }
++
++/// Empty turns of a wait in the engine leave `pending` and `mail_spare`
++/// untouched; mail that arrives during the wait still signals events,
++/// applies or defers maintenance, acknowledges its serial, swaps the spare
++/// buffer into the inbox, and reposts a start for `read_mail`.
++#[test]
++fn wait_for_others_skips_empty_inboxes_and_drains_posted_mail() {
++    let (hub, _) = hub(2);
++    let mut machine = first_of_two(&[0xd503_201f], &hub);
++    machine.cpu.event = false;
++    machine.mail_spare = Vec::with_capacity(16);
++    let spare_ptr = machine.mail_spare.as_ptr();
++    let spare_cap = machine.mail_spare.capacity();
++
++    machine.wait_for_others(&hub).unwrap();
++    assert_eq!(machine.mail_spare.as_ptr(), spare_ptr);
++    assert_eq!(machine.mail_spare.capacity(), spare_cap);
++    assert_eq!(hub.inboxes[0].mail.lock().unwrap().maintenance.capacity(), 0);
++    assert!(!machine.cpu.event);
++    assert!(machine.deferred_code.is_empty());
++
++    assert!(hub.enter_active(0));
++    machine.post(Maintenance::Code(Some(0x4000)));
++    machine.send_outgoing();
++    let other = Arc::clone(&hub);
++    machine.host.on_relax = Some(Box::new(move |turns| match turns {
++        2 => {
++            assert_eq!(
++                other.inboxes[0].mail.lock().unwrap().maintenance.capacity(),
++                0
++            );
++            other.event(1);
++            assert_eq!(
++                other.broadcast(1, &[Maintenance::TlbAll, Maintenance::Code(Some(0x8000))]),
++                [(0, 1)]
++            );
++            other.start(0, 0x9000);
++        }
++        3 => {
++            let mail = other.take(1).expect("posted mail");
++            other.acknowledge(1, mail.serial);
++        }
++        _ => {}
++    }));
++    machine.complete_maintenance().unwrap();
++    hub.leave_active(0);
++
++    assert_eq!(machine.host.relaxes, 3);
++    assert!(machine.cpu.event);
++    assert_eq!(machine.statistics.itlb_drops[4], 1);
++    assert_eq!(machine.deferred_code, [Some(0x8000)]);
++    assert_eq!(hub.inboxes[0].applied.load(Ordering::Acquire), 1);
++    assert_eq!(
++        hub.inboxes[0].mail.lock().unwrap().maintenance.as_ptr(),
++        spare_ptr
++    );
++    assert_eq!(
++        hub.inboxes[0].mail.lock().unwrap().maintenance.capacity(),
++        spare_cap
++    );
++    assert!(hub.pending(0));
++    assert_eq!(hub.take(0).and_then(|mail| mail.start), Some(0x9000));
++}
