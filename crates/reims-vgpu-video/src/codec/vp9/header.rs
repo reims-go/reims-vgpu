@@ -54,6 +54,8 @@ pub struct LoopFilter {
     pub sharpness: u8,
     /// `loop_filter_delta_enabled`.
     pub delta_enabled: bool,
+    /// Whether this frame signals loop-filter delta updates.
+    pub delta_update: bool,
     /// `loop_filter_ref_deltas`, intra, last, golden and altref: those this
     /// frame coded, else those kept.
     pub ref_deltas: [i8; 4],
@@ -506,7 +508,8 @@ fn loop_filter_params(r: &mut BitReader<'_>, state: &mut State) -> Result<LoopFi
     let level = r.u8(6)?;
     let sharpness = r.u8(3)?;
     let delta_enabled = r.bit()?;
-    if delta_enabled && r.bit()? {
+    let delta_update = delta_enabled && r.bit()?;
+    if delta_update {
         for delta in &mut state.ref_deltas {
             if r.bit()? {
                 *delta = narrow_i8(r.su(6)?);
@@ -522,6 +525,7 @@ fn loop_filter_params(r: &mut BitReader<'_>, state: &mut State) -> Result<LoopFi
         level,
         sharpness,
         delta_enabled,
+        delta_update,
         ref_deltas: state.ref_deltas,
         mode_deltas: state.mode_deltas,
     })

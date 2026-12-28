@@ -22,22 +22,15 @@ runtime device (reims-vgpu's `graphics/video_choice.rs`):
 2. VA-API, on the device's render node, whatever its vendor (`graphics/vaapi.rs`,
    [vaapi.md](vaapi.md)).
 
-On Windows the device also tries NVIDIA first. If that arm declines, it
-uses VA-API through libva-win32 on the DXGI adapter of
-the runtime device's GPU (the LUID Vulkan answers for it) and Mesa's VA-API driver on Direct3D 12,
-`vaon12`, which reims-ctl's install takes from MSYS2's CLANG64 packages. Windows makes no
-dma-buf: its pictures decode into shared Direct3D 12 textures, and one draw a plane writes them
-into the Direct3D 11 textures under a cache's surface, which the runtime imports; where there are
-none, they come back through `vaGetImage` and the CPU's copy ([vaapi.md](vaapi.md), "Loading libva"). On Intel's UHD 630 (driver 31.0.101.2145)
-`vaon12` decodes H.264 Constrained Baseline, Main and High, HEVC Main and Main 10, and VP9 profile
-0 and profile 2 at 10 bits, all 4:2:0 and up to 8192x4352, and encodes nothing: it lists no AV1,
-no HEVC range extensions, no VP9 at 12 bits or other than 4:2:0, and no encoder entrypoint
-(**measured** with libva-utils' `vainfo -a`, Mesa 26.3.1, 2026-12-02, potluck job 78560).
-Beside its decoders the Windows arm encodes HEVC Main on `vaon12`'s encoder, where the GPU's
-driver gives Direct3D 12 one and it passed a trial in an earlier run ("HEVC on Windows" below). The
-arm encodes H.264 on the encoder the GPU's driver gives Windows through Media Foundation
-(`graphics/media_foundation.rs`, "H.264 through Media Foundation" below), where that encoder does
-what a guest's sessions ask.
+Windows keeps NVDEC and NVENC on supported NVIDIA devices. Otherwise the device opens
+D3D11 Video on the DXGI adapter whose LUID Vulkan reports. The Windows driver provides
+the decoder. See [backends.md](backends.md) for the profiles, output and limitations.
+Media Foundation offers H.264 encoding where its trial passes. On this path HEVC
+encoding stays in guest software.
+
+The optional `reims-vgpu/windows-vaapi` feature tries the legacy Windows arm before
+D3D11 Video. It requires separately installed libraries ([vaapi.md](vaapi.md)).
+Descriptions of Windows VA surfaces, draws and HEVC encoding below apply only to that build.
 
 On a Mac host the device's video is VideoToolbox's arm (`graphics/videotoolbox.rs`), and it is
 an arm64 guest's alone, as no x86-64 guest runs on a Mac host: it serves the guest's paravirtual
@@ -129,7 +122,8 @@ decodes AV1 ("AV1 on arm64 guests", below), and an encoder for each codec its ar
 profile of (`guest_encoders` in `graphics/vaapi.rs`, `graphics/nvidia.rs` and
 `graphics/videotoolbox.rs`). So on a Linux host an arm64 guest decodes H.264, HEVC and VP9 and
 encodes H.264 and HEVC Main and Main 10 in hardware, as it does through the NVIDIA arm on a
-Windows host, where the VA-API arm decodes alone for it; on a Mac host it decodes H.264, HEVC, VP9 and,
+Windows host. D3D11 Video and the optional Windows VA-API arm provide only decoding to the
+paravirtual service. On a Mac host it decodes H.264, HEVC, VP9 and,
 where the Mac's hardware does, AV1, and encodes H.264 and HEVC, as above. Its decoders
 land 4:2:0 pictures, and HEVC's range extensions, 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12 bits,
 where the arm's own query lists a decoder of the stream at its size (`guest_declines`; "A stream
@@ -284,7 +278,8 @@ it (reims-util#4). The same source saw the guest's `ParavirtualizedVideoDecoder`
 
 An arm64 guest's VideoToolbox gets an AV1 decoder where the arm's own capability query lists
 AV1's Main profile: VA-API's `VAProfileAV1Profile0` decoder (`av1_limits` in the video crate's
-`vaapi::va::av1`), NVDEC's `cudaVideoCodec_AV1` at 4:2:0 (`graphics/nvidia.rs`), or on a Mac
+`vaapi::va::av1`), NVDEC's `cudaVideoCodec_AV1` at 4:2:0 (`graphics/nvidia.rs`),
+D3D11 Video's AV1 profile 0 on Windows (`graphics/dxva.rs`), or on a Mac
 host VideoToolbox's hardware decoder ("Which hardware", above). VA-API's and NVDEC's arms
 log it at info (`hardware video: ...: AV1 for VideoToolbox's decoders, Main at 8 and 10 bits
 up to 8192x4352`, radeonsi's on the RX 7900 XTX). The
@@ -725,7 +720,7 @@ buffer of an encode session's process (reims-vgpu's `graphics/video_host/encode.
 
 ### HEVC on Windows
 
-On a Windows host whose GPU is not NVIDIA's, HEVC is encoded through Mesa's VA-API driver on
+The optional Windows VA-API arm can encode HEVC through Mesa's driver on
 Direct3D 12, `vaon12`, whose encoder is the GPU driver's own, by the same encoder of the VA crate as
 on Linux (`graphics/vaapi/tried_hevc.rs`). That encoder holds the references each picture is coded
 from, which is what coding a picture again in its place takes, and what Media Foundation has no call

@@ -5,20 +5,13 @@
 //!
 //! 1. NVDEC, where the device is an NVIDIA GPU that CUDA opens (Linux and Windows:
 //!    `super::nvidia`).
-//! 2. VA-API, on the device's render node, whatever its vendor (Linux: `super::vaapi`), or on
-//!    Windows on its DXGI adapter, over Mesa's VA-on-D3D12 driver (`super::vaapi::open_on_rt`),
-//!    by the LUID Vulkan answers for the device, each picture drawn into its cache's surface
-//!    (`super::drawn`).
-//! 3. On macOS, the host's own VideoToolbox (`super::videotoolbox`), for an arm64 guest's
-//!    paravirtual decoders alone, each picture landing by the GPU's copy.
+//! 2. Windows D3D11 Video on the adapter Vulkan identifies by LUID. The optional
+//!    windows-vaapi feature selects a legacy VA driver first if one is installed.
+//! 3. Linux VA-API on the device's render node.
+//! 4. macOS VideoToolbox for an arm64 guest's paravirtual decoders.
 //!
-//! On Linux, VA-API decodes and encodes: its encoders' inputs are written by the GPU, else
-//! uploaded by the CPU (`super::vaapi::open_on_rt`). On Windows it encodes HEVC where the driver's
-//! encoder passes a trial, its inputs uploaded by the CPU (`super::vaapi`'s `tried_hevc`), and
-//! H.264 on the driver's encoder through Media Foundation (`super::media_foundation`). On both it
-//! decodes a reference picture into a surface of its own, not into its output's cache
-//! (`super::vaapi`'s module doc). NVENC's input is released to CUDA after each frame's copy
-//! (`super::nvidia::encode::fill`).
+//! Windows D3D11 Video uses Media Foundation for H.264 encoding. The legacy driver can
+//! additionally provide HEVC encoding. NVIDIA devices retain NVENC.
 
 use std::sync::Arc;
 
@@ -52,7 +45,13 @@ pub(crate) fn rt_graphics_video(
         return Some(video);
     }
     #[cfg(any(target_os = "linux", windows))]
-    if let Some(video) = super::vaapi::open_on_rt(device, Arc::clone(&runtime)) {
+    if cfg!(any(target_os = "linux", feature = "windows-vaapi"))
+        && let Some(video) = super::vaapi::open_on_rt(device, Arc::clone(&runtime))
+    {
+        return Some(video);
+    }
+    #[cfg(windows)]
+    if let Some(video) = super::dxva::open(device, Arc::clone(&runtime)) {
         return Some(video);
     }
     #[cfg(target_os = "macos")]

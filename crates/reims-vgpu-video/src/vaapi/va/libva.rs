@@ -299,6 +299,16 @@ static LOADED: OnceLock<Result<Loaded, LoadError>> = OnceLock::new();
 /// Loads libva and libva-drm, and every function the binding calls from
 /// them, on the first call; later calls give the first one's answer.
 pub(crate) fn load() -> Result<(), LoadError> {
+    // Covers direct callers (including the out-of-process HEVC encoder trial) as well as
+    // graphics backend selection. No Windows library lookup without an explicit opt-in.
+    #[cfg(windows)]
+    if !cfg!(feature = "windows-vaapi") {
+        return Err(LoadError {
+            library: "Windows VA-API",
+            symbol: None,
+            reason: "disabled at build time (windows-vaapi)".into(),
+        });
+    }
     #[cfg(unix)]
     let loaded = LOADED.get_or_init(|| {
         let va = Library::open(LIBVA, Search::Path)?;

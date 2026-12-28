@@ -7,6 +7,11 @@ says what to do.
 
 ## The platform and the runtime
 
+- A DXVA decoder can accept every buffer and still produce wrong pixels. On an RTX 4070 Ti
+  with driver 621.47, the AV1 `aom-superres` inter pictures differed from the reference.
+  Check every displayed frame against the reference hashes, including frames predicted
+  from earlier ones, before enabling super-resolution.
+
 - A block that a C client passes as a command buffer handler can have no Objective-C class. Metal on an M4 Pro schedules and completes such a global block. ARC can try to retain the argument on entry, before the first line of the method, and an array of objects sends the block messages too. When a handler fails at registration, check how the method takes the block as well as how it stores it. Use the Blocks runtime for both stages and release each copy after its call. A test that records the destruction of each capture between calls catches an array that holds them all to the end of the stage.
 - A thread waiting for a pool to empty can take the only wake meant for a worker. In a two-thread compile pool test one finish held a thread. A query waited for idle, then the free worker went back to sleep behind it because the next finish was of the same context. On a shared condition variable the next context's reply woke just the query in 32 of 32 trials. The query found work and slept again. The reply waited for the slow finish. Give the idle wait its own condition variable. To spot this, check who else waits on a condition signalled with `notify_one` and whether every one of them can do the work.
 - The identity of a shared event does not tell you which listener it gets. On an M4 Pro with macOS 27.2.1, `IOSurfaceSharedEvent` returned the Metal event itself. Sending Metal's `dispatchQueue` getter to an `IOSurfaceSharedEventListener` there raised an unrecognised selector in the bundle. A check with a Metal listener alone misses it. Register both kinds, let go of the listener and its queue, then signal the event. Both notifications run on the queue passed at registration, with the value asked for (measured, 32 repetitions per kind). The bundle's `test_reply_reader_event` checks that the pending notification holds the queue.

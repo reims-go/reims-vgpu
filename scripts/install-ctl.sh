@@ -608,10 +608,10 @@ dnf_pkgs=(gcc gcc-c++ make git curl ca-certificates pkgconf-pkg-config python3 n
 # build tools and the libraries it links (usbredir for its usb-redir device, which
 # reims-ctl attaches nothing through yet; gnutls and dtc for the arm64 VMs'
 # target; spice-protocol for the qemu-vdagent chardev, the guest's clipboard,
-# and spice, the SPICE server, for -spice); and libva and Mesa, whose VA-API driver on Direct3D 12 (vaon12)
-# decodes the reims-graphics device's video.
+# and spice, the SPICE server, for -spice). Windows video uses the system's
+# D3D11 Video API or the GPU vendor's driver.
 msys2_pkgs=(git curl diffutils make
-  mingw-w64-clang-x86_64-{clang,lld,pkgconf,meson,ninja,cmake,python,glib2,pixman,libslirp,gtk3,libusb,usbredir,gnutls,dtc,spice-protocol,spice,zstd,libva,mesa})
+  mingw-w64-clang-x86_64-{clang,lld,pkgconf,meson,ninja,cmake,python,glib2,pixman,libslirp,gtk3,libusb,usbredir,gnutls,dtc,spice-protocol,spice,zstd})
 # not_installed NAME...: those of the packages NAME that pacman finds installed neither by name nor
 # as what an installed package provides, one a line. One pacman answers for all of them: on
 # Windows each start of a program is slow, and one pacman a package took 68 s with nothing said.
@@ -1061,19 +1061,10 @@ if [[ $SKIP_QEMU == 0 ]]; then
     cp "$DIST/bin/$HELPER" "$STAGE$PREFIX/bin/"
     # The CLANG64 DLLs QEMU, qemu-img and the stage helper load, copied beside
     # them: reims-ctl starts QEMU outside MSYS2, and an update of MSYS2's
-    # packages then changes no build a VM runs. libva's and its vaon12 driver
-    # too, with what they load, which the library opens by name when the
-    # device's video starts (so ldd lists none of them): libva looks for the
-    # driver beside itself.
-    {
-      for exe in "${QEMU_BINARIES[@]}" qemu-img.exe "$HELPER"; do
-        ldd "$STAGE$PREFIX/bin/$exe" | awk '$3 ~ "^/clang64/" { print $3 }'
-      done
-      for dll in libva libva_win32 vaon12_drv_video; do
-        echo "/clang64/bin/$dll.dll"
-        ldd "/clang64/bin/$dll.dll" | awk '$3 ~ "^/clang64/" { print $3 }'
-      done
-    } | sort -u | while read -r dll; do cp "$dll" "$STAGE$PREFIX/bin/"; done
+    # packages then changes no build a VM runs.
+    for exe in "${QEMU_BINARIES[@]}" qemu-img.exe "$HELPER"; do
+      ldd "$STAGE$PREFIX/bin/$exe" | awk '$3 ~ "^/clang64/" { print $3 }'
+    done | sort -u | while read -r dll; do cp "$dll" "$STAGE$PREFIX/bin/"; done
     # Run with the DLLs in the staged install, as QEMU starts outside MSYS2.
     if ! PATH= "$STAGE$PREFIX/bin/$QEMU_BINARY" -device help | grep -F '"usb-redir"' >/dev/null; then
       die "the staged Windows QEMU cannot load its usb-redir device"

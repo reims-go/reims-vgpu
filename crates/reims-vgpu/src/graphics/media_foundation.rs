@@ -1,12 +1,11 @@
 //! The reims-graphics device's H.264 encode on Windows where no NVENC encodes it: on the encoder a
 //! GPU's driver gives the system through Media Foundation (`reims_vgpu_video::mediafoundation`),
-//! beside the VA-API arm's decoders (`super::vaapi`), whose driver there has no encoder the
-//! device's frames reach.
+//! alongside D3D11 Video (`super::dxva`) or the optional VA-API backend (`super::vaapi`).
 //!
 //! - **Which hosts have it** is found by trying ([`Encoders::begin`]): once the video opened, a
 //!   thread of its own codes a few pictures of ours on the driver's encoder and reads what came
-//!   out. The device's making does not wait for it: the check of HEVC Main 10 goes before it, on
-//!   the opening thread. It runs once a process and adapter, and each later device there has its
+//!   out. The device opens without waiting for the trial. It runs once per process and adapter,
+//!   and each later device there has its
 //!   answer. Where the encoder does what a guest asks, its entry is given to the device
 //!   ([`Encoders::on_found`]), which adds it to the caps in the region, before a guest's kext reads
 //!   them, once, as its kernel starts; where it does not, the host encodes nothing, as before, and

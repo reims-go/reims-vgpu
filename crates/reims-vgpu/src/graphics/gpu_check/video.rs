@@ -96,6 +96,16 @@ pub(super) fn checks() -> Vec<Check> {
 /// module doc).
 fn check(gpu: &Gpu, codec: u32, bits: u32, (width, height): (u32, u32)) -> Answer {
     let video = (gpu.video()).ok_or("the library has no hardware video on this GPU")?;
+    check_video(gpu, video, codec, bits, (width, height))
+}
+
+fn check_video(
+    gpu: &Gpu,
+    video: Video,
+    codec: u32,
+    bits: u32,
+    (width, height): (u32, u32),
+) -> Answer {
     // The ways the arm has: a session's, and an arm64 guest's.
     let decodes = |c: &RgfxVideoCodecCaps| {
         let ten_bit = bits <= 8 || c.profiles & RGFX_VIDEO_HEVC_MAIN_10 != 0;
@@ -663,4 +673,29 @@ fn lent(gpu: &Gpu, video: &Video, codec: u32, pictures: &Pictures) -> Answer {
         }
     }
     Ok(reads)
+}
+
+/// Exercise DXVA explicitly even when the default device would select NVDEC.
+#[cfg(all(windows, test))]
+#[test]
+#[ignore = "requires a Vulkan GPU with D3D11 H.264, HEVC Main and Main 10"]
+fn dxva_lands_in_pages_buffers_and_lent_surfaces() {
+    crate::entry::run(|| {
+        let platform = Arc::new(RtPlatform::new());
+        let gpu = Gpu::open(&platform).unwrap();
+        let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
+        let video = super::super::dxva::open(&gpu.device, runtime).unwrap();
+        for (codec, bits) in [
+            (RGFX_VIDEO_CODEC_H264, 8),
+            (RGFX_VIDEO_CODEC_HEVC, 8),
+            (RGFX_VIDEO_CODEC_HEVC, 10),
+        ] {
+            assert!(video.session(codec, RGFX_VIDEO_DECODE).is_some());
+            assert!(video.guest_decoder(codec).is_some());
+            let reads = check_video(&gpu, video.clone(), codec, bits, SIZE).unwrap();
+            assert!(!reads.is_empty());
+            eprintln!("{codec} {bits} bits: {}", super::verdict(&reads));
+            assert!(reads.iter().all(|r| r.right() == Some(true)));
+        }
+    });
 }

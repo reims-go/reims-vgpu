@@ -1,20 +1,21 @@
 # The host's video arms
 
-The reims-graphics device's video runs on one of the host's arms: NVDEC or VA-API on Linux and
-Windows, and VideoToolbox's hardware decoders and encoders on a Mac host
+The reims-graphics device's video runs on one of the host's arms: NVDEC or VA-API on Linux,
+NVDEC or D3D11 Video on Windows, and VideoToolbox's hardware decoders and encoders on a Mac host
 ([devices.md](devices.md), "Which hardware"). This file is how they are put together: the
 crate, the traits between them, and how each is tested. Every point where one API writes a picture
 and another reads it is in [hand-overs.md](hand-overs.md).
 
 ## The crate
 
-`crates/reims-vgpu-video` holds the video code, in seven modules:
+`crates/reims-vgpu-video` holds the video code, in these modules:
 
 | module | what it is |
 |---|---|
 | `core` (`src/core.rs`) | What the arms share: the threads and clock the host gives them, their locks, a guest surface's memory as a device reaches it, and their bounded waits ([core.md](core.md)) |
 | `codec` (`src/codec.rs`) | The codecs above the hardware, in plain Rust: H.264's and HEVC's syntax, order counts and DPB over an `Accelerator` that decodes the slice data, AV1's OBUs, headers, tile groups and reference slots over one that decodes the tile data, VP9's superframes, frame headers and reference slots over one that decodes a frame's compressed header and tiles, and the encoders' portable half: settings, GOP, parameter sets, slice headers and configuration records |
-| `vaapi` (`src/vaapi.rs`, Linux and Windows) | VA-API through libva, loaded at run time: the decoders and encoders on the codec module, the import check and zero copy ([vaapi.md](vaapi.md)) |
+| `dxva` (`src/dxva.rs`, Windows) | Native D3D11 Video hardware decode and readback |
+| `vaapi` (`src/vaapi.rs`, Linux and opt-in on Windows) | VA-API through libva, loaded at run time: the decoders and encoders on the codec module, the import check and zero copy ([vaapi.md](vaapi.md)) |
 | `nvidia` (`src/nvidia.rs`, Linux and Windows) | NVDEC and NVENC over the CUDA driver API, loaded at run time: the decoder of whole access units and the encoder ([nvidia.md](nvidia.md)) |
 | `mediafoundation` (`src/mediafoundation.rs`, Windows) | The H.264 encoder a GPU's driver gives Windows through Media Foundation, loaded at run time, and the trial that finds whether it does what a guest asks ([devices.md](devices.md), "H.264 through Media Foundation") |
 | `videotoolbox` (`src/videotoolbox.rs`, macOS) | VideoToolbox's hardware decoders and encoders on a Mac host, through hand-written bindings of VideoToolbox's, CoreMedia's, CoreVideo's, IOSurface's and CoreFoundation's C API: a session of an H.264, HEVC, VP9 or AV1 stream that lands its pictures in IOSurfaces of VideoToolbox's pool laid out as the guest's buffer attributes ask, and the probe of what the host's hardware decodes (`hardware_offers`); a compression session of an H.264 or HEVC stream made with the properties the guest set, fed pixel buffers of its own pool, and the probe of what the host's hardware encodes (`encoder_offers`) |
@@ -25,7 +26,7 @@ streams' readers and writers, which the examples use: an MP4 track's configurati
 samples, an MP4 of what an encoder gave, and frames hashed as ffmpeg's `framemd5` does.
 
 reims-vgpu's `graphics` module holds the arms themselves: `graphics/nvidia.rs`,
-`graphics/vaapi.rs` and, on macOS, `graphics/videotoolbox.rs`, each over its module, and
+`graphics/vaapi.rs`, `graphics/dxva.rs` and, on macOS, `graphics/videotoolbox.rs`, each over its module, and
 `graphics/video_choice.rs`, which picks one.
 
 ## The traits
@@ -59,13 +60,39 @@ reims-vgpu's `graphics` module holds the arms themselves: `graphics/nvidia.rs`,
 
 ## Picking an arm
 
-`graphics_video` (`graphics/video_choice.rs`) asks each arm in turn for the runtime device:
-NVIDIA's (NVDEC and NVENC), then VA-API. Each that declines says why in one line at info, and costs no more than
-asking: a GPU that is not NVIDIA's loads no CUDA. Both are built on Linux and Windows. On Windows
-the VA-API arm tries its HEVC encoder before it offers it (`graphics/vaapi/tried_hevc.rs`), and
-holds Media Foundation's encoder of H.264 too (`graphics/media_foundation.rs`). On macOS
-the one arm is VideoToolbox's, which declines where the host's hardware decodes none of the
-streams it would list; its encoders are those its hardware encodes a profile of.
+NVIDIA devices try NVDEC and NVENC first. If that arm declines, Linux uses VA-API
+and Windows uses D3D11 Video. The optional Windows VA-API build tries its externally
+supplied driver before D3D11. On macOS the device uses VideoToolbox.
+
+## D3D11 Video on Windows
+
+The installer ships no VA libraries or video driver. Windows supplies D3D11 and DXGI.
+The CLANG64 toolchain and the DLLs linked by QEMU and its helpers are still needed.
+The video crate opens the Vulkan adapter by LUID, rejects software adapters and
+checks profile, output format and unencrypted decoder configurations. It checks the
+exact configuration again at sequence start. Advertised upper bounds are the largest
+tested configurations common to the listed depths, capped at 4096x2160 for AVC and
+7680x4320 otherwise. A driver can still refuse a size or allocation.
+
+The codec modules keep decode order and references. H.264 and HEVC take Annex B
+parameter sets and access units. The paravirtual path also accepts VP9 samples and
+AV1 temporal units. The accelerators pack DXVA picture parameters, quantization
+matrices where applicable, and short slices or AV1 tiles. A texture array holds
+the DPB and three spare pictures. Each landing copies one slice to a staging texture,
+polls a nonblocking map for up to five seconds and copies the crop by row pitch.
+A timeout retires that pool. The driver writes only its own allocations.
+
+Output is 4:2:0 NV12 or P010. H.264 takes progressive 8-bit pictures. HEVC takes
+Main and Main 10. VP9 takes profiles 0 and 2 at 8 and 10 bits respectively.
+AV1 takes Main at 8 and 10 bits. AV1 super-resolution is refused because the
+RTX 4070 Ti with driver 621.47 returned incorrect inter pictures on the
+`aom-superres` test stream. AV1 sequences below 128 pixels on either side are
+refused. Pictures exceeding a driver bitstream buffer fail explicitly.
+
+Run `cargo test -p reims-vgpu-video --lib dxva:: -- --include-ignored --test-threads=1`
+on a hardware adapter supporting those profiles. The graphics test
+`dxva_lands_in_pages_buffers_and_lent_surfaces` exercises the arm directly, including
+on NVIDIA hosts that usually choose NVDEC.
 
 ## Vulkan Video's encoders on Windows
 

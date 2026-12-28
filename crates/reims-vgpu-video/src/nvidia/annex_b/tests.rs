@@ -845,3 +845,49 @@ fn a_decoder_maps_one_picture_at_a_time() {
     assert_eq!(rows, [Some(1080), Some(1080)], "both read back whole");
     assert_eq!(MAPPED.lock().1, 1, "one frame mapped at a time");
 }
+
+/// Compare two independent submissions of the same high-profile and cropped NVENC streams.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs NVENC, NVDEC and D3D11 Video on one adapter"]
+fn dxva_matches_nvdec_on_cropped_encoder_output() -> Result<(), crate::dxva::Error> {
+    use crate::dxva::{Codec, Device};
+    use reims_vgpu_video_conformance::md5::Md5;
+    let gpu = Arc::new(Gpu::open(&GpuSelector::First).unwrap());
+    let runtime: Arc<dyn Runtime> = Arc::new(GatedRuntime);
+    let dx = Device::open(gpu.info().luid.unwrap(), runtime.clone())?;
+    for (profile, nv, codec) in [
+        (Profile::H264High, AnnexBCodec::H264, Codec::H264),
+        (Profile::HevcMain, AnnexBCodec::Hevc, Codec::Hevc),
+        (Profile::HevcMain10, AnnexBCodec::Hevc, Codec::Hevc),
+    ] {
+        let mut decoder = dx.decoder(codec)?;
+        for (width, height) in [(400, 258), (1920, 1080)] {
+            let config = EncodeParams {
+                width,
+                height,
+                coding_order: false,
+                ..params(profile)
+            };
+            let stream = encoded(&gpu, &config, 8);
+            let expected = picture_md5s(&mut AnnexBDecoder::new(&gpu, nv, &runtime), &stream);
+            assert!(decoder.decode(&stream.0)?.is_none());
+            assert_eq!(stream.1.len(), 8);
+            for (n, unit) in stream.1.iter().enumerate() {
+                let frame = decoder.decode(unit)?.unwrap();
+                let got = frame.read(false, |y, uv| {
+                    let mut md5 = Md5::new();
+                    for plane in [y, uv] {
+                        for row in 0..plane.rows() {
+                            md5.update(plane.row(row).unwrap());
+                        }
+                    }
+                    md5.hex()
+                })?;
+                assert_eq!(got, expected[n], "{profile:?} {width}x{height} frame {n}");
+            }
+            eprintln!("{profile:?} {width}x{height}: 8 DXVA frames matched NVDEC");
+        }
+    }
+    Ok(())
+}

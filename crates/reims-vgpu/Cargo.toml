@@ -8,6 +8,9 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+# Explicitly select the legacy Windows arm, with externally supplied DLLs.
+windows-vaapi = ["reims-vgpu-video/windows-vaapi"]
+
 # Tests: the core objects behind the public handles (`core()`), core's testkit, and the video
 # crate's, the delays the host-only harness schedules (`graphics::video_harness`).
 testkit = ["reims-vgpu-vulkan/testkit", "reims-vgpu-video/testkit"]

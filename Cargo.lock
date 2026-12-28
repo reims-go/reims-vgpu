@@ -454,7 +454,9 @@ dependencies = [
  "parking_lot",
  "reims-vgpu-video-conformance",
  "thiserror",
+ "windows",
  "windows-sys",
+ "zerocopy",
 ]
 
 [[package]]

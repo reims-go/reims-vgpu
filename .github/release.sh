@@ -457,8 +457,13 @@ third_party() { # PLATFORM ARCHIVE-ROOT CARRIED
       echo "  into qemu/bin by scripts/install-ctl.sh, with the version installed on the build host,"
       echo "  and the licence texts of each in third-party/msys2/<package>/: the package's own, or"
       echo "  where it installs no licence text, reims-vgpu's copies of the texts its licence names:"
-      local dll pkg
-      for dll in "$root"/qemu/bin/*.dll; do
+      local dll pkg name
+      for dll in "$root"/qemu/bin/*.[dD][lL][lL]; do
+        name=${dll##*/}
+        case "${name,,}" in
+          libva*.dll|va.dll|va_win32.dll|vaon12_drv_video.dll|*gallium_d3d12*.dll)
+            die "unexpected video driver or VA library in Windows release: ${dll##*/}" ;;
+        esac
         pkg=$(pacman -Qqo "/clang64/bin/${dll##*/}" 2>/dev/null) ||
           die "${dll##*/} in qemu/bin is from no MSYS2 package"
         echo "$pkg ${dll##*/}"

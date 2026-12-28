@@ -215,6 +215,8 @@ mod device_info;
 mod direct;
 #[cfg(windows)]
 mod drawn;
+#[cfg(windows)]
+mod dxva;
 mod every;
 mod fault_walk;
 #[cfg(any(target_os = "linux", windows, test))]

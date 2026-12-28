@@ -85,15 +85,15 @@ starts on a host without libva.
   libva.so.2: ...". The graphics device's VA-API arm then declines, its
   line at info saying why, and the device's video goes to the next arm
   ([devices.md](devices.md), "Which hardware").
-- On Windows `Display::open_adapter` loads `libva.dll` and
+- On Windows only the optional `windows-vaapi` build of `Display::open_adapter` loads `libva.dll` and
   `libva_win32.dll` instead (`LoadLibraryW`, so the program's own folder
   first, then the system's and `PATH`), and opens the display with
   `vaGetDisplayWin32` on the DXGI adapter whose LUID Vulkan answers for
   the runtime device (reims-vgpu-vulkan's `rt_platform::HostGpu`).
   libva-win32 loads the driver the adapter's registry names, else
   `vaon12`, Mesa's driver on Direct3D 12, which MSYS2's libva looks for
-  beside its own DLL. reims-ctl's install (`scripts/install-ctl.sh`)
-  copies the three DLLs beside QEMU.
+  beside its own DLL. The installer supplies none of these DLLs. The default
+  build refuses the open before any library lookup.
 - Every other libva call needs a display that `open` made, so no wrapper
   runs before a load that succeeded. The libraries are never unloaded,
   since libva loads the driver, whose threads and state outlive a display.
