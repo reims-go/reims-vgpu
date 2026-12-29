@@ -110,6 +110,8 @@ pub(crate) struct Reaction {
     pub(crate) held_changed: bool,
     /// The full-screen chord: the window goes into full screen, or out of it.
     pub(crate) full_screen: bool,
+    /// The configured host exit chord was consumed.
+    pub(crate) exit_hotkey: bool,
 }
 
 /// One SDL wheel event's values.
@@ -297,6 +299,17 @@ impl ReleaseShortcut {
         &self.name
     }
 
+    /// A key which could start or extend this chord, on either side of the keyboard.
+    fn includes(&self, usage: u16) -> bool {
+        match usage {
+            0xe0 | 0xe4 => self.modifiers.control,
+            0xe1 | 0xe5 => self.modifiers.shift,
+            0xe2 | 0xe6 => self.modifiers.option,
+            0xe3 | 0xe7 => self.modifiers.command,
+            _ => self.keys.contains(&usage),
+        }
+    }
+
     /// Whether `usage` going down completes the shortcut, `keys` the keys already down.
     fn pressed(&self, usage: u16, keys: &KeyState) -> bool {
         self.keys.contains(&usage)
@@ -316,6 +329,9 @@ pub(crate) struct Input {
     /// Whether the window holds the keyboard grab.
     grab: Grab,
     release_shortcut: Option<ReleaseShortcut>,
+    exit_shortcut: Option<Arc<ReleaseShortcut>>,
+    /// Delay a possible chord until it completes or becomes ordinary guest input.
+    exit_prefix: KeyState,
     release_on_leave: bool,
     left: bool,
     /// The keys held as the release chord last let the keyboard grab go, in the order they went
@@ -413,6 +429,7 @@ impl Input {
         {
             return Reaction::default();
         }
+        self.exit_prefix = KeyState::default();
         self.guest.let_go();
         self.left = true;
         self.release()
@@ -711,6 +728,40 @@ impl Input {
         if !self.focused || self.is_elsewhere() {
             return Reaction::default();
         }
+        if let Some(chord) = &self.exit_shortcut
+            && down
+            && self.guest.keys.held_modifiers() == Modifiers::default()
+            && chord.includes(usage)
+            && (usage >= 0xe0 || self.exit_prefix.held_modifiers() == chord.modifiers)
+        {
+            if self.exit_prefix.key_down(usage, repeat).is_some()
+                && chord.pressed(usage, &self.exit_prefix)
+            {
+                self.exit_prefix = KeyState::default();
+                return Reaction {
+                    exit_hotkey: true,
+                    ..Reaction::default()
+                };
+            }
+            return Reaction::default();
+        }
+        let mut changed = false;
+        if !self.exit_prefix.held().is_empty() {
+            for &key in std::mem::take(&mut self.exit_prefix).held() {
+                changed |= self.guest_key(key, true, false).held_changed;
+            }
+        }
+        let mut reaction = self.guest_key(usage, down, repeat);
+        reaction.held_changed |= changed;
+        reaction
+    }
+
+    pub(crate) fn set_exit_shortcut(&mut self, shortcut: Arc<ReleaseShortcut>) {
+        self.exit_prefix = KeyState::default();
+        self.exit_shortcut = Some(shortcut);
+    }
+
+    fn guest_key(&mut self, usage: u16, down: bool, repeat: bool) -> Reaction {
         if !down {
             if let Some(event) = self.guest.keys.key_up(usage) {
                 self.guest.out.push(ToHost::Key(event));
@@ -797,6 +848,7 @@ impl Input {
     /// grab go with the keyboard.
     pub(crate) fn focus_lost(&mut self) -> Reaction {
         self.focused = false;
+        self.exit_prefix = KeyState::default();
         self.guest.let_go();
         Reaction {
             held_changed: self.holds_keyboard(),
@@ -820,6 +872,7 @@ impl Input {
         if !self.focused {
             return;
         }
+        self.exit_prefix = KeyState::default();
         self.guest.lift();
     }
 
@@ -829,6 +882,7 @@ impl Input {
     /// window only once the loop ends, and then send nothing, as the keys are no longer held.
     #[cfg(any(target_os = "windows", test))]
     pub(crate) fn modal_loop_started(&mut self) {
+        self.exit_prefix = KeyState::default();
         self.guest.lift();
     }
 
@@ -849,6 +903,7 @@ impl Input {
     /// the edge let the pointer go where it was held; the rest of a hide the pointer drove the
     /// guest's mouse in is the tablet's ([`crate::game::Game::released`]).
     pub(crate) fn release(&mut self) -> Reaction {
+        self.exit_prefix = KeyState::default();
         self.guest.release();
         Reaction {
             held_changed: self.grab.release(),
@@ -859,6 +914,7 @@ impl Input {
     /// The window is closing: every key and button held is lifted.
     pub(crate) fn closing(&mut self) {
         self.end_swipe(None);
+        self.exit_prefix = KeyState::default();
         self.guest.let_go();
     }
 
@@ -905,6 +961,34 @@ mod tests {
             guest: Some((200, 100)),
             cursor: None,
         }
+    }
+
+    #[test]
+    fn exit_hotkey_consumes_the_whole_chord_and_preserves_other_keys() {
+        let mut input = focused();
+        input.set_exit_shortcut(Arc::new(ReleaseShortcut::parse("Ctrl+Shift+F12").unwrap()));
+        for key in [0xe0, 0xe1] {
+            assert!(!input.key(key, true, false).exit_hotkey);
+        }
+        assert!(input.key(0x45, true, false).exit_hotkey);
+        assert!(!input.key(0x45, true, true).exit_hotkey);
+        for key in [0x45, 0xe1, 0xe0] {
+            input.key(key, false, false);
+        }
+        assert!(input.take().is_empty());
+        input.key(0xe0, true, false);
+        input.key(0x04, true, false);
+        input.key(0x04, false, false);
+        input.key(0xe0, false, false);
+        assert_eq!(
+            input.take(),
+            vec![
+                ToHost::Key(KeyEvent::down(0xe0)),
+                ToHost::Key(KeyEvent::down(0x04)),
+                ToHost::Key(KeyEvent::up(0x04)),
+                ToHost::Key(KeyEvent::up(0xe0)),
+            ]
+        );
     }
 
     /// The person's own shortcut releases the grab as the chord does, its last key kept from the

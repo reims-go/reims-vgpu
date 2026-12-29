@@ -145,11 +145,11 @@
 //! **Routed doorbells.** Where the guest's driver took `RGFX_FEATURE_DOORBELL_ASKS`, it rings a
 //! queue's doorbell for a buffer that asks for its `CB_SUBMITTED` with the ring's id and
 //! `RGFX_DOORBELL_ASKS`, and for anything else with the id alone, and only the asking write is
-//! offered to the host. Each queue then has a bell, an eventfd its service thread sleeps on
+//! offered to the host. Each queue then has a bell (an eventfd or Win32 event) its thread waits on
 //! beside its wake, and the host is asked to route the ring's plain doorbell into it
 //! ([`Host::route_doorbell`]; QEMU: a KVM `ioeventfd` matching the ring's id), so a plain
-//! doorbell wakes the queue's thread with no exit of the vCPU to the host's process and nothing
-//! of the device's run on it. The asking write matches no route and comes through
+//! doorbell wakes the queue's thread directly. KVM can signal it without exiting to userspace.
+//! The asking write matches no route and comes through
 //! [`Device::mmio_write_taking`] as every doorbell did. The writes a wake coalesces cost nothing:
 //! a woken thread takes every message the guest published. At most [`MAX_DOORBELL_ROUTES`]
 //! queues are routed at once; a queue past them, a route the host refuses, and every write
@@ -803,10 +803,10 @@ pub trait Host: Send + Sync + 'static {
         let _ = completion;
     }
 
-    /// Routes a command queue's plain doorbell into `bell`, a file its service thread sleeps on
-    /// (an eventfd): from then on the host takes a write of `ring_id` (the queue's submission
-    /// ring's region offset) at `at` where no thread of its runs the write, and makes `bell`
-    /// readable, which wakes the thread as the write through [`Device::mmio_write_taking`] or
+    /// Routes a command queue's plain doorbell into `bell`, an eventfd or Win32 event its
+    /// service thread waits on. The host takes a write of `ring_id` (the queue's submission
+    /// ring's region offset) at `at` and signals `bell`, which wakes the thread as the write
+    /// through [`Device::mmio_write_taking`] or
     /// [`Device::doorbell_write`] would (QEMU: a KVM `ioeventfd` that matches the value at the
     /// address). `at` is `DOORBELL` ([`DoorbellAt::Register`]), or, for a queue whose context has a
     /// doorbell page ([`RGFX_FEATURE_DOORBELL_PAGES`]), that page's first byte in BAR 4
@@ -2148,8 +2148,8 @@ pub(crate) struct QueueShared {
     /// The service thread's own wake.
     wake: Wake,
     /// Its bell, which the service thread sleeps on beside `wake`, where the guest's driver took
-    /// [`RGFX_FEATURE_DOORBELL_ASKS`] and the host has eventfds ([`wake::bell`]): the file the
-    /// host makes readable for the ring's plain doorbell where it routes it.
+    /// [`RGFX_FEATURE_DOORBELL_ASKS`] and the host can signal the ring's plain doorbell
+    /// through an eventfd or a Win32 event ([`wake::bell`]).
     bell: Option<Doorbell>,
     /// The route of its plain doorbell the host took ([`Host::route_doorbell`]), 0 where none:
     /// the queue's end takes it and drops it ([`Shared::unroute`]).

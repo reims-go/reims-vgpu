@@ -86,6 +86,24 @@ mod input;
 pub mod keymap;
 pub mod keys;
 mod native;
+#[cfg(any(windows, target_os = "linux"))]
+pub use native::{ExitShortcut, NativeDisplay};
+
+/// An SDL window event. Native handles are borrowed for the life of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeEvent {
+    /// Window kind (1 HWND, 2 Wayland surface, 3 XID) and native handle.
+    Created(u32, usize),
+    /// SDL confirmed a transition to or from desktop fullscreen.
+    Fullscreen(bool),
+    /// First successful presentation since device reset, in drawable pixels.
+    FirstFrame(u32, u32),
+    /// The configured host shortcut was consumed.
+    ExitHotkey,
+}
+
+/// Called on the registering, SDL or render thread. Must not reenter the device.
+pub type NativeHook = std::sync::Arc<dyn Fn(u32, NativeEvent) + Send + Sync>;
 mod pace;
 mod present;
 pub mod screens;

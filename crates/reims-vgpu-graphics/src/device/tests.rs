@@ -5224,7 +5224,7 @@ fn a_guest_without_doorbell_asks_is_answered_at_any_doorbell_and_not_routed() {
 /// Waits, [`PATIENCE`] polls at most, for queue `obj_id`'s service thread to have asked for its
 /// doorbell's route and had the host's answer, taken or not: the route is its thread's, after
 /// the create's answer.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn wait_route_asked(rig: &Rig, obj_id: u64) {
     assert!(
         eventually(|| (rig.device.shared.queues.lock().by_obj.get(&obj_id))
@@ -5242,6 +5242,26 @@ fn ring_bell(fd: &wake::Doorbell, count: u64) {
     // SAFETY: 8 bytes from a local to an eventfd the test holds a copy of.
     let wrote = unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
     assert_eq!(wrote, 8, "the bell took the write");
+}
+
+/// Several writes may coalesce into one manual-reset signal.
+#[cfg(windows)]
+fn ring_bell(event: &wake::Doorbell, count: u64) {
+    use windows_sys::Win32::System::Threading::SetEvent;
+    for _ in 0..count {
+        // SAFETY: the host owns a duplicate of the queue's manual-reset event.
+        assert_ne!(unsafe { SetEvent(wake::raw(event)) }, 0);
+    }
+}
+
+#[cfg(windows)]
+fn bell_holds(event: &wake::Doorbell) -> bool {
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    // SAFETY: live manual-reset event, polled without consuming the signal.
+    let status = unsafe { WaitForSingleObject(wake::raw(event), 0) };
+    assert!(matches!(status, WAIT_OBJECT_0 | WAIT_TIMEOUT));
+    status == WAIT_OBJECT_0
 }
 
 /// Whether the bell `fd` holds a count: false once the thread that sleeps on it took it.
@@ -5262,7 +5282,7 @@ fn bell_holds(fd: &wake::Doorbell) -> bool {
 /// wakes the queue's thread with nothing run on the writing thread. Writes that coalesce into one
 /// wake lose nothing: the thread takes every buffer published, in order, takes the bell's whole
 /// count and sleeps again. The queue's destroy drops the route.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_routed_doorbell_wakes_its_queue_which_takes_every_buffer_published() {
     const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
@@ -5320,7 +5340,7 @@ fn a_routed_doorbell_wakes_its_queue_which_takes_every_buffer_published() {
 /// A queue made while the device routes `MAX_DOORBELL_ROUTES` queues' doorbells, and one whose
 /// route the host refuses, keeps its doorbell on the device's write, which wakes its thread as
 /// before; the route count is back where it was. One made below the bound is routed again.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_queue_past_the_routes_or_refused_keeps_its_doorbell_on_the_write() {
     const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
@@ -5359,7 +5379,7 @@ fn a_queue_past_the_routes_or_refused_keeps_its_doorbell_on_the_write() {
 }
 
 /// A reset ends every queue and drops each one's route, on the thread that resets.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_reset_drops_the_queues_routes() {
     const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
@@ -5381,7 +5401,7 @@ fn a_reset_drops_the_queues_routes() {
 /// "Routed doorbells"). The route the queue took meanwhile goes once the lock is let go, the
 /// reset having ended its queue. A deadlock ends the test process after 20 s rather than hanging
 /// it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn the_host_s_lock_held_around_its_calls_while_a_route_waits_for_it_holds_up_nothing() {
     const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
@@ -5450,7 +5470,7 @@ fn the_host_s_lock_held_around_its_calls_while_a_route_waits_for_it_holds_up_not
 /// queue's own thread; the test thread is the lock's owner, as the BQL's holder is. A watchdog
 /// ends the test process where the calls under the lock have not returned within 20 s: a
 /// deadlock. The lock, the create's seqno, and the watchdog's word to stop.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn routing_under_the_host_s_lock<'a>(
     taking: &'a Arc<Taking>,
     rig: &mut Rig,
@@ -5485,7 +5505,7 @@ fn routing_under_the_host_s_lock<'a>(
 /// inside `route_doorbell`, not on the lane that made it: the create is answered while the route
 /// waits, and so is another context's control message. The route is taken once the host lets its
 /// lock go.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_queue_s_create_is_answered_while_its_route_waits_for_the_host_s_lock() {
     const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
@@ -5528,7 +5548,7 @@ fn a_queue_s_create_is_answered_while_its_route_waits_for_the_host_s_lock() {
 /// answer to its route are counted, and the host is told them with the answer
 /// ([`Host::queue_routed`]): a walk reads from them how long each queue ran unrouted. A write that
 /// asks, which no route takes, is not counted.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_queue_s_doorbells_before_its_route_are_told_to_the_host_with_the_route() {
     const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
@@ -5574,7 +5594,7 @@ fn a_queue_s_doorbells_before_its_route_are_told_to_the_host_with_the_route() {
 /// for that route, and the route goes before the lane's job ends, so before the context's next
 /// message, which may make a queue over the same ring: that queue gets every write of its own.
 /// The lane waits for the host's lock through the queue's route alone.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_queue_destroyed_while_its_route_waits_loses_the_route_within_the_destroy() {
     const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
@@ -5620,7 +5640,7 @@ fn a_queue_destroyed_while_its_route_waits_loses_the_route_within_the_destroy() 
 /// route lands once the lock goes, with the guest's queue made again over the same ring: until
 /// the queue's thread drops it, a doorbell of the ring (KVM's write) reaches the ended queue's
 /// bell, and none is lost: the drop wakes the ring's new queue, which takes the buffer.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_route_that_lands_after_a_reset_loses_no_doorbell_of_the_ring_s_new_queue() {
     const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
@@ -5703,7 +5723,7 @@ fn a_route_that_lands_after_a_reset_loses_no_doorbell_of_the_ring_s_new_queue() 
 /// queue's thread waits for that lock inside `route_doorbell` waits for no lane: the create was
 /// answered, and the quiesce stops the device. Once the host lets its lock go the route is
 /// taken, and the queue's thread sleeps with the device quiesced.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_quiesce_while_a_queue_s_route_waits_for_the_host_s_lock_stops_the_device() {
     const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
@@ -5735,7 +5755,7 @@ fn a_quiesce_while_a_queue_s_route_waits_for_the_host_s_lock_stops_the_device() 
 /// A reset that comes while a queue's thread waits for the host's lock inside `route_doorbell`
 /// waits for no lane, and neither does a quiesce the host calls under that lock after it: the
 /// device stops. Once the host lets its lock go the ended queue's route lands and goes.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_quiesce_after_a_reset_while_a_queue_s_route_waits_stops_the_device() {
     const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;

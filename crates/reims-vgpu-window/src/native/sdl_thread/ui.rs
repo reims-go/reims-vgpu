@@ -1767,6 +1767,11 @@ pub(in crate::native) mod tests {
                 ..crate::WindowConfig::default()
             };
             let window = Window::new(config, 0, title(0));
+            let native = Arc::new(crate::NativeDisplay::default());
+            native.bind(&window);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let record = Arc::clone(&events);
+            native.observe(0, Some(Arc::new(move |_, event| record.lock().push(event))));
             let opening = Arc::clone(&window);
             let sdl_id = on_ui(move || {
                 // Made with no Vulkan surface: nothing is drawn.
@@ -1843,6 +1848,33 @@ pub(in crate::native) mod tests {
                 *sent.lock(),
                 [(0xE0, true), (0xE2, true), (0xE2, false), (0xE0, false)]
             );
+            // Exercise the programmatic path on the same SDL shell and keyboard queue.
+            events.lock().clear();
+            assert!(native.fullscreen(true));
+            until("SDL confirmed fullscreen", || {
+                events
+                    .lock()
+                    .contains(&crate::NativeEvent::Fullscreen(true))
+            });
+            assert_eq!(look(), (true, pixels));
+            assert!(native.fullscreen(false));
+            until("SDL confirmed windowed mode", || {
+                events
+                    .lock()
+                    .contains(&crate::NativeEvent::Fullscreen(false))
+            });
+            assert_eq!(look(), (false, titled));
+            native.set_shortcut(crate::ExitShortcut::parse("Ctrl+F12").unwrap());
+            press(&[
+                (CTRL, true),
+                (SDL_SCANCODE_F12, true),
+                (SDL_SCANCODE_F12, false),
+                (CTRL, false),
+            ]);
+            until("the host got the exit chord", || {
+                events.lock().contains(&crate::NativeEvent::ExitHotkey)
+            });
+            assert_eq!(sent.lock().len(), 4, "no exit chord keys reached the guest");
             // SAFETY: the C library's exit, which never returns.
             unsafe { exit(0) }
         }

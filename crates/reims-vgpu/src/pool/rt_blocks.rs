@@ -43,7 +43,6 @@ use reims_vgpu_vulkan::core::platform::values::NilCause;
 use reims_vgpu_vulkan::core::trace;
 use reims_vgpu_vulkan::rt_platform::{RtDevice, RtObj};
 
-use super::replay_identity::no_replay;
 use super::{
     BlockCapture, BlockError, BlockId, BlockInfo, BlockSource, MemoryClass, ReplayIdentity,
 };
@@ -128,6 +127,39 @@ fn not_again(error: &rt::Error) -> BlockError {
     }
 }
 
+/// Report the first blocker without overriding the runtime's feature decision.
+fn replay_support_reason(linux: bool, driver_bug: bool, enabled: bool) -> Option<&'static str> {
+    if !linux {
+        Some("persistent suspend is disabled by host OS policy; use a Linux host")
+    } else if driver_bug {
+        Some("DriverBug::CaptureReplay: unsafe GPU address replay; use an unaffected driver or GPU")
+    } else if !enabled {
+        Some("Vulkan bufferDeviceAddressCaptureReplay unavailable; use a supporting GPU and driver")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn replay_support_reasons_distinguish_policy_driver_and_feature() {
+    assert!(
+        replay_support_reason(false, true, false)
+            .unwrap()
+            .contains("Linux")
+    );
+    assert!(
+        replay_support_reason(true, true, false)
+            .unwrap()
+            .contains("DriverBug::CaptureReplay")
+    );
+    assert!(
+        replay_support_reason(true, false, false)
+            .unwrap()
+            .contains("bufferDeviceAddressCaptureReplay")
+    );
+    assert_eq!(replay_support_reason(true, false, true), None);
+}
+
 impl BlockSource for RtBlocks {
     /// rt's block of `class` at least `len` long, known from now. Err: [`BlockError::Length`] past
     /// the device's largest block (rt's `Limit::BlockLen`); [`BlockError::OutOfMemory`] for rt's
@@ -166,8 +198,12 @@ impl BlockSource for RtBlocks {
     /// is suspended.
     fn replay_identity(&self) -> Result<ReplayIdentity, String> {
         let (rt, facts) = (self.device.rt(), self.device.facts());
-        if !rt.buffer_device_address_capture_replay() || !cfg!(target_os = "linux") {
-            return Err(no_replay(&facts.name));
+        if let Some(reason) = replay_support_reason(
+            cfg!(target_os = "linux"),
+            self.device.replay_driver_bug(),
+            rt.buffer_device_address_capture_replay(),
+        ) {
+            return Err(format!("{}: {reason}", facts.name));
         }
         let build = reims_vgpu_vulkan::stamp::commit();
         let mut bytes = rt.replay_identity();

@@ -17,6 +17,14 @@ The sections up to "On Linux" are the macOS window's, AppKit's. "On Linux"
 is the window on Linux, SDL3's on Wayland or X11, entry by entry against
 them; its `manual` checks are on a Linux host's guest boot.
 
+## Native controls on Windows and Linux
+
+- A host can request desktop fullscreen and observe the SDL transition, the native
+  window and the first frame per display after reset.
+  `test: native::sdl_thread::controls::native_hooks_replay_open_and_rearm_only_after_reset`
+- A host can reserve a keyboard chord to exit without sending it to the guest.
+  `test: native::sdl_thread::input::exit_hotkey_consumes_the_whole_chord_and_preserves_other_keys`
+
 ## Switches
 
 | variable | effect |

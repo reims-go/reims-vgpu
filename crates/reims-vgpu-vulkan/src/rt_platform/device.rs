@@ -895,7 +895,9 @@ pub struct RtDevice {
     /// The merges its command buffers owe the guest's pages (`super::owed_merges`).
     owed_merges: Arc<OwedMerges>,
     /// Its heaps' budgets looked at while it lives (`super::heaps`).
-    _heaps: Option<super::heaps::Watch>,
+    heaps: Option<super::heaps::Watch>,
+    /// The runtime floor excludes replay on this driver even if the feature is advertised.
+    replay_driver_bug: bool,
 }
 
 /// Where a device's GPU lies on the host, as Vulkan answers it, which the host's video opens its
@@ -918,6 +920,11 @@ impl RtDevice {
     /// The merges its command buffers owe the guest's pages (`super::owed_merges`).
     pub(super) fn owed_merges(&self) -> &Arc<OwedMerges> {
         &self.owed_merges
+    }
+
+    /// Whether the runtime blocked capture/replay for this driver.
+    pub fn replay_driver_bug(&self) -> bool {
+        self.replay_driver_bug
     }
 
     /// rt's device.
@@ -1419,7 +1426,10 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
         guessed: Guessed::default(),
         memory_limit,
         owed_merges: Arc::default(),
-        _heaps: heaps,
+        heaps,
+        replay_driver_bug: floor
+            .driver_bugs
+            .contains(&rt::floor::DriverBug::CaptureReplay),
     }))
 }
 
@@ -2369,6 +2379,14 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         // SAFETY: the instance and physical device are rt's, read only, while the device lives.
         let budget = unsafe { identity::device_local_budget_of(raw.instance, raw.physical_device) };
         within_limit(budget, self.facts.shared_limit)
+    }
+
+    fn local_budget_usage(&self) -> Option<(u64, u64)> {
+        self.heaps.as_ref()?;
+        let raw = self.rt.raw();
+        // SAFETY: this device owns the instance. Its heap watch proves extension support.
+        let heaps = unsafe { identity::heap_budgets(raw.instance, raw.physical_device) };
+        Some(identity::local_budget_usage(heaps))
     }
 
     /// Every heap's size, as the Vulkan platform answers.

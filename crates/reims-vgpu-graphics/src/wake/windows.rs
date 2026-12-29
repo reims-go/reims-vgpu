@@ -71,8 +71,7 @@ fn with_high_res_timer<R>(timeout: std::time::Duration, f: impl FnOnce(Option<HA
 /// The host's doorbell as the device keeps it: a handle it owns a copy of.
 pub(crate) type Doorbell = OwnedHandle;
 /// The host's doorbell as the host hands it ([`crate::Device::set_doorbell`]) and as the device
-/// would hand a queue's bell to the host ([`crate::Host::route_doorbell`], which no Windows
-/// device calls: [`bell`] gives none): an event's handle.
+/// hands a queue's bell to the host ([`crate::Host::route_doorbell`]): an event's handle.
 pub type RawDoorbell = RawHandle;
 
 /// The device's own wake: a manual-reset event, not inherited by child processes.
@@ -89,14 +88,8 @@ pub(crate) struct Wake {
 impl Wake {
     /// A new event, or `None` where the host refuses one.
     pub(crate) fn new() -> Option<Wake> {
-        // SAFETY: no security attributes (not inherited) and no name; manual reset, not set.
-        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-        if event.is_null() {
-            return None;
-        }
         Some(Wake {
-            // SAFETY: `CreateEventW` made it, and nothing else owns it.
-            event: unsafe { OwnedHandle::from_raw_handle(event) },
+            event: bell()?,
             #[cfg(test)]
             sleeps: AtomicU64::new(0),
         })
@@ -205,10 +198,14 @@ impl Wake {
     }
 }
 
-/// A command queue's bell: none on Windows, where the host has no kernel `ioeventfd` to route a
-/// queue's doorbell into one, so the queues' doorbells run the device's write as on macOS.
+/// An unnamed, non-inheritable manual-reset event for a queue or a local wake.
 pub(crate) fn bell() -> Option<Doorbell> {
-    None
+    // SAFETY: no name or security attributes, initially clear.
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    (!event.is_null()).then(|| {
+        // SAFETY: CreateEventW returned a new handle owned only here.
+        unsafe { OwnedHandle::from_raw_handle(event) }
+    })
 }
 
 /// Resets `event` where it is set: takes the signal that woke the sleep. Whether it was set.
@@ -260,6 +257,27 @@ pub(crate) fn duplicate(handle: RawDoorbell) -> Option<Doorbell> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routed_bell_wakes_and_resets_through_a_duplicate() {
+        let wake = Wake::new().unwrap();
+        let event = bell().unwrap();
+        let host = duplicate(raw(&event)).unwrap();
+        std::thread::scope(|scope| {
+            let sleeper = scope.spawn(|| {
+                wake.sleep_for(Some(raw(&event)), Some(std::time::Duration::from_secs(5)))
+            });
+            assert!((0..2000).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                wake.parked(Some(raw(&event)))
+            }));
+            // SAFETY: host owns a duplicate of the event the sleeper waits on.
+            assert_ne!(unsafe { SetEvent(raw(&host)) }, 0);
+            let woke = sleeper.join().unwrap();
+            assert_eq!((woke.wake, woke.bells), (false, 1));
+            assert!(!take(raw(&host)));
+        });
+    }
 
     /// Sub-millisecond timed sleeps complete with no wake or doorbell signal.
     #[test]

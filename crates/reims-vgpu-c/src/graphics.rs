@@ -7,14 +7,13 @@
 //! `ioeventfd` it registers on `DOORBELL`, and raises MSI-X vector 0 when it asks. The guest's protocol is the wire header's
 //! (`reims_graphics_wire.h`); this API needs none of it.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{CString, c_char, c_void};
 use std::sync::Arc;
 
 use reims_vgpu::{
     DisplayFrame, GraphicsCallbacks, GraphicsConfig, GraphicsDevice, GraphicsRaiseFn, GuestArch,
     PoolAddFn, PoolConfig, PoolRemoveFn, RawDoorbell, Refused, ScanoutWrittenFn,
 };
-#[cfg(not(windows))]
 use reims_vgpu::{DoorbellAt, GraphicsRouteDoorbellFn};
 
 use crate::cursor::{
@@ -167,24 +166,24 @@ const _: () = {
 /// gets no interrupt.
 pub type RvgGraphicsRaiseFn = Option<unsafe extern "C-unwind" fn(ctx: *mut c_void, vector: u32)>;
 
-/// `route_doorbell(ctx, route, page, ring_id, bell)`: with `bell` 0 or more, route a command
-/// queue's plain doorbell into the file `bell`: from then on the host takes a write of exactly
-/// `ring_id` at the queue's doorbell with no call of the library's, and makes `bell` readable
+/// `route_doorbell(ctx, route, page, ring_id, bell)`: route a queue's plain doorbell
+/// into the borrowed `bell`: from then on the host takes a write of exactly
+/// `ring_id` at the queue's doorbell with no call of the library's, and signals `bell`
 /// (QEMU: memory_region_add_eventfd there, matching `ring_id`, which KVM's ioeventfd takes in the
 /// kernel). The doorbell is `page`'s, at `page * RVG_GRAPHICS_DOORBELL_PAGE_SIZE` in BAR 4, for a
 /// queue whose guest process has that doorbell page, which its process writes; else `page` is
-/// RVG_GRAPHICS_DOORBELL_REGISTER, and the doorbell RVG_GRAPHICS_REG_DOORBELL. `bell` is an eventfd
-/// the queue's thread sleeps on, which the host duplicates during the call; `route` names the
-/// route, a number the device gives no other. A route of a `ring_id` at the doorbell another route
-/// holds replaces that one. Return true where the host takes the route, during the call or after
+/// RVG_GRAPHICS_DOORBELL_REGISTER, and the doorbell RVG_GRAPHICS_REG_DOORBELL.
+/// The host duplicates the eventfd (Win32 manual-reset event on Windows) during the call;
+/// `route` identifies the route uniquely. A new route of the same `ring_id` at the same
+/// doorbell replaces the old one. Return true where the host takes the route, during the call or after
 /// it: until then a write comes through rvg_graphics_device_mmio_write_taking, or for a page
 /// through rvg_graphics_device_doorbell_write, as before. Return false to refuse it: the queue's
-/// writes all come through there. With `bell` -1, drop route `route` (of `ring_id` at `page`),
+/// writes all come through there. With `bell` -1 (NULL on Windows), drop route `route`,
 /// whose queue ended or whose page was bound to another context, before returning: no write reaches
 /// the host's copy once the call returns, as the ring may be a later queue's; the answer is not
 /// read. The device offers the reims-graphics wire's DOORBELL_ASKS only where the host gives this
-/// function, on Linux (a host on macOS or Windows has no kernel ioeventfd, and its guest's
-/// doorbells stay as they were; a device on Windows never calls it), and routes a queue only where
+/// function on Linux or Windows. On Windows check RVG_ABI_CAP_WIN32_ROUTE_DOORBELL_HANDLE
+/// before supplying it. A queue is routed only where
 /// the guest's driver took it, whose write for a command buffer the device may answer at its
 /// doorbell holds bit 0 beside the ring's id and so matches no route; at most
 /// RVG_GRAPHICS_DOORBELL_ROUTES at once; and it drops none at its end: the host drops those it
@@ -200,8 +199,8 @@ pub type RvgGraphicsRaiseFn = Option<unsafe extern "C-unwind" fn(ctx: *mut c_voi
 /// (QEMU's BQL): no function of this header the host calls under that lock waits for a thread
 /// inside it, but the release of the process's last device, rvg_graphics_device_quiesce and
 /// rvg_graphics_device_snapshot_save, each at most 5 s, the quiesce and the save then refused. With
-/// `bell` -1 also the host's own inside rvg_graphics_device_mmio_write_taking (a write of 0 to
-/// STATUS, or a DOORBELL_PAGE_BIND write that binds the page to another context) or
+/// `bell` -1 (NULL on Windows) also the host's inside rvg_graphics_device_mmio_write_taking
+/// (a write of 0 to STATUS, or a DOORBELL_PAGE_BIND write that binds the page to another context) or
 /// rvg_graphics_device_reset, where it must not wait for a lock the host holds around that call;
 /// and, to route the queues it makes again, the host's own inside
 /// rvg_graphics_device_snapshot_load. Several threads may call it at once. A queue's route is
@@ -209,6 +208,7 @@ pub type RvgGraphicsRaiseFn = Option<unsafe extern "C-unwind" fn(ctx: *mut c_voi
 /// it that a function of this header waits for, and it may call nothing of the library's. Without
 /// it every doorbell write comes through rvg_graphics_device_mmio_write_taking or
 /// rvg_graphics_device_doorbell_write.
+#[cfg(not(windows))]
 pub type RvgGraphicsRouteDoorbellFn = Option<
     unsafe extern "C-unwind" fn(
         ctx: *mut c_void,
@@ -216,6 +216,20 @@ pub type RvgGraphicsRouteDoorbellFn = Option<
         page: u32,
         ring_id: u32,
         bell: i32,
+    ) -> bool,
+>;
+
+/// Win32 route_doorbell: duplicate the borrowed manual-reset event during the call.
+/// SetEvent signals a matching write. NULL revokes the route. Return false to decline.
+/// Supply only if rvg_graphics_abi_caps advertises RVG_ABI_CAP_WIN32_ROUTE_DOORBELL_HANDLE.
+#[cfg(windows)]
+pub type RvgGraphicsRouteDoorbellFn = Option<
+    unsafe extern "C-unwind" fn(
+        ctx: *mut c_void,
+        route: u64,
+        page: u32,
+        ring_id: u32,
+        bell: *mut c_void,
     ) -> bool,
 >;
 
@@ -498,6 +512,7 @@ unsafe impl HostStruct for RvgGraphicsDeviceConfig {}
 /// The graphics device.
 pub struct RvgGraphicsDevice {
     device: GraphicsDevice<Plat>,
+    suspend_reason: Option<CString>,
 }
 
 /// The graphics device behind a handle, or the process's end for NULL.
@@ -641,21 +656,19 @@ unsafe fn create(
         });
         raise
     });
-    // A Windows device makes no bell to route a queue's doorbell into (the host has no kernel
-    // ioeventfd there; `reims-vgpu-graphics`'s `wake::bell`), so it calls no route function,
-    // and none is handed to it.
-    #[cfg(windows)]
-    let route_doorbell = None;
-    #[cfg(not(windows))]
     let route_doorbell = callbacks.route_doorbell.map(|f| {
         let route: GraphicsRouteDoorbellFn = Arc::new(move |route, at, ring_id, bell| {
             let page = match at {
                 DoorbellAt::Register => RVG_GRAPHICS_DOORBELL_REGISTER,
                 DoorbellAt::Page(page) => page,
             };
-            // SAFETY: the host's function over its ctx.
+            #[cfg(windows)]
+            let bell = bell.unwrap_or(std::ptr::null_mut());
+            #[cfg(not(windows))]
+            let bell = bell.unwrap_or(-1);
+            // SAFETY: the host's function over its ctx and a borrowed bell or revoke sentinel.
             ffi::host_call("route_doorbell", || unsafe {
-                f(t.get(), route, page, ring_id, bell.unwrap_or(-1))
+                f(t.get(), route, page, ring_id, bell)
             })
         });
         route
@@ -693,7 +706,13 @@ unsafe fn create(
     };
     match GraphicsDevice::with_platform(<Plat as reims_vgpu::ApiPlatform>::process(), config) {
         Ok(d) => {
-            let h = handle::new(RvgGraphicsDevice { device: d });
+            let suspend_reason = d.persistent_suspend_reason().map(|reason| {
+                CString::new(reason).unwrap_or_else(|_| c"invalid GPU replay diagnostic".to_owned())
+            });
+            let h = handle::new(RvgGraphicsDevice {
+                device: d,
+                suspend_reason,
+            });
             // SAFETY: checked non-NULL; the caller's contract.
             unsafe { device.write(h) };
             RVG_OK
@@ -1720,6 +1739,9 @@ pub unsafe extern "C" fn rvg_graphics_device_snapshot_load(
         }
     })
 }
+
+mod native;
+pub use native::*;
 
 #[cfg(test)]
 mod tests;

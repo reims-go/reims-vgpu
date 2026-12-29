@@ -116,17 +116,55 @@ pub(crate) unsafe fn device_local_budget_of(
         // SAFETY: the caller's.
         return unsafe { device_local_bytes_of(instance, physical) };
     }
+    // SAFETY: the caller's live device lists the extension.
+    unsafe { local_budget_usage(heap_budgets(instance, physical)) }.0
+}
+
+/// Each heap with its current process budget and usage, in bytes.
+///
+/// # Safety
+/// The live physical device belongs to the instance and lists VK_EXT_memory_budget.
+pub(crate) unsafe fn heap_budgets(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> impl Iterator<Item = (vk::MemoryHeap, (u64, u64))> {
     let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
     let mut memory = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-    // SAFETY: the caller's; the one structure chained is of an extension the device lists.
+    // SAFETY: the caller guarantees the extension and device lifetime.
     unsafe { instance.get_physical_device_memory_properties2(physical, &mut memory) };
     let properties = memory.memory_properties;
-    (properties.memory_heaps_as_slice().iter())
-        .zip(budget.heap_budget)
+    properties
+        .memory_heaps
+        .into_iter()
+        .take(properties.memory_heap_count as usize)
+        .zip(budget.heap_budget.into_iter().zip(budget.heap_usage))
+}
+
+/// Clamp each local budget separately. Actual usage may exceed it.
+pub(crate) fn local_budget_usage(
+    heaps: impl Iterator<Item = (vk::MemoryHeap, (u64, u64))>,
+) -> (u64, u64) {
+    heaps
         .filter(|(heap, _)| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-        .fold(0u64, |sum, (heap, budget)| {
-            sum.saturating_add(budget.min(heap.size))
+        .fold((0u64, 0u64), |(total, used), (heap, (budget, usage))| {
+            (
+                total.saturating_add(budget.min(heap.size)),
+                used.saturating_add(usage),
+            )
         })
+}
+
+#[test]
+fn local_budget_usage_clamps_each_budget_and_excludes_nonlocal_memory() {
+    let local = vk::MemoryHeap::default()
+        .size(10)
+        .flags(vk::MemoryHeapFlags::DEVICE_LOCAL);
+    let heaps = [
+        (local, (14, 12)),
+        (local, (5, 3)),
+        (vk::MemoryHeap::default().size(30), (30, 30)),
+    ];
+    assert_eq!(local_budget_usage(heaps.into_iter()), (15, 15));
 }
 
 /// The bytes of `memory`'s heaps, every one of them, summed (`GpuDevice::memory_heaps_total`),

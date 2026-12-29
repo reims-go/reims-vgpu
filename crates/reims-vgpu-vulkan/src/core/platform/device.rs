@@ -324,6 +324,11 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// size. The graphics lane's deferred surfaces take a quarter of it, read once at its device's
     /// start, and its surfaces' caches a share of it, read again while the device runs.
     fn own_memory_budget(&self) -> u64;
+
+    /// Live device-local budget and process usage in bytes, where reported by the driver.
+    fn local_budget_usage(&self) -> Option<(u64, u64)> {
+        None
+    }
     /// The bytes of the GPU's memory heaps, every one of them summed, as the platform answers: on
     /// the Vulkan platform their sizes, not their budgets, whatever memory lies under each. The
     /// graphics lane sizes the guest's Shared pool's range of guest physical addresses from it,

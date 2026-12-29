@@ -181,12 +181,21 @@ fn run(window: &Window) {
         }
         let cursor = window.drawn_cursor();
         let overlay = surface.overlay();
+        let first = window
+            .native
+            .get()
+            .and_then(|n| n.pending().map(|epoch| (n, epoch)));
         let again = draw(
             &mut presenting,
             &work.layout,
             cursor.as_ref(),
             overlay.as_ref(),
         );
+        if presenting.presented
+            && let Some((native, epoch)) = first
+        {
+            native.presented(window, epoch, work.layout.drawable);
+        }
         retry = again.map(|wait| (work.layout, wait));
         look = looked(&mut presenting, surface);
         if presenting.shown() {

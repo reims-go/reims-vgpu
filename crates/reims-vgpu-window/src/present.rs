@@ -233,6 +233,8 @@ pub trait VulkanTarget {
 /// (the module doc).
 #[derive(Default)]
 pub(crate) struct Presenting {
+    /// Whether this draw, as opposed to any earlier draw, presented an image.
+    pub(crate) presented: bool,
     /// The display whose window it presents, which the host is told of (`crate::told`).
     display: u64,
     /// The presenter, once made.
@@ -375,6 +377,7 @@ impl Presenting {
         cursor: Option<&DrawnCursor>,
         overlay: Option<&DrawnOverlay>,
     ) -> Option<Duration> {
+        self.presented = false;
         if self.ended {
             return None;
         }
@@ -392,7 +395,8 @@ impl Presenting {
             Drawn::Refused => Drawn::Retry,
             drawn => drawn,
         };
-        if drawn == Drawn::Presented && self.told.is_none() {
+        self.presented = drawn == Drawn::Presented;
+        if self.presented && self.told.is_none() {
             self.told = Some(Told::Shown);
             told::shown(self.display);
         }

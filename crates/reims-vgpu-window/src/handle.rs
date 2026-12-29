@@ -272,6 +272,9 @@ static NATIVE_POSTS: UiPosts = UiPosts {
 
 /// A display's window.
 pub struct Window {
+    /// Bound before the render thread or the SDL shell starts.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) native: std::sync::OnceLock<Arc<crate::NativeDisplay>>,
     /// The window's id among the process's, which the UI thread keeps its OS side by.
     id: u64,
     /// The display's port: which host screen the window opens on (`screens`).
@@ -344,6 +347,8 @@ impl Window {
         posts: &'static UiPosts,
     ) -> Arc<Window> {
         Arc::new(Window {
+            #[cfg(any(windows, target_os = "linux"))]
+            native: std::sync::OnceLock::new(),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             port,
             title,
@@ -609,6 +614,10 @@ impl Window {
     pub fn close(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(native) = self.native.get() {
+            native.closed(self.id);
         }
         let callbacks = self.callbacks.lock().take();
         let sink = self.sink.lock().take();

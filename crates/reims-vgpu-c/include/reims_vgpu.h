@@ -6,7 +6,8 @@
  * RvgStatus and, on RVG_OK only, writes the handle through its last argument. The caller owns
  * that handle and ends it with rvg_graphics_device_release; a release of NULL does nothing.
  * Every other function needs a live handle: NULL is RVG_ERR_INVALID_ARGUMENT from a function
- * that returns an RvgStatus, and ends the process from any other.
+ * that returns an RvgStatus. Native window controls return a negative code or NULL for
+ * a missing device. Other functions that require a handle end the process on NULL.
  *
  * Configs. Every config struct, callback table and struct the library hands out starts with
  * `struct_size`: the size of the struct as the writer was compiled. The host is built with this
@@ -191,6 +192,18 @@
 
 // The most bytes a refusal's reason takes with its NUL ([`rvg_graphics_device_quiesce`]'s `why`).
 #define RVG_WHY_LENGTH 1024
+
+// Win32 route callbacks borrow a HANDLE and receive NULL to revoke.
+#define RVG_ABI_CAP_WIN32_ROUTE_DOORBELL_HANDLE (1 << 0)
+
+// The device-local memory budget probe is available.
+#define RVG_ABI_CAP_VRAM_BUDGET (1 << 1)
+
+// The persistent suspend probe is available.
+#define RVG_ABI_CAP_PERSISTENT_SUSPEND_CAPS (1 << 2)
+
+// The SDL window hooks and controls are available.
+#define RVG_ABI_CAP_NATIVE_WINDOW_HOOKS (1 << 3)
 
 // A station's radio (RvgStationConfig): a made-up one, whose networks the host names
 // (rvg_station_command).
@@ -395,24 +408,25 @@ typedef void (*RvgCursorShowFn)(void *ctx, uint32_t display, uint8_t show);
 // Thread, and what it may call: as RvgCursorGlyphFn.
 typedef void (*RvgCursorMoveFn)(void *ctx, uint32_t display);
 
-// `route_doorbell(ctx, route, page, ring_id, bell)`: with `bell` 0 or more, route a command
-// queue's plain doorbell into the file `bell`: from then on the host takes a write of exactly
-// `ring_id` at the queue's doorbell with no call of the library's, and makes `bell` readable
+#if !defined(_WIN32)
+// `route_doorbell(ctx, route, page, ring_id, bell)`: route a queue's plain doorbell
+// into the borrowed `bell`: from then on the host takes a write of exactly
+// `ring_id` at the queue's doorbell with no call of the library's, and signals `bell`
 // (QEMU: memory_region_add_eventfd there, matching `ring_id`, which KVM's ioeventfd takes in the
 // kernel). The doorbell is `page`'s, at `page * RVG_GRAPHICS_DOORBELL_PAGE_SIZE` in BAR 4, for a
 // queue whose guest process has that doorbell page, which its process writes; else `page` is
-// RVG_GRAPHICS_DOORBELL_REGISTER, and the doorbell RVG_GRAPHICS_REG_DOORBELL. `bell` is an eventfd
-// the queue's thread sleeps on, which the host duplicates during the call; `route` names the
-// route, a number the device gives no other. A route of a `ring_id` at the doorbell another route
-// holds replaces that one. Return true where the host takes the route, during the call or after
+// RVG_GRAPHICS_DOORBELL_REGISTER, and the doorbell RVG_GRAPHICS_REG_DOORBELL.
+// The host duplicates the eventfd (Win32 manual-reset event on Windows) during the call;
+// `route` identifies the route uniquely. A new route of the same `ring_id` at the same
+// doorbell replaces the old one. Return true where the host takes the route, during the call or after
 // it: until then a write comes through rvg_graphics_device_mmio_write_taking, or for a page
 // through rvg_graphics_device_doorbell_write, as before. Return false to refuse it: the queue's
-// writes all come through there. With `bell` -1, drop route `route` (of `ring_id` at `page`),
+// writes all come through there. With `bell` -1 (NULL on Windows), drop route `route`,
 // whose queue ended or whose page was bound to another context, before returning: no write reaches
 // the host's copy once the call returns, as the ring may be a later queue's; the answer is not
 // read. The device offers the reims-graphics wire's DOORBELL_ASKS only where the host gives this
-// function, on Linux (a host on macOS or Windows has no kernel ioeventfd, and its guest's
-// doorbells stay as they were; a device on Windows never calls it), and routes a queue only where
+// function on Linux or Windows. On Windows check RVG_ABI_CAP_WIN32_ROUTE_DOORBELL_HANDLE
+// before supplying it. A queue is routed only where
 // the guest's driver took it, whose write for a command buffer the device may answer at its
 // doorbell holds bit 0 beside the ring's id and so matches no route; at most
 // RVG_GRAPHICS_DOORBELL_ROUTES at once; and it drops none at its end: the host drops those it
@@ -428,8 +442,8 @@ typedef void (*RvgCursorMoveFn)(void *ctx, uint32_t display);
 // (QEMU's BQL): no function of this header the host calls under that lock waits for a thread
 // inside it, but the release of the process's last device, rvg_graphics_device_quiesce and
 // rvg_graphics_device_snapshot_save, each at most 5 s, the quiesce and the save then refused. With
-// `bell` -1 also the host's own inside rvg_graphics_device_mmio_write_taking (a write of 0 to
-// STATUS, or a DOORBELL_PAGE_BIND write that binds the page to another context) or
+// `bell` -1 (NULL on Windows) also the host's inside rvg_graphics_device_mmio_write_taking
+// (a write of 0 to STATUS, or a DOORBELL_PAGE_BIND write that binds the page to another context) or
 // rvg_graphics_device_reset, where it must not wait for a lock the host holds around that call;
 // and, to route the queues it makes again, the host's own inside
 // rvg_graphics_device_snapshot_load. Several threads may call it at once. A queue's route is
@@ -442,6 +456,18 @@ typedef bool (*RvgGraphicsRouteDoorbellFn)(void *ctx,
                                            uint32_t page,
                                            uint32_t ring_id,
                                            int32_t bell);
+#endif
+
+#if defined(_WIN32)
+// Win32 route_doorbell: duplicate the borrowed manual-reset event during the call.
+// SetEvent signals a matching write. NULL revokes the route. Return false to decline.
+// Supply only if rvg_graphics_abi_caps advertises RVG_ABI_CAP_WIN32_ROUTE_DOORBELL_HANDLE.
+typedef bool (*RvgGraphicsRouteDoorbellFn)(void *ctx,
+                                           uint64_t route,
+                                           uint32_t page,
+                                           uint32_t ring_id,
+                                           void *bell);
+#endif
 
 // `pool_add(ctx, physical_address, host_address, length)`: map `length` bytes of host memory
 // from `host_address` into the guest at `physical_address`, a piece of the guest's Shared pool
@@ -882,6 +908,50 @@ typedef bool (*RvgSnapshotWriteFn)(void *ctx, const uint8_t *data, size_t length
 // called. It must return on the thread's own stack before anything else runs on the thread (in
 // QEMU, a coroutine that calls the load must not yield in it).
 typedef bool (*RvgSnapshotReadFn)(void *ctx, uint8_t *data, size_t length);
+
+// Initialize struct_size to sizeof(RvgPersistentSuspendCaps).
+typedef struct {
+  // Size of this structure in bytes.
+  uint32_t struct_size;
+  // One when the runtime can restore the GPU memory of a suspended VM.
+  uint8_t persistent_suspend_supported;
+  // Reserved, zero.
+  uint8_t _pad[3];
+  // NULL if supported, otherwise a UTF-8 diagnostic borrowed until device release.
+  const char *persistent_suspend_reason;
+} RvgPersistentSuspendCaps;
+
+// Initialize struct_size to sizeof(RvgVramBudget). Both counts are zero if unsupported.
+typedef struct {
+  // Size of this structure in bytes.
+  uint32_t struct_size;
+  // One when VK_EXT_memory_budget is available.
+  uint8_t supported;
+  // Reserved, zero.
+  uint8_t _pad[3];
+  // Sum of device-local budgets, each limited to its heap size.
+  uint64_t device_local_budget_bytes;
+  // Current process usage on these heaps, which may exceed budget.
+  uint64_t device_local_usage_bytes;
+} RvgVramBudget;
+
+// All functions are optional. Calls can overlap across displays. They run on the SDL
+// thread, render thread or registering thread and must return promptly without reentering
+// the device. Keep ctx and functions live until replacement, removal or device release.
+typedef struct {
+  // Size of this structure in bytes.
+  uint32_t struct_size;
+  // Passed to every callback.
+  void *ctx;
+  // The native window is ready. The handle is borrowed until unplug or close.
+  void (*window_created)(void *ctx, uint32_t display, uint32_t kind, void *handle);
+  // SDL confirmed a fullscreen transition.
+  void (*fullscreen_changed)(void *ctx, uint32_t display, uint8_t enabled);
+  // First successful presentation per display since reset, in drawable pixels.
+  void (*first_frame)(void *ctx, uint32_t display, uint32_t width, uint32_t height);
+  // The configured exit shortcut was consumed on this display.
+  void (*exit_hotkey)(void *ctx, uint32_t display);
+} RvgNativeWindowHooks;
 
 // `wake(ctx)`: events for the guest wait, and none did before, or a network the guest left is due
 // to end; the host calls rvg_station_next_event until it gives none, once the VM runs. On any
@@ -1585,6 +1655,54 @@ RvgStatus rvg_graphics_device_snapshot_load(RvgGraphicsDevice *device,
                                             void *ctx,
                                             char *why,
                                             size_t why_length);
+
+// ABI features, independent of a particular GPU's support.
+uint64_t rvg_graphics_abi_caps(void);
+
+// Persistent GPU replay support. A positive probe does not replace snapshot_check.
+//
+// # Safety
+// device is NULL or live. out is NULL or writable with its leading size initialized.
+RvgStatus rvg_graphics_device_persistent_suspend_caps(const RvgGraphicsDevice *device,
+                                                      RvgPersistentSuspendCaps *out);
+
+// Current device-local Vulkan budget and process usage.
+//
+// # Safety
+// device is NULL or live. out is NULL or writable with its leading size initialized.
+RvgStatus rvg_graphics_device_vram_budget(const RvgGraphicsDevice *device, RvgVramBudget *out);
+
+// Replace hooks, or remove with NULL. Serialize changes. Reports existing windows and
+// any first frame pending since reset during registration.
+//
+// # Safety
+// device is NULL or live. hooks is NULL or a readable table with its size initialized.
+RvgStatus rvg_graphics_device_set_native_hooks(RvgGraphicsDevice *device,
+                                               const RvgNativeWindowHooks *hooks);
+
+// Queue borderless desktop fullscreen on SDL's thread. Zero means queued, -1 invalid
+// argument and -2 unavailable. fullscreen_changed reports the actual transition.
+//
+// # Safety
+// device is NULL or live.
+int32_t rvg_graphics_device_set_fullscreen(RvgGraphicsDevice *device,
+                                           uint32_t display,
+                                           uint8_t fullscreen);
+
+// Configure the host exit chord on all displays. Zero on success, negative on refusal.
+//
+// # Safety
+// device is NULL or live. chord_utf8 is NULL or a NUL-terminated UTF-8 string.
+int32_t rvg_graphics_device_set_exit_hotkey(RvgGraphicsDevice *device, const char *chord_utf8);
+
+// Borrow a native window until unplug or close. Kind 1 HWND, 2 Wayland surface,
+// 3 X11 window. NULL and kind 0 when unavailable.
+//
+// # Safety
+// device is NULL or live. out_kind is NULL or writable.
+void *rvg_graphics_device_window_handle(const RvgGraphicsDevice *device,
+                                        uint32_t display,
+                                        uint32_t *out_kind);
 
 // A new station, whose Wi-Fi the guest has not turned on yet. Refusals: RVG_ERR_INVALID_ARGUMENT
 // (no config or out-pointer, no wake, a radio this host has none of), RVG_ERR_HOST_RESOURCES (no

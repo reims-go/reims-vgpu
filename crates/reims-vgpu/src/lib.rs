@@ -73,6 +73,6 @@ pub type DefaultPlatform = RtPlatform;
 pub use reims_vgpu_window::geometry::{SHAPE_STEP_MAX, Shape, ShapeRefused};
 pub use reims_vgpu_window::{
     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
-    MomentumPhase, PointerFn, ResumeFn, ScrollEvent, ScrollFn, ScrollPhase, WindowCallbacks,
-    WindowConfig,
+    MomentumPhase, NativeEvent, NativeHook, PointerFn, ResumeFn, ScrollEvent, ScrollFn,
+    ScrollPhase, WindowCallbacks, WindowConfig,
 };

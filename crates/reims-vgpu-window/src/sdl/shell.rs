@@ -255,6 +255,11 @@ pub(crate) fn keep(window: &Arc<Window>, borderless: bool, opened: Opened) {
         });
     });
     with_shell(window.id(), |shell| {
+        if let Some(native) = window.native.get()
+            && let Some(shortcut) = native.opened(window, os::native_handle(shell))
+        {
+            shell.input.set_exit_shortcut(shortcut.0);
+        }
         // Before the layout, which lets the render thread draw: once the window has drawn, the
         // display tells a resumed VM's guest the modes it offers (`Screen::settled`), and without
         // the screen's rates it would tell a list cut short, then the whole one.
@@ -484,6 +489,9 @@ impl Shell {
                 let entered = k == SDL_EVENT_WINDOW_ENTER_FULLSCREEN.0;
                 #[cfg(windows)]
                 os::full_screen_changed(self, entered);
+                if let Some(native) = self.window.native.get() {
+                    native.notify(&self.window, crate::NativeEvent::Fullscreen(entered));
+                }
                 self.fills = entered;
                 self.relayout();
                 self.tell_screen();

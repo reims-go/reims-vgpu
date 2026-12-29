@@ -12750,11 +12750,11 @@ fn a_memory_map_gives_the_surface_pages_feature_on_a_guest_sized_page() {
 }
 
 /// The device offers `DOORBELL_ASKS` only where it can route its queues' plain doorbells: on
-/// Linux, to a host that gives `route_doorbell`. On macOS (QEMU under HVF or TCG, which have no
+/// Linux or Windows, to a host that gives `route_doorbell`. On macOS (QEMU under HVF or TCG, which have no
 /// kernel `ioeventfd`), and to a host with no route function, the bit is not offered, so the
 /// guest rings every doorbell as before it and every write runs through the device's.
 #[test]
-fn doorbell_asks_is_offered_only_where_the_host_routes_doorbells_on_linux() {
+fn doorbell_asks_is_offered_only_where_the_host_routes_doorbells() {
     let offered = |route_doorbell: Option<GraphicsRouteDoorbellFn>| {
         let config = GraphicsConfig {
             callbacks: GraphicsCallbacks {
@@ -12774,8 +12774,8 @@ fn doorbell_asks_is_offered_only_where_the_host_routes_doorbells_on_linux() {
     let routes: GraphicsRouteDoorbellFn = Arc::new(|_, _, _, _| false);
     assert_eq!(
         offered(Some(routes)),
-        cfg!(target_os = "linux"),
-        "offered to a host that routes, on Linux alone"
+        cfg!(any(target_os = "linux", windows)),
+        "offered to a routing host on Linux or Windows"
     );
 }
 

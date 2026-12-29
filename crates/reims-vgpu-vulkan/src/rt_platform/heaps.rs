@@ -179,13 +179,8 @@ pub(super) unsafe fn watch(instance: &rt::Instance, physical: vk::PhysicalDevice
 ///
 /// `physical` is a live `instance`'s, and lists `VK_EXT_memory_budget`.
 unsafe fn heaps_of(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Vec<Heap> {
-    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-    let mut memory = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-    // SAFETY: the caller's; the one structure chained is of an extension the device lists.
-    unsafe { instance.get_physical_device_memory_properties2(physical, &mut memory) };
-    let memory = memory.memory_properties;
-    (memory.memory_heaps_as_slice().iter())
-        .zip(budget.heap_budget.into_iter().zip(budget.heap_usage))
+    // SAFETY: the caller guarantees a live device listing the extension.
+    unsafe { crate::gpu::identity::heap_budgets(instance, physical) }
         .map(|(heap, (budget, used))| Heap {
             size: heap.size,
             local: heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL),

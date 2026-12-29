@@ -265,7 +265,7 @@ pub use decode::{GraphicsVideo, GraphicsVideoSession, PlanePages, VideoDecode, V
 pub type GraphicsRaiseFn = Arc<dyn Fn(u32) + Send + Sync>;
 
 /// `(route, at, ring_id, bell)`: with `Some(bell)`, routes a command queue's plain doorbell, a
-/// write of `ring_id` at `at`, into the file `bell` (an eventfd the queue's thread sleeps on)
+/// write of `ring_id` at `at`, into `bell` (an eventfd or a Win32 event)
 /// where the host takes such a write with no thread of its running it (QEMU: a KVM
 /// `ioeventfd`), as route number `route`, and answers whether it took it; with `None`, drops
 /// route `route` (of `ring_id` at `at`), whose queue ended, and its answer is not read: once the
@@ -275,7 +275,7 @@ pub type GraphicsRaiseFn = Arc<dyn Fn(u32) + Send + Sync>;
 /// `bell` and may take the route after the call; until then, and where it refuses it, the writes
 /// come through [`GraphicsDevice::mmio_write_taking`], or for a page through
 /// [`GraphicsDevice::doorbell_write`]. The device offers `RGFX_FEATURE_DOORBELL_ASKS` only
-/// where the host gives this function, on Linux, and routes only where the guest's driver took
+/// where the host gives this function, on Linux or Windows, and routes only where the guest's driver took
 /// it, at most `reims_vgpu_graphics::device::MAX_DOORBELL_ROUTES` at once, and drops none at its
 /// end: those it holds then are the host's to drop. Called with no lock held that a function of
 /// the device's waits for: with `Some`, on the queue's own thread
@@ -311,12 +311,12 @@ pub type ScanoutWrittenFn = Arc<dyn Fn(u32, Option<(u64, u64)>) -> bool + Send +
 
 /// Whether the device offers `DOORBELL_ASKS`, on which it routes its queues' plain doorbells to
 /// the host ([`GraphicsCallbacks::route_doorbell`]): where the host gives the route function, on
-/// Linux, whose eventfds the queues' threads sleep on and KVM's `ioeventfd` writes. A host on
+/// Linux with eventfds or Windows with manual-reset events. A host on
 /// macOS (QEMU under HVF or TCG, with no `ioeventfd` of the kernel's), and one with no route
 /// function, is not offered it: its guest rings every doorbell as before the bit, every write
 /// runs through [`GraphicsDevice::mmio_write_taking`], and nothing changes for the guest.
 fn offers_doorbell_asks(callbacks: &GraphicsCallbacks) -> bool {
-    cfg!(target_os = "linux") && callbacks.route_doorbell.is_some()
+    cfg!(any(target_os = "linux", windows)) && callbacks.route_doorbell.is_some()
 }
 
 /// A graphics device's callbacks. `raise_interrupt` is called on the thread that posts the event
@@ -1922,6 +1922,62 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
         windows.get(display)?.as_ref()?.weak().upgrade()
     }
 
+    /// Register a device observer with current and future SDL windows.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn set_native_hooks(&self, hook: Option<crate::NativeHook>) {
+        for (display, slot) in self.plugs.slots.iter().enumerate() {
+            slot.shown.native.observe(display as u32, hook.clone());
+        }
+    }
+
+    /// A borrowed platform window, absent while headless, unopened or unplugged.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn window_handle(&self, display: u32) -> Option<(u32, usize)> {
+        self.plugs
+            .slots
+            .get(display as usize)?
+            .shown
+            .native
+            .handle()
+    }
+
+    /// Request SDL desktop fullscreen on a connected display.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn set_fullscreen(&self, display: u32, enabled: bool) -> bool {
+        self.plugs
+            .slots
+            .get(display as usize)
+            .is_some_and(|s| s.shown.native.fullscreen(enabled))
+    }
+
+    /// Validate once, before applying the shortcut to any display.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn set_exit_hotkey(&self, text: &str) -> bool {
+        let Some(chord) = reims_vgpu_window::ExitShortcut::parse(text) else {
+            return false;
+        };
+        if !self.plugs.configs.iter().any(Option::is_some) {
+            return false;
+        }
+        for slot in &self.plugs.slots {
+            slot.shown.native.set_shortcut(chord.clone());
+        }
+        true
+    }
+
+    /// Why GPU memory cannot be restored in another process. Snapshot readiness is separate.
+    pub fn persistent_suspend_reason(&self) -> Option<String> {
+        entry::run(|| match self.ending.upgrade() {
+            Some(control) => control.private_blocks.replay_support_reason(),
+            None => Some("graphics device unavailable".into()),
+        })
+    }
+
+    /// The live device-local budget and process usage, if the driver reports them.
+    pub fn vram_budget(&self) -> Option<(u64, u64)> {
+        entry::run(|| self.ending.upgrade()?.device.local_budget_usage())
+    }
+
     /// A 32-bit read of BAR 0 at `offset`.
     pub fn mmio_read(&self, offset: u64) -> u32 {
         entry::run(|| self.device.mmio_read(offset))
@@ -1934,8 +1990,25 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     pub fn mmio_write(&self, offset: u64, value: u32) {
         entry::run(|| {
             self.device.mmio_write(offset, value);
-            self.open_taken_windows(offset);
+            self.windows_after_write(offset, value);
         });
+    }
+
+    /// A STATUS reset rearms first-frame notifications just like a host reset.
+    fn windows_after_write(&self, offset: u64, value: u32) {
+        use reims_vgpu_graphics::wire::{RGFX_REG_STATUS, RGFX_STATUS_RESET};
+        if offset == u64::from(RGFX_REG_STATUS) && value == RGFX_STATUS_RESET {
+            self.reset_frames();
+        } else {
+            self.open_taken_windows(offset);
+        }
+    }
+
+    fn reset_frames(&self) {
+        #[cfg(any(windows, target_os = "linux"))]
+        for slot in &self.plugs.slots {
+            slot.shown.native.reset();
+        }
     }
 
     /// After a write to BAR 0 at `offset`: where it was `DRIVER_FEATURES_EXT` and the guest has
@@ -1996,7 +2069,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     pub fn mmio_write_taking(&self, offset: u64, value: u32) {
         entry::run(|| {
             self.device.mmio_write_taking(offset, value);
-            self.open_taken_windows(offset);
+            self.windows_after_write(offset, value);
         });
     }
 
@@ -2026,6 +2099,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     pub fn reset(&self) {
         entry::run(|| {
             self.device.reset();
+            self.reset_frames();
             if (self.ending.upgrade()).is_some_and(|control| control.device.is_lost()) {
                 reims_vgpu_vulkan::core::raise::death::fatal_with_detail(
                     reims_vgpu_vulkan::core::raise::death::DeathId::Platform {
@@ -7867,6 +7941,9 @@ fn rt_now() -> u64 {
 /// pixels a point), and whether the window draws black while the guest shows nothing.
 #[derive(Debug, Default)]
 pub(crate) struct Shown {
+    /// One set of hooks and one first frame per display, across hot-plugs.
+    #[cfg(any(windows, target_os = "linux"))]
+    native: Arc<reims_vgpu_window::NativeDisplay>,
     /// The guest's scanout; `None` shows black. Set by [`Self::set_scanout`].
     pub(crate) scanout: Mutex<Option<Scanout>>,
     /// The display's panel is off (`SET_DISPLAY_POWER`, the guest's display asleep): the window
@@ -8510,6 +8587,8 @@ impl WindowScreen {
             None => config.mode.unwrap_or((1920, 1080)),
         };
         let window = Window::new(config, port, reims_vgpu_window::handle::title(port));
+        #[cfg(any(windows, target_os = "linux"))]
+        shown.native.bind(&window);
         window.offered_mode(first.0, first.1);
         let shown = Arc::clone(shown);
         // The sink is attached before the host's screens are asked for: on Linux the first

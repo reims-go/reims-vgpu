@@ -589,7 +589,15 @@ impl PrivateBlocks {
     ///
     /// [`BlockSource::replay_identity`]: super::BlockSource::replay_identity
     pub(crate) fn replays(&self) -> bool {
-        (self.inner.source.as_ref()).is_some_and(|source| source.replay_identity().is_ok())
+        self.replay_support_reason().is_none()
+    }
+
+    /// The same decision as snapshot identity creation, without logging a failed save.
+    pub(crate) fn replay_support_reason(&self) -> Option<String> {
+        match self.inner.source.as_ref() {
+            Some(source) => source.replay_identity().err(),
+            None => Some("no GPU block source for persistent suspend".into()),
+        }
     }
 
     /// The blocks of its source's for the objects the guest picks no place for

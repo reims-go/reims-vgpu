@@ -10,6 +10,7 @@
 //! [`FrameSink`](crate::FrameSink)), the window's opening, changes and end, posted to the UI
 //! thread, and the host's screens as SDL lists them.
 
+pub(crate) mod controls;
 pub(super) mod dialog;
 mod input;
 mod keymap;

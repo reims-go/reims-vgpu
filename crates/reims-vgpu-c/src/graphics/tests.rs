@@ -1020,3 +1020,112 @@ fn a_stop_request_is_asked_only_of_a_guest_that_took_it() {
         rvg_graphics_device_release(device);
     }
 }
+
+#[test]
+fn native_caps_layout_and_bits_match_v1() {
+    assert_eq!(
+        rvg_graphics_abi_caps(),
+        if cfg!(windows) {
+            15
+        } else if cfg!(target_os = "linux") {
+            14
+        } else {
+            6
+        }
+    );
+    assert_eq!(size_of::<RvgGraphicsDeviceConfig>(), 96);
+    assert_eq!(size_of::<RvgGraphicsCallbacks>(), 80);
+    assert_eq!(size_of::<RvgWindowConfig>(), 24);
+    assert_eq!(size_of::<crate::window::RvgWindowCallbacks>(), 56);
+    assert_eq!(size_of::<RvgPersistentSuspendCaps>(), 16);
+    assert_eq!(size_of::<RvgVramBudget>(), 24);
+    assert_eq!(size_of::<RvgNativeWindowHooks>(), 48);
+}
+
+#[test]
+fn native_caps_validate_sizes_cache_reason_and_report_headless() {
+    use std::ptr::{null, null_mut};
+    let cb = callbacks();
+    let mut device = null_mut();
+    let mut suspend = RvgPersistentSuspendCaps::default();
+    let mut budget = RvgVramBudget::default();
+    let mut hooks = RvgNativeWindowHooks::default();
+    let bad = RVG_ERR_INVALID_ARGUMENT;
+    // SAFETY: a live config, optional handles and sized buffers held through release.
+    unsafe {
+        assert_eq!(
+            rvg_graphics_device_create(&config(&cb), &mut device),
+            RVG_OK
+        );
+        assert_eq!(
+            rvg_graphics_device_persistent_suspend_caps(device, null_mut()),
+            bad
+        );
+        assert_eq!(rvg_graphics_device_vram_budget(device, null_mut()), bad);
+        for delta in [-1i32, 1] {
+            suspend.struct_size = (16 + delta) as u32;
+            budget.struct_size = (24 + delta) as u32;
+            hooks.struct_size = (48 + delta) as u32;
+            assert_eq!(
+                rvg_graphics_device_persistent_suspend_caps(device, &mut suspend),
+                bad
+            );
+            assert_eq!(rvg_graphics_device_vram_budget(device, &mut budget), bad);
+            assert_eq!(rvg_graphics_device_set_native_hooks(device, &hooks), bad);
+        }
+        suspend.struct_size = 16;
+        budget.struct_size = 24;
+        hooks.struct_size = 48;
+        assert_eq!(
+            rvg_graphics_device_persistent_suspend_caps(null(), &mut suspend),
+            bad
+        );
+        assert_eq!(rvg_graphics_device_vram_budget(null(), &mut budget), bad);
+        assert_eq!(
+            rvg_graphics_device_set_native_hooks(null_mut(), &hooks),
+            bad
+        );
+        assert_eq!(
+            rvg_graphics_device_persistent_suspend_caps(device, &mut suspend),
+            RVG_OK
+        );
+        assert_eq!(suspend.persistent_suspend_supported, 0);
+        let reason = suspend.persistent_suspend_reason;
+        assert!(!reason.is_null());
+        assert!(
+            !std::ffi::CStr::from_ptr(reason)
+                .to_str()
+                .unwrap()
+                .is_empty()
+        );
+        rvg_graphics_device_reset(device);
+        assert_eq!(
+            rvg_graphics_device_persistent_suspend_caps(device, &mut suspend),
+            RVG_OK
+        );
+        assert_eq!(reason, suspend.persistent_suspend_reason);
+        budget.device_local_usage_bytes = 42;
+        assert_eq!(rvg_graphics_device_vram_budget(device, &mut budget), RVG_OK);
+        assert_eq!(
+            (
+                budget.supported,
+                budget.device_local_budget_bytes,
+                budget.device_local_usage_bytes
+            ),
+            (0, 0, 0)
+        );
+        if cfg!(any(windows, target_os = "linux")) {
+            assert_eq!(rvg_graphics_device_set_native_hooks(device, &hooks), RVG_OK);
+            assert_eq!(rvg_graphics_device_set_native_hooks(device, null()), RVG_OK);
+        }
+        let mut kind = 9;
+        assert!(rvg_graphics_device_window_handle(device, 0, &mut kind).is_null());
+        assert_eq!(kind, 0);
+        assert!(rvg_graphics_device_set_fullscreen(device, 0, 1) < 0);
+        assert!(rvg_graphics_device_set_fullscreen(device, 0, 2) < 0);
+        assert!(rvg_graphics_device_set_exit_hotkey(device, null()) < 0);
+        assert!(rvg_graphics_device_set_exit_hotkey(device, c"\xff".as_ptr()) < 0);
+        assert!(rvg_graphics_device_set_exit_hotkey(device, c"Ctrl+F12".as_ptr()) < 0);
+        rvg_graphics_device_release(device);
+    }
+}

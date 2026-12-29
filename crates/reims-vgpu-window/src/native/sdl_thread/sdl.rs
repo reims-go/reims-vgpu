@@ -913,6 +913,33 @@ pub(crate) fn cursor_changed(shell: &mut Shell) {
     apply_hold(shell);
 }
 
+/// Read SDL's window properties once on the UI thread, before the first draw.
+pub(crate) fn native_handle(shell: &Shell) -> Option<(u32, usize)> {
+    #[cfg(windows)]
+    {
+        // SAFETY: the shell owns a live SDL window on the UI thread.
+        let hwnd = unsafe { super::super::windows::handle_of(shell.sdl) };
+        (!hwnd.is_null()).then_some((1, hwnd.expose_provenance()))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: the window is live on its owning thread. Missing properties return zero.
+        unsafe {
+            let props = SDL_GetWindowProperties(shell.sdl);
+            let surface = SDL_GetPointerProperty(
+                props,
+                SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER,
+                std::ptr::null_mut(),
+            );
+            if !surface.is_null() {
+                return Some((2, surface.expose_provenance()));
+            }
+            let xid = SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+            (xid > 0).then_some((3, xid as usize))
+        }
+    }
+}
+
 /// The full-screen chord: asks SDL to take `shell`'s window out of full screen where SDL says the
 /// window system has it there, else into it (the module doc).
 fn toggle_full_screen(shell: &Shell) {
@@ -928,7 +955,12 @@ fn toggle_full_screen(shell: &Shell) {
             "out of full screen"
         }
     );
-    // SAFETY: as above.
+    set_full_screen(shell, to);
+}
+
+/// SDL desktop fullscreen. No display mode is selected.
+pub(crate) fn set_full_screen(shell: &Shell, to: bool) {
+    // SAFETY: a live SDL window, on its UI thread.
     if !unsafe { SDL_SetWindowFullscreen(shell.sdl, to) } {
         shell::refused(
             if to {
@@ -1026,6 +1058,11 @@ pub(crate) fn input_event(shell: &mut Shell, kind: u32, event: &SDL_Event) -> bo
             let reaction = keymap::usb_usage(key.scancode.0)
                 .map(|usage| shell.input.key(usage, key.down, key.repeat))
                 .unwrap_or_default();
+            if reaction.exit_hotkey
+                && let Some(native) = shell.window.native.get()
+            {
+                native.notify(&shell.window, crate::NativeEvent::ExitHotkey);
+            }
             if reaction.full_screen {
                 toggle_full_screen(shell);
             }
