@@ -148,6 +148,7 @@ use super::command::RtCommandBuffer;
 use super::device::RtDevice;
 use super::diag::Point;
 use super::fault::{CommittedBy, EncoderKind, EncoderNames, Flight};
+use super::frame_intervals::{self, FrameMark};
 use super::texture::{self, RtTexture};
 use super::unbuilt::{class, classed, rt_refused};
 use super::window_times;
@@ -1012,6 +1013,17 @@ impl RtSwapchain {
     /// commit), the image kept for the next draw, or where rt's device is lost, as it is before
     /// any frame ends with rt's error naming a lost device (the module doc, "A lost device").
     pub fn present(&mut self, frame: Frame, command_buffer: &RtCommandBuffer) -> Present {
+        self.present_marked(frame, command_buffer, None)
+    }
+
+    /// Presents `frame` and, when `mark` is `Some` and frame-interval tracking is active, records
+    /// the host submit-return timestamp right after `vkQueuePresentKHR` returns `Ok`.
+    pub fn present_marked(
+        &mut self,
+        frame: Frame,
+        command_buffer: &RtCommandBuffer,
+        mark: Option<FrameMark>,
+    ) -> Present {
         let raw = command_buffer.rt().clone();
         if matches!(
             raw.status(),
@@ -1086,12 +1098,17 @@ impl RtSwapchain {
         }
         let api = &self.swapchain_api;
         let counted = window_times::on();
+        let intervals_on = mark.is_some() && frame_intervals::on();
         let mailbox = self.mode == vk::PresentModeKHR::MAILBOX;
         let mut called = 0;
         let mut call_returned = 0;
         let mut held = None;
         let present = |queue: vk::Queue| {
-            called = trace::now();
+            called = if counted || intervals_on || scheduling.is_some() {
+                trace::now()
+            } else {
+                0
+            };
             let call = present_call::begin(mailbox);
             // SAFETY: the present is the only call on rt's presenting queue, inside its lock; the
             // image was taken from this swapchain and its semaphore's signal is submitted, as its
@@ -1099,7 +1116,11 @@ impl RtSwapchain {
             // `swapchainMaintenance1`, and is unsignalled with nothing pending on it; a number,
             // above every one before it, only where the device enabled `presentId`.
             let presented = unsafe { api.queue_present(queue, &info) };
-            call_returned = trace::now();
+            call_returned = if counted || intervals_on || scheduling.is_some() {
+                trace::now()
+            } else {
+                0
+            };
             held = call.end();
             presented
         };
@@ -1134,6 +1155,9 @@ impl RtSwapchain {
         }
         match presented {
             Ok(suboptimal) => {
+                if intervals_on && let Some(mark) = mark {
+                    frame_intervals::record(mark, call_returned);
+                }
                 self.stale |= suboptimal;
                 return Present::Taken;
             }

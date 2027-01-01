@@ -23,6 +23,10 @@
 //!   presents' waits for rt's lock of the presenting queue, its frames' command buffers' GPU
 //!   time, and the CPU time inside its `vkCreateSwapchainKHR` calls, each with its count, its time
 //!   in all and the longest (the waits with no count: one a present).
+//! - **Frame intervals**: per-display inter-frame intervals between consecutive new guest frames
+//!   (`reims_vgpu_vulkan::rt_platform::frame_intervals`): new frame count, duplicate redraw count,
+//!   P50/P95/P99/max (ms), `>50ms` and `>100ms` counts, and idle gaps (> 1 s) count and total
+//!   duration.
 //! - **rt**: rt's part (`reims_vgpu_vulkan::rt_platform::summary`), once its device is made.
 //! - **Copied pages**: the syncs of copied pages since the line before, by kind, and the
 //!   read-only ones by the guest's why (`reims_vgpu_vulkan::rt_platform::summary`'s part of
@@ -54,7 +58,7 @@ use reims_vgpu_vulkan::core::long_waits::{self, Waits};
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::os::clock::{Clock as _, MonoTime, WallTime};
 use reims_vgpu_vulkan::core::sync::Mutex;
-use reims_vgpu_vulkan::rt_platform::{self, window_times};
+use reims_vgpu_vulkan::rt_platform::{self, frame_intervals, window_times};
 
 use super::every::every;
 
@@ -189,6 +193,7 @@ pub(crate) fn take_presents() -> Vec<[Duration; 3]> {
 pub(crate) fn start<P: Platform>(platform: &Arc<P>) {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
+        frame_intervals::init_csv();
         let mut rt = rt_platform::summary::Part::default();
         let made = every(
             TARGET,
@@ -201,17 +206,22 @@ pub(crate) fn start<P: Platform>(platform: &Arc<P>) {
                 let mut draws = std::mem::take(&mut *DRAWS.lock());
                 let rt_live = rt_platform::summary::live_textures_and_buffers();
                 let [kept_part, largest_part] = kept::take(rt_live);
-                let parts = [
+                let mut parts = vec![
                     Some(presents_part(over, &mut presents)),
                     Some(draws_part(&mut draws)),
                     Some(window_times::line(&window_times::take())),
+                ];
+                for line in frame_intervals::take_and_lines() {
+                    parts.push(Some(line));
+                }
+                parts.extend([
                     rt.take(),
                     Some(rt.copied()),
                     Some(managed::line(&managed::take())),
                     Some(waits_part(&long_waits::take())),
                     kept_part,
                     largest_part,
-                ];
+                ]);
                 for part in parts.into_iter().flatten() {
                     log::debug!(
                         target: TARGET,
@@ -224,6 +234,7 @@ pub(crate) fn start<P: Platform>(platform: &Arc<P>) {
         if made {
             long_waits::count();
             window_times::count();
+            frame_intervals::count();
             managed::count();
             ON.store(true, Ordering::Relaxed);
         }

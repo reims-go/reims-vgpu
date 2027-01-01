@@ -58,6 +58,7 @@ pub(crate) mod event;
 pub(crate) mod export;
 pub mod fault;
 pub(crate) mod format;
+pub mod frame_intervals;
 pub(crate) mod function_table;
 pub(crate) mod gauge_log;
 mod guess;

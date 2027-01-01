@@ -18547,7 +18547,7 @@ fn rt_s_window_has_a_sink_on_vulkan() {
     let region = Arc::new(Region::new(reims_vgpu_graphics::REGION_SIZE as usize).unwrap());
     let presented = Arc::new(Presented::<RtPlatform>::default());
     let shown = Arc::new(Shown::default());
-    assert!(scanout_sink(&platform, &region, &shown, &presented).is_some());
+    assert!(scanout_sink(&platform, &region, &shown, &presented, 0).is_some());
     assert_eq!(refused(), before);
 }
 

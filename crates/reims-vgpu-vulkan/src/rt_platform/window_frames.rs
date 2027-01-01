@@ -8,6 +8,7 @@ use super::RtObj;
 use super::command::RtCommandBuffer;
 #[cfg(windows)]
 use super::direct_window::DirectWindow;
+use super::frame_intervals::FrameMark;
 use super::swapchain::RtSwapchain;
 use super::texture::RtTexture;
 use crate::swapchain::{Acquired, Early, Frame, Present};
@@ -127,10 +128,21 @@ impl WindowFrames {
     /// Presents `frame`, which `command_buffer` drew ([`RtSwapchain::present`],
     /// `DirectWindow::present`).
     pub fn present(&mut self, frame: Frame, command_buffer: &RtCommandBuffer) -> Present {
+        self.present_marked(frame, command_buffer, None)
+    }
+
+    /// Presents `frame` and, when `mark` is `Some` and frame-interval tracking is active, records
+    /// the host submit-return timestamp at the actual present call.
+    pub fn present_marked(
+        &mut self,
+        frame: Frame,
+        command_buffer: &RtCommandBuffer,
+        mark: Option<FrameMark>,
+    ) -> Present {
         match self {
-            WindowFrames::Swapchain(frames) => frames.present(frame, command_buffer),
+            WindowFrames::Swapchain(frames) => frames.present_marked(frame, command_buffer, mark),
             #[cfg(windows)]
-            WindowFrames::Direct(frames) => frames.present(command_buffer),
+            WindowFrames::Direct(frames) => frames.present_marked(command_buffer, mark),
         }
     }
 }

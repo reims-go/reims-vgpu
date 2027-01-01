@@ -26,6 +26,7 @@ use crate::core::trace;
 use crate::core::work::spawn_driver;
 use crate::rt_platform::RtObj;
 use crate::rt_platform::device::RtDevice;
+use crate::rt_platform::frame_intervals::{self, FrameMark};
 use crate::rt_platform::window_times;
 use crate::swapchain::{Refused, WAIT_NS};
 
@@ -89,10 +90,16 @@ impl Screen {
 
     /// Copies `shared`, whose draw has ended, into the swapchain's next buffer and presents it, its
     /// turn taken; the first presented puts the composition over the window. The copy's number.
-    /// `drawing` is when the wait for its draw began.
-    pub(super) fn show(&mut self, shared: &ID3D11Texture2D, drawing: u64) -> Result<u64, Refused> {
+    /// `drawing` is when the wait for its draw began. When `mark` is `Some` and frame-interval
+    /// tracking is active, records the submit-return timestamp right after `Present` returns `Ok`.
+    pub(super) fn show(
+        &mut self,
+        shared: &ID3D11Texture2D,
+        drawing: u64,
+        mark: Option<FrameMark>,
+    ) -> Result<u64, Refused> {
         let called = trace::now();
-        let presented = self.presented(shared);
+        let presented = self.presented(shared, mark);
         let returned = trace::now();
         if window_times::on() {
             window_times::presented(0, returned.saturating_sub(called));
@@ -107,7 +114,11 @@ impl Screen {
     }
 
     /// [`Screen::show`]'s calls.
-    fn presented(&mut self, shared: &ID3D11Texture2D) -> Result<(), Refused> {
+    fn presented(
+        &mut self,
+        shared: &ID3D11Texture2D,
+        mark: Option<FrameMark>,
+    ) -> Result<(), Refused> {
         #[cfg(any(test, feature = "testkit"))]
         if super::FAIL_NEXT.swap(false, Ordering::AcqRel) {
             return Err(Refused("a test's fault".to_owned()));
@@ -124,6 +135,11 @@ impl Screen {
             // A window that is covered answers so with a success.
             (self.swapchain.Present(1, DXGI_PRESENT(0)).ok())
                 .map_err(|e| refused("Present", &e))?;
+            if let Some(mark) = mark
+                && frame_intervals::on()
+            {
+                frame_intervals::record(mark, trace::now());
+            }
             if !self.over_window {
                 (self.composition.Commit()).map_err(|e| refused("Commit", &e))?;
                 self.over_window = true;
@@ -175,6 +191,8 @@ pub(super) struct Drawn {
     pub(super) at: usize,
     /// When its draw could begin.
     pub(super) began: u64,
+    /// Optional frame-interval marker recorded if and when this frame actually calls `Present`.
+    pub(super) mark: Option<FrameMark>,
 }
 
 // SAFETY: Direct3D 11's textures are free-threaded, and rt's command buffers are sent to threads
@@ -358,7 +376,7 @@ fn show_all(
                 if line.leaves_out(newer) {
                     return Ok(None);
                 }
-                screen.show(&frame.shared, drawing).map(Some)
+                screen.show(&frame.shared, drawing, frame.mark).map(Some)
             })
         };
         let mut shown = told.shown.lock();

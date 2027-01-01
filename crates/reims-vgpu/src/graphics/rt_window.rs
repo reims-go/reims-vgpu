@@ -90,6 +90,7 @@ use reims_vgpu_vulkan::RtPlatform;
 use reims_vgpu_vulkan::core::platform::Handle;
 use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CompletedInfo};
 use reims_vgpu_vulkan::core::trace;
+use reims_vgpu_vulkan::rt_platform::frame_intervals::{self, FrameKey, FrameMark};
 use reims_vgpu_vulkan::rt_platform::swapchain::RtSwapchain;
 use reims_vgpu_vulkan::rt_platform::window_frames::WindowFrames;
 use reims_vgpu_vulkan::rt_platform::window_times;
@@ -110,12 +111,15 @@ pub(super) fn sink(
     region: &Arc<Region>,
     shown: &Arc<Shown>,
     presented: &Arc<Presented<RtPlatform>>,
+    display: u64,
 ) -> Option<Arc<dyn FrameSink>> {
+    frame_intervals::init_csv();
     let draw = ScanoutDraw::new(platform, region, shown, presented)?;
     #[cfg(windows)]
     reims_vgpu_vulkan::rt_platform::direct_window::asks::ask(&draw.device);
     Some(Arc::new(RtScanoutSink {
         draw: Arc::new(draw),
+        display,
         routed: AtomicBool::new(false),
     }))
 }
@@ -125,6 +129,8 @@ pub(super) struct RtScanoutSink {
     /// The scanout's buffer, the queue and the scanout on rt's device; shared with the
     /// presenters.
     draw: Arc<ScanoutDraw<RtPlatform>>,
+    /// The display port ID this sink presents for.
+    display: u64,
     /// The route was logged (the module doc).
     routed: AtomicBool,
 }
@@ -185,6 +191,7 @@ impl FrameSink for RtScanoutSink {
         match frames_over(&self.draw, target) {
             Ok(frames) => Some(Box::new(RtPresenter {
                 draw: Arc::clone(&self.draw),
+                display: self.display,
                 frames,
                 last_present: None,
                 encode_time: 0,
@@ -280,6 +287,8 @@ impl Presenter for Lost {
 struct RtPresenter {
     /// The scanout's buffer, the queue and the scanout.
     draw: Arc<ScanoutDraw<RtPlatform>>,
+    /// The display port ID this presenter draws for.
+    display: u64,
     /// What its frames go to the screen through.
     frames: WindowFrames,
     /// The latest guest `PRESENT_SURFACE` number shown by the window's previous swapchain present,
@@ -446,7 +455,10 @@ impl Presenter for RtPresenter {
                     Drawn::Nothing
                 };
             };
-            let presented = self.frames.present(frame, &command_buffer);
+            let mark = frame_mark(self.display, latest, showed);
+            let presented = self
+                .frames
+                .present_marked(frame, &command_buffer, Some(mark));
             drop(unshown);
             match presented {
                 Present::Taken => {
@@ -479,6 +491,20 @@ fn is_surface_redraw(previous: Option<u64>, latest: Option<u64>) -> bool {
     latest.is_some() && latest == previous
 }
 
+/// Builds the frame-interval marker for `display` from `latest` (`PRESENT_SURFACE` number) and
+/// `showed` (change counts used when no guest surface is presented).
+fn frame_mark(display: u64, latest: Option<u64>, showed: Option<Showing>) -> FrameMark {
+    let key = match latest {
+        Some(n) => FrameKey::Surface(n),
+        None => {
+            let (presented, shown) =
+                showed.map_or((0, 0), |s| (s.presented_changes(), s.shown_changes()));
+            FrameKey::Scanout { presented, shown }
+        }
+    };
+    FrameMark { display, key }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicU32;
@@ -499,6 +525,25 @@ mod tests {
         assert!(is_surface_redraw(Some(1), Some(1)));
         assert!(!is_surface_redraw(Some(1), None));
         assert!(!is_surface_redraw(Some(42), Some(0)));
+    }
+
+    /// `frame_mark` uses `Surface(n)` when a guest surface is presented and falls back to
+    /// `(presented, shown)` change counts when drawing a scanout.
+    #[test]
+    fn frame_mark_uses_surface_or_scanout_changes() {
+        let m_surf = frame_mark(2, Some(99), None);
+        assert_eq!(m_surf.display, 2);
+        assert_eq!(m_surf.key, FrameKey::Surface(99));
+
+        let m_scan = frame_mark(1, None, None);
+        assert_eq!(m_scan.display, 1);
+        assert_eq!(
+            m_scan.key,
+            FrameKey::Scanout {
+                presented: 0,
+                shown: 0
+            }
+        );
     }
 
     /// A window that makes no surface, counting the surfaces asked of it.
@@ -530,6 +575,7 @@ mod tests {
             let draw = ScanoutDraw::new(Arc::clone(&platform), &region, &shown, &presented);
             let sink = RtScanoutSink {
                 draw: Arc::new(draw.expect("the scanout's draw on rt's device")),
+                display: 0,
                 routed: AtomicBool::new(false),
             };
             let window = Counting::default();
@@ -713,7 +759,7 @@ mod tests {
         let presented = Arc::new(Presented::<RtPlatform>::default());
         let window = Window::new(config, 0, reims_vgpu_window::handle::title(0));
         window.offered_mode(mode.0, mode.1);
-        let made = entry::run(|| sink(Arc::clone(&platform), &region, &shown, &presented));
+        let made = entry::run(|| sink(Arc::clone(&platform), &region, &shown, &presented, 0));
         window.attach(made.expect("a sink on rt's device"));
         for _ in 0..400 {
             if window.shown() {

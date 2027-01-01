@@ -377,6 +377,18 @@ pub(crate) struct Showing {
     shown: u64,
 }
 
+impl Showing {
+    /// The count of `Presented::changes()` when captured.
+    pub(crate) fn presented_changes(self) -> u64 {
+        self.presented
+    }
+
+    /// The count of `Shown::changes()` when captured.
+    pub(crate) fn shown_changes(self) -> u64 {
+        self.shown
+    }
+}
+
 /// An encoder a draw holds open, ended by [`Open::end`]. One a death in the draw unwinds past
 /// (the draw's scope takes the death, [`ScanoutDraw::scoped`]) is ended as the unwind drops it, in
 /// a refusal scope of its own: Metal asserts at an encoder released without its end, and the

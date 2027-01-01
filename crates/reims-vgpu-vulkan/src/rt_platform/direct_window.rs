@@ -102,6 +102,7 @@ use windows::core::{Interface as _, PCWSTR};
 use super::RtObj;
 use super::command::RtCommandBuffer;
 use super::device::RtDevice;
+use super::frame_intervals::FrameMark;
 use super::texture::{self, RtTexture};
 use super::unbuilt::{class, classed};
 use crate::core::platform::Handle as _;
@@ -692,6 +693,17 @@ impl DirectWindow {
     /// the turn has come. The answers are a swapchain's
     /// (`super::swapchain::RtSwapchain::present`).
     pub fn present(&mut self, command_buffer: &RtCommandBuffer) -> Present {
+        self.present_marked(command_buffer, None)
+    }
+
+    /// Presents `command_buffer`'s frame and, when `mark` is `Some` and frame-interval tracking is
+    /// active, records the host submit-return timestamp right after `IDXGISwapChain3::Present`
+    /// returns `Ok` (including when deferred to the `Ahead` thread).
+    pub fn present_marked(
+        &mut self,
+        command_buffer: &RtCommandBuffer,
+        mark: Option<FrameMark>,
+    ) -> Present {
         let raw = command_buffer.rt();
         if matches!(
             raw.status(),
@@ -702,7 +714,7 @@ impl DirectWindow {
         }
         self.used = true;
         let presented = if self.early {
-            self.hand(raw)
+            self.hand(raw, mark)
         } else {
             let drawing = trace::now();
             match drawn(&self.device, raw) {
@@ -712,7 +724,7 @@ impl DirectWindow {
             }
             let spent = trace::now().saturating_sub(self.began);
             self.behind = behind(self.behind, spent, self.refresh);
-            self.show(drawing)
+            self.show(drawing, mark)
         };
         match presented {
             Ok(()) => Present::Taken,
@@ -731,20 +743,25 @@ impl DirectWindow {
     }
 
     /// Shows the frame, whose draw has ended and was waited for from `drawing`.
-    fn show(&mut self, drawing: u64) -> Result<(), Refused> {
+    fn show(&mut self, drawing: u64, mark: Option<FrameMark>) -> Result<(), Refused> {
         let shared = self.drawn_into()?.shared.clone();
-        let copied = self.screen.lock().show(&shared, drawing)?;
+        let copied = self.screen.lock().show(&shared, drawing, mark)?;
         self.drawn_into()?.copied = copied;
         Ok(())
     }
 
     /// Hands the frame, which `command_buffer` draws, to the thread that shows it at its turn.
-    fn hand(&mut self, command_buffer: &rt::CommandBuffer) -> Result<(), Refused> {
+    fn hand(
+        &mut self,
+        command_buffer: &rt::CommandBuffer,
+        mark: Option<FrameMark>,
+    ) -> Result<(), Refused> {
         let frame = Drawn {
             command_buffer: command_buffer.clone(),
             shared: self.drawn_into()?.shared.clone(),
             at: self.at,
             began: self.began,
+            mark,
         };
         let ahead = match self.ahead.take() {
             Some(ahead) => ahead,

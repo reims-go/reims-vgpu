@@ -8594,7 +8594,7 @@ impl WindowScreen {
         // The sink is attached before the host's screens are asked for: on Linux the first
         // window's attach starts the windows' UI thread, which chooses the window system the
         // windows open through by the sink's GPU (`reims_vgpu_window::winsys`).
-        if let Some(sink) = scanout_sink(platform, region, &shown, presented) {
+        if let Some(sink) = scanout_sink(platform, region, &shown, presented, port) {
             window.attach(sink);
             // Presents wait for the window's draw only where it has a sink to draw them.
             *presented.window.lock() = Some(Arc::clone(&window));
@@ -8934,6 +8934,7 @@ fn scanout_sink<P: ApiPlatform>(
     region: &Arc<Region>,
     shown: &Arc<Shown>,
     presented: &Arc<Presented<P>>,
+    display: u64,
 ) -> Option<Arc<dyn FrameSink>> {
     let any: Arc<dyn std::any::Any + Send + Sync> = Arc::clone(platform) as _;
     let presented_any: Arc<dyn std::any::Any + Send + Sync> = Arc::clone(presented) as _;
@@ -8941,9 +8942,9 @@ fn scanout_sink<P: ApiPlatform>(
         Arc::clone(&any).downcast::<reims_vgpu_vulkan::RtPlatform>(),
         Arc::clone(&presented_any).downcast::<Presented<reims_vgpu_vulkan::RtPlatform>>(),
     ) {
-        return rt_window::sink(rt, region, shown, &presented);
+        return rt_window::sink(rt, region, shown, &presented, display);
     }
-    let _ = (any, presented_any, region, shown);
+    let _ = (any, presented_any, region, shown, display);
     None
 }
 
